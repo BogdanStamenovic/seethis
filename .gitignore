@@ -2,3 +2,4 @@ spike/work*/
 spike/.venv/
 __pycache__/
 spike/bin/
+bin/cuda-checkpoint

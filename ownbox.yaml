@@ -1,21 +1,27 @@
 schema: 1
 name: seethis
-description: Move a running process, with its live network connections, to another Linux device (spike stage).
+description: Hibernate a running process, GPU state included, to RAM or disk and resume it losing nothing; moving it to another Linux device is a spike.
 tags: [criu, migration, wireguard, linux]
 install:
   platforms: [linux]
   setup:
     - uv venv -q --allow-existing spike/.venv
     - uv pip install -q -p spike/.venv/bin/python -r spike/requirements.txt
-    - chmod +x bin/seethis spike/*.sh
+    - chmod +x bin/seethis spike/*.sh spike/hib/*.sh
+    # NVIDIA's cuda-checkpoint (closed binary, not vendored); only on machines with an NVIDIA GPU. Refreshed on update so it tracks driver upgrades.
+    - 'if command -v nvidia-smi >/dev/null; then curl -fsSL -o bin/cuda-checkpoint.new https://raw.githubusercontent.com/NVIDIA/cuda-checkpoint/main/bin/x86_64_Linux/cuda-checkpoint && chmod +x bin/cuda-checkpoint.new && mv bin/cuda-checkpoint.new bin/cuda-checkpoint || echo "seethis: could not fetch cuda-checkpoint; park and GPU hibernate will not work"; else echo "seethis: no NVIDIA GPU, skipping cuda-checkpoint (CPU-only hibernate still works)"; fi'
     - 'bin/seethis check || echo "seethis check found missing prerequisites (listed above); spikes will not run until they are fixed"'
   update:
     - uv venv -q --allow-existing spike/.venv
     - uv pip install -q -p spike/.venv/bin/python -r spike/requirements.txt
-    - chmod +x bin/seethis spike/*.sh
+    - chmod +x bin/seethis spike/*.sh spike/hib/*.sh
+    # NVIDIA's cuda-checkpoint (closed binary, not vendored); only on machines with an NVIDIA GPU. Refreshed on update so it tracks driver upgrades.
+    - 'if command -v nvidia-smi >/dev/null; then curl -fsSL -o bin/cuda-checkpoint.new https://raw.githubusercontent.com/NVIDIA/cuda-checkpoint/main/bin/x86_64_Linux/cuda-checkpoint && chmod +x bin/cuda-checkpoint.new && mv bin/cuda-checkpoint.new bin/cuda-checkpoint || echo "seethis: could not fetch cuda-checkpoint; park and GPU hibernate will not work"; else echo "seethis: no NVIDIA GPU, skipping cuda-checkpoint (CPU-only hibernate still works)"; fi'
   remove:
     # nothing outside the checkout: ownbox deletes the checkout (venv, fetched busybox, spike test output) after this
-    - rm -rf spike/.venv spike/bin
+    - rm -rf spike/.venv spike/bin bin/cuda-checkpoint
+    # Hibernation images can be GBs and are the only copy of a hibernated process: listed, not deleted.
+    - 'ls ~/.local/state/seethis/hib/*.json 2>/dev/null && echo "seethis: hibernation records remain in ~/.local/state/seethis (images under /mnt/offload/seethis/images); resume or delete them by hand" || true'
 command: bin/seethis
 dependencies:
   - uv
@@ -52,7 +58,11 @@ dependencies:
     packages: {pacman: tailscale, apt: tailscale, dnf: tailscale, zypper: tailscale, winget: null, brew: null}
   - name: curl
     optional: true
-    reason: only for `seethis spike vm`, to fetch a static busybox for the VM once
+    reason: fetches NVIDIA cuda-checkpoint at install (GPU hibernate), and a static busybox for `seethis spike vm`
+  - name: systemd
+    command: systemd-cat
+    optional: true
+    reason: hibernate of systemd --user units and of processes logging to the journal
   - name: tmux
     optional: true
     reason: the tmux holder in spike/term (the default pty holder is plain Python)

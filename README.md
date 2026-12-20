@@ -1,8 +1,27 @@
 # seethis
 
-seethis moves a running application, with its live state, from one of your devices to another. That includes open network connections. Once the move is done, the source device can be switched off.
+seethis freezes a running application with its live state and brings it back somewhere else: on another of your devices, or on the same machine later. That includes open network connections and, for CUDA programs, everything on the GPU.
 
-Status: **early spike.** There is no beam command yet. The `seethis` launcher checks prerequisites and runs the experiments that test whether the core mechanisms work.
+Status: **hibernate works; moving between devices is still a spike.** `seethis park`, `hibernate`, `resume` and `status` are real commands (below). There is no beam command yet; the launcher runs the experiments for moving between devices.
+
+## Hibernate: get a process off the GPU and back, losing nothing
+
+Built so gpu-share can clear the GPU for a phone call and give it back afterwards, without killing anyone's training run or model server.
+
+| Command | What happens | Measured |
+|---|---|---|
+| `seethis park PID` | GPU state moves to host RAM (NVIDIA `cuda-checkpoint`). The process stays alive and blocks on its next CUDA call. | 1.26 GB VRAM: out 0.54-0.58 s, back 0.28-0.30 s. 3.4 GB llama-server: out 1.3 s, back 0.55 s |
+| `seethis hibernate PID` | The whole process tree, GPU memory included, is written to disk (CRIU + its cuda plugin) and the processes exit. Frees RAM too. | 1.26 GB VRAM: out 2.1-3.7 s, back 1.8-2.5 s, 2.1 GB image. 3.4 GB llama-server: out 7.8-8.1 s, back 4.5-10.9 s, 3.9 GB image |
+| `seethis hibernate --unit NAME` | Same, for a systemd --user service. Restart= is held off while it is away, and resume puts the process back inside the unit with its original PID as MainPID. | as above |
+| `seethis resume ID` | Brings it back. ID is the record id, the PID, or the unit name. The disk image is deleted after a successful resume (`--keep` keeps it). | |
+| `seethis status` | What is parked or hibernated now (`--all` adds finished ones). `seethis --json VERB` gives machine output. | |
+| `--dry-run` | On park/hibernate: shows the process tree, which processes use CUDA, VRAM per process, and what would be done. | |
+
+How we know nothing is lost: `spike/hib/train.py` is a deterministic torch training loop. Every test compares its (step, loss, weight checksum) lines against an uninterrupted run, byte for byte. Park, hibernate, and hibernate of a journal-logging systemd unit all matched (300-1000 steps). A llama-server hibernated while a client was streaming a 2000-token answer: the client saw a 20 s pause, and all 2000 tokens matched a temperature-0 reference. `spike/hib/selftest.sh` reruns the PID and unit cases (about 90 s). Details and dead ends: `spike/hib/NOTES.md`.
+
+Which mode when: park when speed matters (a call is ringing). Hibernate when RAM is short or the pause is long. Parked memory is ordinary process memory, so under pressure the kernel can swap it out anyway.
+
+Hibernate needs root (`sudo -n criu`). Park needs only to own the process (root for other users' processes). Images go to `/mnt/offload/seethis/images` when that is mounted, else `~/.local/state/seethis/images`; `SEETHIS_IMAGE_DIR` overrides. Records: `~/.local/state/seethis/hib/`.
 
 ## How it is meant to work
 
@@ -106,6 +125,8 @@ seethis check
 
 ## Usage
 
+Hibernate: see the table above. Moving between devices (spikes):
+
 ```
 seethis check                 prerequisites on this machine
 seethis spike lan             spike 1 (network namespaces on one box)
@@ -116,6 +137,19 @@ seethis spike device HOST     spike 3 (to another machine over Tailscale)
 The spikes need passwordless `sudo`. For `spike device`, HOST must be reachable by `ssh HOST`, run seethis installed at the same path (same user, `ownbox install seethis`), and have passwordless sudo.
 
 ## Limitations
+
+Hibernate:
+
+- **CUDA only.** `cuda-checkpoint` handles CUDA contexts. A process using the GPU through Vulkan, OpenGL or a display server (games, a browser with GPU acceleration, cvoiced if it ever moved off CUDA) is not covered. NCCL, CUDA IPC between processes, and multi-GPU have not been tried.
+- **Restore needs the same PIDs free.** CRIU restores every task with its original PID. If something else took one meanwhile, `resume` refuses and the image stays. A listening port must also be free again.
+- **ollama is not handled.** Its model runner is a child of the ollama daemon (a root system service). Hibernating the runner alone would break ollama's view of it, and the daemon is a system unit, not a user unit. gpu-share already unloads ollama models cleanly, so this matters less.
+- **System (root) units** are not supported by `--unit`, only `systemctl --user` units. A bare PID of a root process works for hibernate.
+- **Connections to other machines** pause like anything else. A peer that times out in less than the hibernation (a remote API with a 10 s timeout) drops the connection, and the program sees a normal network error after resume.
+- **Disk images are big**: about VRAM in use plus the process's RAM. A 3.4 GB model server wrote 3.9 GB. Model weights already on disk are dumped again, because they sit in VRAM.
+- Journal lines written after a resume still go to the unit's journal. Lines buffered in the old journal socket at dump time could be lost (not observed).
+- `cuda-checkpoint` is NVIDIA's closed binary, fetched from github.com/NVIDIA/cuda-checkpoint at install. It reported version 620.70.06, matching the driver.
+
+Moving between devices:
 
 - Open files are copied to B at freeze time, which is fine for a small output file. Large or shared files (a database, a project tree) need real syncing, which does not exist yet.
 - Library mismatch is handled by shipping A's copies (see spike 3). A first move of a big program costs its differing libraries once. Kernels must still be compatible: 7.3.4 to 7.3.8 worked.

@@ -30,9 +30,16 @@ Repeated timings on that llama-server (3.4 GB VRAM):
 
 Image for B: 2.1 GB on disk for a 1.26 GB VRAM process (VRAM contents + host memory of torch).
 
+## systemd units (spikes D, E) and the CLI
+
+- D: a dump of a unit's MainPID looks like a crash, and `Restart=on-failure` starts a fresh copy. A runtime drop-in with `Restart=no` before the dump prevents that (the unit goes `failed`, nothing restarts).
+- D: resuming with a one-shot runtime `ExecStart=criu restore` (no `-d`) put the process back inside the unit's cgroup. But criu then stayed as main for the workload's whole life, and its cgroup yard stayed mounted inside the image dir, so the image could not be deleted.
+- Final: `Type=forking` + `PIDFile` + `criu restore -d --pidfile`. systemd adopts the restored root as MainPID (same PID as before). The user manager timed out on a root-owned 0600 PID file, so it now lives in $XDG_RUNTIME_DIR and is chowned in the same ExecStart.
+- E: a unit logging to the journal fails to dump: "Can't dump half of stream unix connection ... peer name: /run/systemd/journal/stdout". Fix: find those sockets (`ss -xn`, local `/run/systemd/journal/stdout`, peer inode in our fds), dump with `--external unix[INO]`, restore with `--inherit-fd fd[1]:socket:[INO]`. The restorer's stdout is a fresh journal stream (systemd's for a unit, `systemd-cat` for a bare PID). `SyslogIdentifier` is set to the original program name, or lines would show as `sudo`.
+- `selftest.sh` (bare PID park + hibernate, journal-logging unit with a pipe tree, hibernate) passes, ~90 s. 1000-step unit run: identical.
+
 ## Not tested yet
 - ollama: the runner is a child of the ollama daemon (a root system service); dumping only the runner would break ollama's state. Needs whole-tree handling.
 - Image directory on NVMe instead of the NTFS-backed loop (root has little free space).
-- systemd-managed services: a dumped MainPID looks like an exit, so Restart= would start a fresh copy.
 - Restore needs the original PID free; listening ports must be free.
 - Multi-process GPU users, NCCL, CUDA IPC, Vulkan/OpenGL users (cuda-checkpoint is CUDA only).
