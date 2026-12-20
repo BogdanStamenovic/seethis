@@ -50,6 +50,20 @@ All 4 runs: 300/300 lines contiguous, no reconnect. In every run the server's Wi
 | ship only files that differ | 15.7 MB | 4.8–6.4 s, and 2 of 3 runs hit a 10 s send timeout |
 | pre-stage differing files (current) | 1.7 MB | 1.5–3.3 s |
 
+### A direct path through two carrier NATs (`spike/punch/`)
+
+The Tailscale path between the machines was relayed (DERP) because both sit behind carrier-grade NAT. The home router's WAN address, read over UPnP, is 10.8.209.123, which is private, so port forwarding on the router cannot help. Tailscale's netcheck shows the home NAT keeps one mapping for all destinations ("easy"), while the phone hotspot's NAT changes it per destination ("hard"). Tailscale relays in that combination.
+
+`punch.py` handles it with a birthday-paradox punch. STUN (stun.l.google.com) tells each side its public address and is not used for anything else. Over ssh, the laptop learns home's public endpoint and opens 256 UDP sockets sending to it, while home sprays probes at random ports on the laptop's public IP until one reaches an open mapping. `link.sh HOST` then puts a host-to-host WireGuard link (`wgL`, 10.77.0.1 ↔ 10.77.0.2) on exactly the punched ports.
+
+| | |
+|---|---|
+| Punch attempts | 4/4 direct, after 0.04 / 0.13 / 0.64 / 1.81 s (64–2112 probes) |
+| RTT over the direct link vs the relay | 31 ms vs 53 ms average (5 pings each) |
+| Spike 3 over the direct link | 300/300 lines; transfer during freeze 0.63 s; freeze → first new line 1.55 s; server peer endpoint moved to 10.77.0.2 |
+
+The link needs MTU 1280. At the default 1420, big packets vanished on the mobile carrier and an ssh transfer stalled at 0.03 MB/s.
+
 ## Install
 
 ```
@@ -74,7 +88,7 @@ The spikes need passwordless `sudo`. For `spike device`, HOST must be reachable 
 
 - Open files are copied to B at freeze time, which is fine for a small output file. Large or shared files (a database, a project tree) need real syncing, which does not exist yet.
 - Library mismatch is handled by shipping A's copies (see spike 3). A first move of a big program costs its differing libraries once. Kernels must still be compatible: 7.3.4 to 7.3.8 worked.
-- The spike-3 path between the machines was a Tailscale DERP relay, a third-party server (end-to-end encrypted). A direct path, with no middleman, needs a reachable port on one side (router port forward, IPv6, or NAT hole punching). None is set up yet.
+- The direct path (`spike/punch/`) still needs signaling to exchange public endpoints (ssh over Tailscale here) and STUN to learn them. Neither carries data, but both are needed to set up the link. Hole punching is probabilistic: 4/4 so far on one pair of networks. A carrier that rate-limits or randomizes more aggressively could defeat it. The `wgL` link is not yet persistent or automatic; `link.sh` sets it up by hand and it lasts until reboot.
 - Only a non-interactive ssh client has been moved. A process with a terminal window attached has not been tried.
 - Key exchange and device pairing do not exist yet: the spike uses a shared key file.
 - CRIU needs both devices to run Linux on the same CPU architecture, with compatible kernels and libraries.
