@@ -56,4 +56,6 @@ dependencies:
   - name: tmux
     optional: true
     reason: the tmux holder in spike/term (the default pty holder is plain Python)
-  - zstd
+  - name: zstd
+    optional: true
+    reason: compresses the image in the whole-Chrome spike (spike/chrome)
