@@ -53,3 +53,4 @@ dependencies:
   - name: curl
     optional: true
     reason: only for `seethis spike vm`, to fetch a static busybox for the VM once
+  - tmux
