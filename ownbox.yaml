@@ -1,0 +1,56 @@
+schema: 1
+name: seethis
+description: Move a running process, with its live network connections, to another Linux device (spike stage).
+tags: [criu, migration, wireguard, linux]
+install:
+  platforms: [linux]
+  setup:
+    - uv venv -q --allow-existing spike/.venv
+    - uv pip install -q -p spike/.venv/bin/python -r spike/requirements.txt
+    - chmod +x bin/seethis spike/*.sh
+    - 'bin/seethis check || echo "seethis check found missing prerequisites (listed above); spikes will not run until they are fixed"'
+  update:
+    - uv venv -q --allow-existing spike/.venv
+    - uv pip install -q -p spike/.venv/bin/python -r spike/requirements.txt
+    - chmod +x bin/seethis spike/*.sh
+  remove:
+    # the venv and the fetched busybox are rebuildable; spike work dirs hold only test output
+    - rm -rf spike/.venv spike/bin
+    - 'if [ -t 0 ]; then read -r -p "Delete spike output dirs (spike/work*)? [y/N] " a; case "$a" in y|Y) rm -rf spike/work*;; *) echo "kept spike/work*";; esac; else echo "kept spike/work* (no terminal)"; fi'
+command: bin/seethis
+dependencies:
+  - uv
+  - rsync
+  - name: python
+    check: python3 -c "import sys; sys.exit(sys.version_info < (3, 10))"
+  - name: criu
+    packages: {pacman: criu, apt: criu, dnf: criu, zypper: criu, winget: null, brew: null}
+  - name: iproute2
+    command: ip
+    packages: {pacman: iproute2, apt: iproute2, dnf: iproute, zypper: iproute2, winget: null, brew: null}
+  - name: util-linux
+    command: setpriv
+    packages: {pacman: util-linux, apt: util-linux, dnf: util-linux, zypper: util-linux, winget: null, brew: null}
+  - name: openssh
+    command: sshd
+    packages: {pacman: openssh, apt: [openssh-client, openssh-server], dnf: [openssh-clients, openssh-server], zypper: openssh, winget: null, brew: null}
+  - name: procps
+    command: pgrep
+    packages: {pacman: procps-ng, apt: procps, dnf: procps-ng, zypper: procps, winget: null, brew: null}
+  - name: sudo
+    packages: {pacman: sudo, apt: sudo, dnf: sudo, zypper: sudo, winget: null, brew: null}
+  - name: wireguard-module
+    check: modinfo -n wireguard >/dev/null 2>&1 || test -d /sys/module/wireguard
+    packages: {pacman: null, apt: null, dnf: null, zypper: null, winget: null, brew: null}
+  - name: qemu
+    command: qemu-system-x86_64
+    optional: true
+    reason: only for `seethis spike vm`, which restores into a QEMU VM
+    packages: {pacman: qemu-base, apt: qemu-system-x86, dnf: qemu-system-x86, zypper: qemu-x86, winget: null, brew: null}
+  - name: tailscale
+    optional: true
+    reason: only for `seethis spike device`, which reaches the other machine over the tailnet
+    packages: {pacman: tailscale, apt: tailscale, dnf: tailscale, zypper: tailscale, winget: null, brew: null}
+  - name: curl
+    optional: true
+    reason: only for `seethis spike vm`, to fetch a static busybox for the VM once

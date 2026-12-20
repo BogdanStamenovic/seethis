@@ -1,0 +1,3 @@
+cryptography>=51
+pyroute2>=0.9.8
+virtme-ng>=1.42

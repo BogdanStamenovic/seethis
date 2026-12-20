@@ -1,0 +1,46 @@
+#!/bin/bash
+# seethis launcher. There is no beam command yet: this checks prerequisites and runs the proven spikes.
+set -u
+ROOT=$(dirname "$(dirname "$(readlink -f "$0")")"); S=$ROOT/spike
+usage() { cat <<U
+seethis - move a running process, with its live network connections, to another device (spike stage)
+
+  seethis check                 verify this machine can freeze/restore (criu, wireguard, netns tools, venv)
+  seethis spike lan             spike 1: ssh session moved between network namespaces on this box
+  seethis spike vm              spike 2: ssh session moved into a QEMU VM (needs qemu; fetches a static busybox once)
+  seethis spike device HOST     spike 3: ssh session moved to another machine over Tailscale.
+                                HOST needs seethis installed at the same path, criu, and passwordless sudo.
+Spikes need root and use sudo -n. Exit: 0 ok, 1 failed, 2 usage.
+U
+}
+check() {
+  local bad=0 c
+  for c in criu ip nsenter unshare setpriv setsid ssh sshd ssh-keygen pgrep sha256sum rsync sudo; do
+    command -v $c >/dev/null && echo "ok   $c" || { echo "MISS $c"; bad=1; }; done
+  modinfo -n wireguard >/dev/null 2>&1 || [ -d /sys/module/wireguard ] && echo "ok   wireguard kernel module" || { echo "MISS wireguard kernel module"; bad=1; }
+  $S/.venv/bin/python -c 'import cryptography, pyroute2' 2>/dev/null && echo "ok   python venv" || { echo "MISS python venv (rerun: ownbox update seethis)"; bad=1; }
+  if sudo -n true 2>/dev/null; then
+    sudo -n criu check >/dev/null 2>&1 && echo "ok   criu check (kernel features)" || { echo "FAIL criu check: run 'sudo criu check' for details"; bad=1; }
+  else echo "skip criu check (needs passwordless sudo)"; fi
+  return $bad
+}
+case "${1:-}" in
+  check) check ;;
+  spike)
+    case "${2:-}" in
+      lan) sudo -n $S/run.sh ;;
+      vm)
+        command -v qemu-system-x86_64 >/dev/null || { echo "seethis: spike vm needs qemu (qemu-system-x86_64)" >&2; exit 1; }
+        if [ ! -x $S/bin/busybox ]; then mkdir -p $S/bin
+          curl -fsSL -o $S/bin/busybox https://busybox.net/downloads/binaries/1.35.0-x86_64-linux-musl/busybox && chmod +x $S/bin/busybox || exit 1; fi
+        sudo -n $S/run2.sh ;;
+      device)
+        [ -n "${3:-}" ] || { usage >&2; exit 2; }
+        B_IP=$(ssh "$3" tailscale ip -4 | head -1); S_IP=$(tailscale ip -4 | head -1)
+        [ -n "$B_IP" ] && [ -n "$S_IP" ] || { echo "seethis: could not resolve Tailscale IPs for this box and $3" >&2; exit 1; }
+        sudo -n env B_HOST="$3" B_IP="$B_IP" S_IP="$S_IP" $S/run3.sh; rc=$?; sudo -n env B_HOST="$3" $S/clean3.sh; exit $rc ;;
+      *) usage >&2; exit 2 ;;
+    esac ;;
+  -h|--help|help) usage ;;
+  *) usage >&2; exit 2 ;;
+esac

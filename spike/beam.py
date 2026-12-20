@@ -10,6 +10,7 @@ if mode == "send":
     with tarfile.open(fileobj=buf, mode="w") as t: t.add(src, arcname=".")
     nonce = os.urandom(12); ct = aead.encrypt(nonce, buf.getvalue(), None)
     with socket.create_connection((host, port), timeout=10) as s:
+        s.settimeout(300)  # 10 s was too short for ~14 MB over a Tailscale DERP relay
         s.sendall(struct.pack("!Q", len(ct)) + nonce + ct)
     print(f"sent {len(buf.getvalue())} bytes plaintext, {len(ct)} encrypted")
 else:
