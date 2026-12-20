@@ -21,9 +21,21 @@ Status: **early spike.** There is no tool yet, only experiments that check wheth
 | Lines received | 300/300, contiguous, no reconnect |
 | Freeze to resume | 0.134 s |
 
+`spike/run2.sh` repeats the test, but device B is a separate QEMU VM: its own kernel instance (different boot id), its own 1 GiB of RAM, reached over a virtual NIC. It boots the host kernel and sees the host filesystem through [virtme-ng](https://github.com/arighi/virtme-ng), so binaries match. The CRIU image is held in tmpfs on both sides and sent over TCP encrypted with ChaCha20-Poly1305, never touching disk. For now the key comes from a shared file.
+
+| | |
+|---|---|
+| Runs | 4/4 passed |
+| Lines received | 300/300, contiguous, no reconnect |
+| Image size | 1.7 MB (ssh client) |
+| CRIU dump | 0.019 s |
+| Freeze to first new line on B | 0.69–0.70 s (host clock; the VM clock is offset, so guest timestamps are not used) |
+
 ## Limitations
 
-- The spike runs on one machine: one kernel, one filesystem. Real cross-machine moves (encrypted in-memory image transfer, matching open files) are untested.
+- Device B so far is a VM on the same host that shares its filesystem, so open files (the output file here) are already present on B. Moving or syncing open files between real machines is untested, and so is a physical second machine.
+- CRIU checks that the binaries and libraries a process has mapped are the same files on B. Both devices need matching package versions for whatever is moved.
+- Key exchange and device pairing do not exist yet: the spike uses a shared key file.
 - CRIU needs both devices to run Linux on the same CPU architecture, with compatible kernels and libraries.
 - A long-lived connection to a server you do not control cannot survive a move to a different network once the source is switched off, because no one is left to receive its packets. Such connections reconnect instead, with sessions and cookies carried over.
 - Interactive terminals (with a terminal window attached) and Chrome have not been tried yet.
