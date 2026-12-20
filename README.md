@@ -64,6 +64,22 @@ The Tailscale path between the machines was relayed (DERP) because both sit behi
 
 The link needs MTU 1280. At the default 1420, big packets vanished on the mobile carrier and an ssh transfer stalled at 0.03 MB/s.
 
+### Chrome (`spike/chrome/`, details and dead ends in `spike/chrome/NOTES.md`)
+
+Two approaches, both tested from archserver to the laptop with a test profile logged into a local test site. Real profiles and keyrings were not touched.
+
+**1. Carry the profile (graceful close).** Chrome on A closes cleanly (0.16–0.19 s), the profile (1.8 MB without caches) is beamed over, and B starts Chrome on it with `--restore-last-session`. 5/5 runs passed: same 4 tabs, still logged in (the server saw the cookie arrive from the laptop), localStorage and sessionStorage, the form draft, and the session-only cookie. A ran Chrome 157 and B Chrome 159, which upgraded the profile without trouble. Copying a profile while Chrome is still running does not work: cookies reach disk only about every 30 s, and B treats the copy as crashed. The test profile uses `--password-store=basic` (fixed key, `v10` cookies). A real keyring profile (`v11`) also needs the "Chrome Safe Storage" secret moved, which is not built yet.
+
+**2. Freeze the whole running Chrome (CRIU).** 17–18 processes came back on the laptop with the same tabs, cookies, local and session storage, the form draft, and an in-memory JavaScript variable. A request from the restored page was accepted as logged in.
+
+| run | dump | restore | pre-staged | during freeze (zstd) | freeze → running on B |
+|---|---|---|---|---|---|
+| headless #1 | 0.37 s | 0.45 s | 10.5 MB | 51.0 MB | 8.5 s |
+| headless #2 | 0.38 s | 0.49 s | 10.5 MB | 51.2 MB | 8.7 s |
+| headed, on Xvfb, X server frozen with it | 0.41 s | 0.63 s | 14.8 MB | 53.0 MB | 10.2 s |
+
+Requirements found the hard way: `--no-sandbox` (CRIU cannot dump the sandbox's nested PID namespace, a real security cost), no GPU (Xvfb without GLX; `/dev/dri` cannot be dumped), Chrome in its own netns and IPC namespace (otherwise a QUIC socket bound to A's LAN address cannot be recreated on B), crashpad reparented into the tree, `--file-locks`, `--ghost-limit 64M`. TCP connections to the site are closed on restore and Chrome reconnects.
+
 ## Install
 
 ```
@@ -93,7 +109,7 @@ The spikes need passwordless `sudo`. For `spike device`, HOST must be reachable 
 - Key exchange and device pairing do not exist yet: the spike uses a shared key file.
 - CRIU needs both devices to run Linux on the same CPU architecture, with compatible kernels and libraries.
 - A long-lived connection to a server you do not control cannot survive a move to a different network once the source is switched off, because no one is left to receive its packets. Such connections reconnect instead, with sessions and cookies carried over.
-- Chrome has not been tried. A frozen browser also holds a live connection to the display, which cannot move to another machine's screen.
+- Chrome, whole-process freeze: only without the sandbox and without a GPU, in a virtual X server that moves with it. Seeing it on B would need a VNC-style viewer, which does not exist yet. Each move sends about 51 MB, against 1.8 MB for a profile carry. Profile carry with a real keyring (`v11` cookies) is not built yet.
 
 ## License
 
