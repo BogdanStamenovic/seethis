@@ -14,9 +14,8 @@ install:
     - uv pip install -q -p spike/.venv/bin/python -r spike/requirements.txt
     - chmod +x bin/seethis spike/*.sh
   remove:
-    # the venv and the fetched busybox are rebuildable; spike work dirs hold only test output
+    # nothing outside the checkout: ownbox deletes the checkout (venv, fetched busybox, spike test output) after this
     - rm -rf spike/.venv spike/bin
-    - 'if [ -t 0 ]; then read -r -p "Delete spike output dirs (spike/work*)? [y/N] " a; case "$a" in y|Y) rm -rf spike/work*;; *) echo "kept spike/work*";; esac; else echo "kept spike/work* (no terminal)"; fi'
 command: bin/seethis
 dependencies:
   - uv
