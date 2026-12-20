@@ -80,6 +80,21 @@ Two approaches, both tested from archserver to the laptop with a test profile lo
 
 Requirements found the hard way: `--no-sandbox` (CRIU cannot dump the sandbox's nested PID namespace, a real security cost), no GPU (Xvfb without GLX; `/dev/dri` cannot be dumped), Chrome in its own netns and IPC namespace (otherwise a QUIC socket bound to A's LAN address cannot be recreated on B), crashpad reparented into the tree, `--file-locks`, `--ghost-limit 64M`. TCP connections to the site are closed on restore and Chrome reconnects.
 
+### Interactive terminal, mid-typing (`spike/term/`, details in `spike/term/NOTES.md`)
+
+Setup: a local bash in a pty, ssh'd over our WireGuard into the server, with a command half typed. That session moves to the laptop. A new client attaches there and sees the old screen and the partial line, and pressing Enter runs the command on the same remote shell over the same TCP connection. Exiting the remote shell shows the local bash with its env and cwd intact, now running on the laptop. 16 laptop runs passed; the one failure was a port clash in the test, since fixed.
+
+The pty master belongs to a holder process, either `term.py holder` (about 100 lines of stdlib Python, replays the last 256 KiB to a new client) or a tmux server. CRIU dumps holder + bash + ssh as one tree and re-binds the holder's unix socket at its path. No client may be attached at dump time. A real GUI terminal stays on its own machine and only reattaches: the emulator holds the display, D-Bus and GPU, which cannot move. Everything below the pty master moves.
+
+| B and path | holder | freeze → usable on B |
+|---|---|---|
+| same box, fresh netns | pty / tmux | 0.35 / 0.33–0.35 s |
+| laptop, direct link (`wgL`) | pty / tmux | 1.64 / 0.86 s |
+| laptop, Tailscale relay | pty / tmux | 0.84–1.35 / 0.84–0.96 s |
+| laptop, congested relay (40–130 KB/s) | pty / tmux | 43–51 / 14.5–17 s, and ssh still survived |
+
+Dump (0.03 s) and restore (0.15–0.36 s) stay constant, so transfer accounts for all the variance. The tmux tree is 0.57 MB compressed and the pty tree 1.7 MB. B restores with a fresh `devpts` instance, because CRIU recreates the pty with A's number, and if B already uses that number the restore fails.
+
 ## Install
 
 ```
@@ -105,7 +120,7 @@ The spikes need passwordless `sudo`. For `spike device`, HOST must be reachable 
 - Open files are copied to B at freeze time, which is fine for a small output file. Large or shared files (a database, a project tree) need real syncing, which does not exist yet.
 - Library mismatch is handled by shipping A's copies (see spike 3). A first move of a big program costs its differing libraries once. Kernels must still be compatible: 7.3.4 to 7.3.8 worked.
 - The direct path (`spike/punch/`) still needs signaling to exchange public endpoints (ssh over Tailscale here) and STUN to learn them. Neither carries data, but both are needed to set up the link. Hole punching is probabilistic: 4/4 so far on one pair of networks. A carrier that rate-limits or randomizes more aggressively could defeat it. The `wgL` link is not yet persistent or automatic; `link.sh` sets it up by hand and it lasts until reboot.
-- Only a non-interactive ssh client has been moved. A process with a terminal window attached has not been tried.
+- Terminals: the shell must start under a holder (tmux or `term.py`). Adopting a shell started directly in gnome-terminal is untested. An ssh-agent connection outside the moved tree would block the dump (the spike runs ssh without an agent). Moving a second time, from B onward, is untested.
 - Key exchange and device pairing do not exist yet: the spike uses a shared key file.
 - CRIU needs both devices to run Linux on the same CPU architecture, with compatible kernels and libraries.
 - A long-lived connection to a server you do not control cannot survive a move to a different network once the source is switched off, because no one is left to receive its packets. Such connections reconnect instead, with sessions and cookies carried over.

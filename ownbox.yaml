@@ -53,3 +53,6 @@ dependencies:
   - name: curl
     optional: true
     reason: only for `seethis spike vm`, to fetch a static busybox for the VM once
+  - name: tmux
+    optional: true
+    reason: the tmux holder in spike/term (the default pty holder is plain Python)
