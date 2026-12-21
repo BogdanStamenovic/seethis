@@ -31,6 +31,7 @@ check() {
 }
 case "${1:-}" in
   park|hibernate|resume|status|forget|--json) exec python3 "$ROOT/src/seethis/hib.py" "$@" ;;
+  run|view|sessions|exec|stop|logs) exec python3 "$ROOT/src/seethis/session.py" "$@" ;;
   check) check ;;
   spike)
     case "${2:-}" in
