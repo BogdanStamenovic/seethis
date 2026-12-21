@@ -102,12 +102,15 @@ def start_session(urls: list[str], name: str | None = None, extra: list[str] | N
 
 def _in_netns(netns_path: str, op: str, arg: dict, timeout: float = 120) -> dict:
     """Run one DevTools operation inside the session's netns (its port is only reachable there)."""
-    cmd = ["nsenter", f"--net={netns_path}", sys.executable, "-I", HERE, "_ns", op, json.dumps(arg)]
+    # `timeout` INSIDE sudo: killing sudo on our own timeout left the root python orphaned, still holding a
+    # DevTools connection (and blocking the next run's evaluate on the same tab)
+    cmd = ["timeout", "-k", "3", str(int(timeout)), "nsenter", f"--net={netns_path}", sys.executable, "-I", HERE,
+           "_ns", op, json.dumps(arg)]
     if os.geteuid() != 0:
         cmd = ["sudo", "-n"] + cmd
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 15)
     if r.returncode != 0:
-        raise RuntimeError(f"chrome {op}: {r.stderr.strip()[-400:]}")
+        raise RuntimeError(f"chrome {op}: " + ("timed out" if r.returncode in (124, 137) else r.stderr.strip()[-400:]))
     return json.loads(r.stdout)
 
 
@@ -121,6 +124,8 @@ def _ns_op(op: str, arg: dict) -> dict:
         return cdp.snapshot(port, arg.get("extra"))
     if op == "eval":
         return {"value": cdp.evaluate(port, arg["tid"], arg["expr"])}
+    if op == "eval1":  # one try, short socket timeout (diagnostics)
+        return {"value": cdp.evaluate(port, arg["tid"], arg["expr"], tries=1, ws_timeout=8)}
     if op == "restore_tabs":
         if not cdp.wait_up(port, 30):
             raise RuntimeError("Chrome in the session did not open DevTools")
