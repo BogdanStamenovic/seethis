@@ -63,7 +63,12 @@ See the table at the end (filled from `tests/beam/e2e.py` runs).
     Then the holder's exec dropped the pty master: os.openpty fds are close-on-exec and the master landed
     on fd 3, skipping the dup2. Fixed with set_inheritable.
 13. Rollback of a tree with TCP: thaw + nft unlock broke the connection (3 reconnects in 3 attempts);
-    kill + local restore kept it (0). Default for TCP trees is restore; meta["rollback"]="thaw" opts out.
+    kill + local restore kept it (0). I first made restore the default for TCP trees; manager-27 pushed
+    back and was right: restore bets the program on an image that just failed elsewhere, and if it fails
+    locally too the program is lost, which breaks the "a failed move never loses anything" rule. A
+    reconnect is recoverable. Default is thaw; meta["rollback"]="restore" is the opt-in. A trial restore
+    into a throwaway namespace is not cheap (CRIU restores the original pids and can target a new pid ns
+    only if the dump came from one), so it was not built.
 14. A self-made pkill -f pattern matched my own shell's command line and killed it. Anchor on ^/usr/bin/...
 
 ## Measured (tests/beam/e2e.py)

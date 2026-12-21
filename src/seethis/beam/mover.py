@@ -218,12 +218,14 @@ def freeze_and_ship(link: Link, t: Target, info, carry: list[str], img: str, wd:
 
 def rollback(t: Target, info, img: str, wd: str) -> dict:
     alive = [p for p in info.pids if os.path.exists(f"/proc/{p}")] if info else []
-    # The stopped original is intact: thaw it, unless it has TCP connections. After a --tcp-established
-    # dump its sockets are no longer usable as they were: thaw + unlock cost 3 reconnects in 3 attempts
-    # (tests/beam/e2e.py tcp-rollback, seethis-vm), while kill + local restore of the image kept the
-    # connection (0 reconnects). A provider whose image itself may be unrestorable (Chrome: an fd in
-    # flight) sets meta["rollback"] = "thaw": the program survives for sure, its connections reconnect.
-    mode = os.environ.get("SEETHIS_ROLLBACK") or t.meta.get("rollback") or ("restore" if info and info.tcp else "thaw")
+    # Default: thaw the stopped original. It always survives; its TCP connections may have to reconnect
+    # (after a --tcp-established dump, thaw + unlock cost 3 reconnects in 3 attempts on seethis-vm).
+    # meta["rollback"] = "restore" instead kills it and restores the image locally, which kept the
+    # connection (0 reconnects) but bets the program on an image that just failed elsewhere: if the
+    # local restore fails too (an fd in flight, a pid taken meanwhile), the program is gone. A failed
+    # move must never lose the program, so restore is opt-in, and used without asking only when the
+    # original is no longer there to thaw.
+    mode = os.environ.get("SEETHIS_ROLLBACK") or t.meta.get("rollback") or "thaw"
     if info and alive and len(alive) == len(info.pids) and mode == "thaw":
         if info.tcp:
             rootop("unlock", {"pid": t.root_pid}, wd)
@@ -321,6 +323,12 @@ def serve(link: Link) -> int:
     except LinkError as e:
         log(f"receive: {e}")
         return 1
+    except Exception as e:
+        # tell A why, instead of leaving it a broken pipe (A then rolls back)
+        msg = f"B ({os.uname().nodename}) failed: {type(e).__name__}: {e}"
+        log(msg)
+        link.send_error(msg)
+        return 1
     finally:
         if stage:
             shutil.rmtree(stage, ignore_errors=True)
@@ -340,7 +348,7 @@ def restore_here(plan: dict, prov, meta: dict, stage: str) -> dict:
                 "files": [[staging.cas_path(plan["hashes"][p]), p] for p in plan.get("differ", [])],
                 "args": list(t.criu_restore_args) + list(extra.get("restore_args", [])),
                 "env": extra.get("env", {}), "netns": extra.get("netns"), "binds": extra.get("binds", []),
-                "hide": extra.get("hide", []), "ovl": f"/dev/shm/seethis-ovl-{mid}",
+                "hide": extra.get("hide", []), "ovl": f"/dev/shm/seethis-ovl-{mid}-{uuid.uuid4().hex[:6]}",  # per attempt: a retry must not meet the last one's dirs
                 # again right before criu restore, as root: prepare_restore may have wiped and rebuilt its own
                 # dirs (session: run/tmp, where Chrome's SingletonSocket is bound)
                 "adopt_tty": meta.get("adopt_tty"),

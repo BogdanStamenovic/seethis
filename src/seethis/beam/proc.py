@@ -128,11 +128,24 @@ def fd_flags(pid: int, fd: int) -> int:
     return int(m.group(1), 8) if m else 0
 
 
+def shared_writable_maps(pid: int) -> set[str]:
+    """Files mapped MAP_SHARED and writable ("rw-s"): data the program keeps writing (Mesa's shader cache
+    index), not a library. They are carried at the freeze, never hashed and staged ahead."""
+    out = set()
+    for line in read(f"/proc/{pid}/maps").splitlines():
+        parts = line.split(None, 5)
+        if len(parts) == 6 and parts[1][1] == "w" and parts[1][3] == "s" and parts[5].startswith("/") \
+                and not parts[5].endswith(" (deleted)") and not parts[5].startswith("/dev/"):
+            out.add(parts[5])
+    return out
+
+
 def mapped_files(pid: int) -> set[str]:
     out = set()
     for line in read(f"/proc/{pid}/maps").splitlines():
         parts = line.split(None, 5)
-        if len(parts) == 6 and parts[5].startswith("/") and not parts[5].endswith(" (deleted)"):
+        if len(parts) == 6 and parts[5].startswith("/") and not parts[5].endswith(" (deleted)") \
+                and not (parts[1][1] == "w" and parts[1][3] == "s"):
             out.add(parts[5])
     exe = exe_path(pid)
     if exe:
@@ -262,6 +275,8 @@ def inspect(root: int, pids: list[int] | None = None, own_netns: bool = False) -
                 ti.blockers.append(f"{comm(p)} is in its own {k} namespace (not one seethis made): it cannot move as a plain process tree")
                 break
         ti.mapped |= mapped_files(p)
+        for f in shared_writable_maps(p):
+            ti.open_files.setdefault(f, {"write": True})["write"] = True
         c = cwd(p)
         if c:
             ti.cwds.add(c)
@@ -332,6 +347,7 @@ def inspect(root: int, pids: list[int] | None = None, own_netns: bool = False) -
                                f"(e.g. {outside[0]['local']} -> {outside[0]['remote']})")
         else:
             ti.warnings.append(f"{len(ti.tcp)} local TCP connection(s) will be closed on B")
+    ti.mapped -= {f for f, o in ti.open_files.items() if o["write"]}  # a file both mapped and written is data
     ti.blockers = list(dict.fromkeys(ti.blockers))
     ti.warnings = list(dict.fromkeys(ti.warnings))
     return ti
