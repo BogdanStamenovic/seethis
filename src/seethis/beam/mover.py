@@ -218,12 +218,14 @@ def freeze_and_ship(link: Link, t: Target, info, carry: list[str], img: str, wd:
 
 def rollback(t: Target, info, img: str, wd: str) -> dict:
     alive = [p for p in info.pids if os.path.exists(f"/proc/{p}")] if info else []
-    # The stopped original is intact: thaw it, unless it has TCP connections. After a --tcp-established
-    # dump its sockets are no longer usable as they were: thaw + unlock cost 3 reconnects in 3 attempts
-    # (tests/beam/e2e.py tcp-rollback, seethis-vm), while kill + local restore of the image kept the
-    # connection (0 reconnects). A provider whose image itself may be unrestorable (Chrome: an fd in
-    # flight) sets meta["rollback"] = "thaw": the program survives for sure, its connections reconnect.
-    mode = os.environ.get("SEETHIS_ROLLBACK") or t.meta.get("rollback") or ("restore" if info and info.tcp else "thaw")
+    # Default: thaw the stopped original. It always survives; its TCP connections may have to reconnect
+    # (after a --tcp-established dump, thaw + unlock cost 3 reconnects in 3 attempts on seethis-vm).
+    # meta["rollback"] = "restore" instead kills it and restores the image locally, which kept the
+    # connection (0 reconnects) but bets the program on an image that just failed elsewhere: if the
+    # local restore fails too (an fd in flight, a pid taken meanwhile), the program is gone. A failed
+    # move must never lose the program, so restore is opt-in, and used without asking only when the
+    # original is no longer there to thaw.
+    mode = os.environ.get("SEETHIS_ROLLBACK") or t.meta.get("rollback") or "thaw"
     if info and alive and len(alive) == len(info.pids) and mode == "thaw":
         if info.tcp:
             rootop("unlock", {"pid": t.root_pid}, wd)

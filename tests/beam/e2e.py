@@ -34,6 +34,7 @@ B_SEETHIS = f"{B_DIR}/bin/seethis"
 PORTS = "47100-47199"
 WD = "/dev/shm/bc-e2e"
 RESULTS: list[dict] = []
+ROLLBACK = os.environ.get("E2E_TCP_ROLLBACK", "")   # "restore" checks the connection-keeping opt-in
 A_HOST = os.uname().nodename
 B_HOST = subprocess.run(["ssh", B_NAME, "uname -n"], capture_output=True, text=True, timeout=30).stdout.strip()
 
@@ -166,7 +167,7 @@ def sc_rollback(tcp: bool = False) -> bool:
     sh(f"cp {HERE}/{script} {WD}/ && cd {WD} && setsid -f /usr/bin/python3 {WD}/{script} {args} </dev/null >/dev/null 2>&1", check=True)
     time.sleep(1.5)
     pid0 = pid_of(pat, "A")
-    r = send("A", script, {"SEETHIS_FAULT": "restore"})
+    r = send("A", script, {"SEETHIS_FAULT": "restore", **({"SEETHIS_ROLLBACK": ROLLBACK} if tcp and ROLLBACK else {})})
     time.sleep(1.5)
     pid1 = pid_of(pat, "A")
     st = proc_state(pid1) if pid1 else "?"
@@ -183,7 +184,8 @@ def sc_rollback(tcp: bool = False) -> bool:
         res["reconnects"] = sum(1 for x in rows if x[1] == "reconnect")
         res["echo_after"] = rows[-1][1] if rows else None
         res["ok"] = bool(res["send_failed_as_planned"] and pid1 and res["running"] and res["not_on_B"] and contiguous
-                         and res["reconnects"] == 0 and res["echo_after"] == "echo-ok" and leftovers == "0")
+                         and res["echo_after"] == "echo-ok" and leftovers == "0"
+                         and (res["reconnects"] == 0 if ROLLBACK == "restore" else True))
     else:
         res["ok"] = bool(res["send_failed_as_planned"] and res["same_pid"] and res["running"] and res["not_on_B"]
                          and contiguous and leftovers == "0")
