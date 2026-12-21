@@ -17,6 +17,8 @@ if gui:
     from seethis import viewer as V
     c = V.RFB(vnc); fb = c.snapshot(); w = c.w; c.close()
     out["shot_sha"] = hashlib.sha256(fb[50 * w * 4:]).hexdigest()
+    if os.environ.get("PROBE_PNG"):
+        V.png(os.environ["PROBE_PNG"], w, len(fb) // (4 * w), fb)
     if len(sys.argv) > 4:
         c = V.RFB(vnc); c.type(sys.argv[4]); c.close(); time.sleep(0.5)
         s.sendto(b"state", (ip, port)); out["after_type"] = json.loads(s.recv(8192))["text"]

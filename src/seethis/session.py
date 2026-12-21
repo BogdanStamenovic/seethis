@@ -66,6 +66,8 @@ SOFT_GL_ENV = {
 # No input-method framework: IBus/fcitx are host daemons (D-Bus, sockets, inotify watches on
 # paths B does not have). GTK and Qt use their built-in compose tables; X has no IM server.
 NO_IM_ENV = {"GTK_IM_MODULE": "gtk-im-context-simple", "QT_IM_MODULE": "compose", "XMODIFIERS": "@im=none"}
+# GSettings over dconf maps $XDG_RUNTIME_DIR/dconf/user shared into every GTK app
+DESKTOP_ENV = {"GSETTINGS_BACKEND": "memory"}
 # Without --audio, apps get a null sink instead of failing to connect.
 NO_AUDIO_ENV = {"SDL_AUDIODRIVER": "dummy", "ALSOFT_DRIVERS": "null", "PULSE_SERVER": "unix:/nonexistent"}
 GPU_FD_PREFIXES = ("/dev/dri/", "/dev/nvidia", "/dev/kfd")
@@ -566,6 +568,7 @@ def child_env(meta: dict, extra: dict | None = None) -> dict:
         "NO_AT_BRIDGE": "1",
         **SOFT_GL_ENV,
         **NO_IM_ENV,
+        **DESKTOP_ENV,
         **({} if meta.get("audio") else NO_AUDIO_ENV),
     }
     if meta.get("audio"):
