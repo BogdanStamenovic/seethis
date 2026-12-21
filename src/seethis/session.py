@@ -451,7 +451,8 @@ def child_env(meta: dict, extra: dict | None = None) -> dict:
         **NO_AUDIO_ENV,
     }
     lvp = "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json"
-    env["VK_DRIVER_FILES"] = lvp if os.path.exists(lvp) else "/nonexistent.json"
+    # no Vulkan GPU either (Chrome's Dawn grabbed the RTX over Vulkan after a restore)
+    env["VK_DRIVER_FILES"] = env["VK_ICD_FILENAMES"] = lvp if os.path.exists(lvp) else "/nonexistent.json"
     if meta.get("display"):
         env["DISPLAY"] = f":{meta['display']}"
     env.update(meta.get("env") or {})
@@ -761,7 +762,9 @@ def _target(m: dict):
     meta = {k: m[k] for k in ("id", "k", "netns", "started", "cwd", "ns_ip", "host_ip", "name", "cmd", "gui", "display",
                               "geometry", "dbus", "user", "home", "run_dir", "vnc", "env")}
     meta["pids"] = pids
-    meta["netns_path"] = f"/run/netns/{m['netns']}"  # core runs criu dump inside it, so the netns itself is not dumped
+    meta["netns_path"] = f"/run/netns/{m['netns']}"  # criu dump runs inside it, so the netns is not dumped
+    # created by prepare_restore (as root); the mover must not try to create them as the user
+    meta["provider_dirs"] = [sess_dir(m["id"])]
     meta["src_host"] = socket.gethostname()
     app = _app(m)
     if app and hasattr(app, "session_target_meta"):
@@ -773,7 +776,8 @@ def _target(m: dict):
                  if bad else ""),
         root_pid=m["pid"],
         # --file-locks/--ghost-limit: Chrome profile locks and its unlinked 4 MB metrics file
-        criu_dump_args=["--tcp-established", "--file-locks", "--ghost-limit", "64M"],
+        # --skip-in-flight: a half-accepted connection on a listening socket (VNC, DevTools)
+        criu_dump_args=["--tcp-established", "--file-locks", "--ghost-limit", "64M", "--skip-in-flight"],
         # --tcp-close: connections to the outside cannot continue from another public address;
         # apps reconnect. (TCP over the session's own lo is closed too.)
         criu_restore_args=["--tcp-close", "--file-locks"],

@@ -25,7 +25,10 @@ def shot(ip):
 def masked(w, fb, top=50):  # the counter label ticks; compare everything below it
     return fb[top * w * 4:]
 
-m = S.start(["python3", os.path.join(here, "tkstate.py")], gui=True, name="tkmove", geometry="800x600")
+m = S.start(["python3", os.path.join(here, "tkstate.py")], gui=True, name="tkmove", geometry="800x600",
+            dbus=os.environ.get("TEST_DBUS") == "1")
+if m["dbus"]:
+    S.exec_in(m["id"], ["dbus-send", "--session", "--print-reply", "--dest=org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus.ListNames"])
 ip = m["ns_ip"]; print("started", m["id"], ip, "pid", m["pid"])
 st0 = udp_state(ip); time.sleep(1.5)  # window mapped and focused
 c = V.RFB(ip); c.click(300, 75); time.sleep(0.2); c.type("hello from A 123"); c.close(); time.sleep(0.5)

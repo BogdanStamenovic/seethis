@@ -1,12 +1,16 @@
 schema: 1
 name: seethis
-description: Hibernate a running process, GPU state included, to RAM or disk and resume it losing nothing; moving it to another Linux device is a spike.
+description: Move a running program (terminal, CLI tree, GUI session, Chrome, game) to another Linux machine over ssh, or hibernate it, GPU state included, and resume it losing nothing.
 tags: [criu, migration, wireguard, linux]
 install:
   platforms: [linux]
   setup:
     - uv venv -q --allow-existing spike/.venv
     - uv pip install -q -p spike/.venv/bin/python -r spike/requirements.txt
+    # beam (send/receive/list/term/gc) runs under its own venv: Python >= 3.14 for the stdlib
+    # compression.zstd; uv fetches a 3.14 if the system python is older. The spike venv stays 3.13.
+    - uv venv -q --allow-existing -p 3.14 .venv
+    - uv pip install -q -p .venv/bin/python -r requirements-beam.txt
     - chmod +x bin/seethis spike/*.sh spike/hib/*.sh
     # NVIDIA's cuda-checkpoint (closed binary, not vendored); only on machines with an NVIDIA GPU. Refreshed on update so it tracks driver upgrades.
     - 'if command -v nvidia-smi >/dev/null; then curl -fsSL -o bin/cuda-checkpoint.new https://raw.githubusercontent.com/NVIDIA/cuda-checkpoint/main/bin/x86_64_Linux/cuda-checkpoint && chmod +x bin/cuda-checkpoint.new && mv bin/cuda-checkpoint.new bin/cuda-checkpoint || echo "seethis: could not fetch cuda-checkpoint; park and GPU hibernate will not work"; else echo "seethis: no NVIDIA GPU, skipping cuda-checkpoint (CPU-only hibernate still works)"; fi'
@@ -14,12 +18,18 @@ install:
   update:
     - uv venv -q --allow-existing spike/.venv
     - uv pip install -q -p spike/.venv/bin/python -r spike/requirements.txt
+    # beam (send/receive/list/term/gc) runs under its own venv: Python >= 3.14 for the stdlib
+    # compression.zstd; uv fetches a 3.14 if the system python is older. The spike venv stays 3.13.
+    - uv venv -q --allow-existing -p 3.14 .venv
+    - uv pip install -q -p .venv/bin/python -r requirements-beam.txt
     - chmod +x bin/seethis spike/*.sh spike/hib/*.sh
     # NVIDIA's cuda-checkpoint (closed binary, not vendored); only on machines with an NVIDIA GPU. Refreshed on update so it tracks driver upgrades.
     - 'if command -v nvidia-smi >/dev/null; then curl -fsSL -o bin/cuda-checkpoint.new https://raw.githubusercontent.com/NVIDIA/cuda-checkpoint/main/bin/x86_64_Linux/cuda-checkpoint && chmod +x bin/cuda-checkpoint.new && mv bin/cuda-checkpoint.new bin/cuda-checkpoint || echo "seethis: could not fetch cuda-checkpoint; park and GPU hibernate will not work"; else echo "seethis: no NVIDIA GPU, skipping cuda-checkpoint (CPU-only hibernate still works)"; fi'
   remove:
     # nothing outside the checkout: ownbox deletes the checkout (venv, fetched busybox, spike test output) after this
-    - rm -rf spike/.venv spike/bin bin/cuda-checkpoint
+    # the pre-stage store in /dev/shm is RAM (gone at reboot anyway); drop what no restored program still uses
+    - 'test -x .venv/bin/python && PYTHONPATH=src .venv/bin/python -m seethis.beam.cli gc --max-mb 0 || true'
+    - rm -rf spike/.venv .venv spike/bin bin/cuda-checkpoint
     # Hibernation images can be GBs and are the only copy of a hibernated process: listed, not deleted.
     - 'ls ~/.local/state/seethis/hib/*.json 2>/dev/null && echo "seethis: hibernation records remain in ~/.local/state/seethis (images under /mnt/offload/seethis/images); resume or delete them by hand" || true'
 command: bin/seethis
@@ -47,6 +57,20 @@ dependencies:
   - name: wireguard-module
     check: modinfo -n wireguard >/dev/null 2>&1 || test -d /sys/module/wireguard
     packages: {pacman: null, apt: null, dnf: null, zypper: null, winget: null, brew: null}
+  - name: tigervnc
+    command: Xvnc
+    reason: GUI sessions (`seethis run --gui`) draw into an Xvnc display that moves with them; vncviewer is `seethis view`
+    packages: {pacman: tigervnc, apt: [tigervnc-standalone-server, tigervnc-viewer], dnf: [tigervnc-server, tigervnc], zypper: [xorg-x11-Xvnc, tigervnc], winget: null, brew: null}
+  - name: fzf
+    reason: the interactive picker of `seethis send HOST`
+    packages: {pacman: fzf, apt: fzf, dnf: fzf, zypper: fzf, winget: null, brew: null}
+  - name: nftables
+    command: nft
+    reason: CRIU locks a frozen program's TCP connections with nftables; seethis removes the lock after a move
+    packages: {pacman: nftables, apt: nftables, dnf: nftables, zypper: nftables, winget: null, brew: null}
+  - name: iptables
+    reason: NAT for a session's own network namespace
+    packages: {pacman: iptables, apt: iptables, dnf: iptables, zypper: iptables, winget: null, brew: null}
   - name: qemu
     command: qemu-system-x86_64
     optional: true
