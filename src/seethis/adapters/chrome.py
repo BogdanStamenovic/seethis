@@ -76,7 +76,9 @@ def session_argv(profile: str, urls: list[str], extra: list[str] | None = None) 
 
 def session_env(profile: str) -> dict:
     return {"SEETHIS_APP": "chrome", "SEETHIS_CHROME_PROFILE": profile,
-            "VK_ICD_FILENAMES": "/nonexistent.json"}
+            "VK_ICD_FILENAMES": "/nonexistent.json",
+            # GSettings over dconf maps $XDG_RUNTIME_DIR/dconf/user; in-memory settings keep that file out of the tree
+            "GSETTINGS_BACKEND": "memory"}
 
 
 def start_session(urls: list[str], name: str | None = None, extra: list[str] | None = None) -> dict:
@@ -108,6 +110,8 @@ def _ns_op(op: str, arg: dict) -> dict:
         return capture_all(port)
     if op == "verify":
         return verify_and_repair(port, arg["state"], arg.get("frozen_at"))
+    if op == "full":  # tests: everything compared before/after (cookies, storage, history, page state)
+        return cdp.snapshot(port, arg.get("extra"))
     if op == "eval":
         return {"value": cdp.evaluate(port, arg["tid"], arg["expr"])}
     if op == "restore_tabs":
@@ -130,7 +134,7 @@ def capture_all(port: int, per_tab_timeout: float = 8) -> dict:
         if t["url"].startswith(("http:", "https:", "file:")):
             try:
                 e["history"] = cdp.history(port, t["id"])
-                e["page"] = cdp.capture_tab(port, t["id"])
+                e["page"] = cdp.capture_tab(port, t["id"], tries=12)
             except Exception as ex:  # noqa: BLE001 - a busy tab must not stop the move
                 e["error"] = str(ex)[:200]
         out["tabs"].append(e)
@@ -141,7 +145,9 @@ def _alive(port: int, tid: str, secs: float = 6) -> bool:
     try:
         ws = cdp.WS(f"ws://127.0.0.1:{port}/devtools/page/{tid}", timeout=secs)
         try:
-            return ws.call("Runtime.evaluate", expression="1+1", returnByValue=True)["result"].get("value") == 2
+            # a real round trip through the page's main thread, not just the DevTools agent
+            v = ws.call("Runtime.evaluate", expression="[document.readyState, 1+1]", returnByValue=True)["result"].get("value")
+            return bool(v) and v[1] == 2
         finally:
             ws.close()
     except Exception:  # noqa: BLE001
@@ -191,6 +197,9 @@ def session_target_meta(rec: dict, meta: dict) -> None:
         meta["carry_dirs"] = sorted(set(meta.get("carry_dirs", []) + [os.path.dirname(prof)]))
         meta["carry_exclude"] = sorted(set(meta.get("carry_exclude", []) + PRUNE))
         meta["app"] = "chrome"
+        # a Chrome image can be unrestorable (an fd in flight in a unix socket queue at the dump): on a failed
+        # move, thaw the stopped original instead of restoring it from that image
+        meta["rollback"] = "thaw"
 
 
 def session_pre_dump(meta: dict) -> None:

@@ -32,6 +32,8 @@ def main():
     prov = session.SessionProvider()
     t = session._target(rec)
     nsp = t.meta["netns_path"]
+    X = '[window.__live || null]'
+    full_a = chrome._in_netns(nsp, "full", {"extra": X})
     res = {"before": probe(nsp)}
     t0 = time.time()
     prov.pre_dump(t)
@@ -49,11 +51,22 @@ def main():
         subprocess.run(["kill", "-CONT", *map(str, session.tree_pids(t.root_pid))])
         print(json.dumps(res)); return 1
     res["image_mb"] = int(subprocess.run(["du", "-sm", img], capture_output=True, text=True).stdout.split()[0])
+    # what core does with the plan's "dirs": unix-socket bind dirs must exist on B (Chrome's SingletonSocket dir)
+    prof = (t.meta.get("env") or {}).get("SEETHIS_CHROME_PROFILE", "")
+    sock = os.readlink(os.path.join(prof, "SingletonSocket")) if os.path.islink(os.path.join(prof, "SingletonSocket")) else None
+    rd_copy = img + ".rundir"
+    shutil.rmtree(rd_copy, ignore_errors=True)
+    subprocess.run(["cp", "-a", rec["run_dir"], rd_copy])  # core ships open/mapped files; this stands in for that
     pids = session.tree_pids(t.root_pid)
     subprocess.run(["kill", "-9", *map(str, pids)])
     time.sleep(0.5)
     t2 = time.time()
     extra = prov.prepare_restore(t.meta)
+    subprocess.run(["cp", "-a", "-n", rd_copy + "/.", rec["run_dir"] + "/"])
+    shutil.rmtree(rd_copy, ignore_errors=True)
+    if sock:
+        os.makedirs(os.path.dirname(sock), exist_ok=True)
+        os.chown(os.path.dirname(sock), rec["uid"], rec["gid"])
     r = subprocess.run(["nsenter", f"--net={extra['netns']}", "criu", "restore", "-d", "-D", img,
                         *t.criu_restore_args, "-o", "restore.log"], capture_output=True, text=True)
     res["restore_s"] = round(time.time() - t2, 3)
@@ -68,7 +81,14 @@ def main():
         res["verify_error"] = str(e)
     res["verify_s"] = round(time.time() - t3, 3)
     time.sleep(2)
-    res["after"] = probe(f"/run/netns/{t.meta['netns']}")
+    nsb = f"/run/netns/{t.meta['netns']}"
+    full_b = chrome._in_netns(nsb, "full", {"extra": X})
+    time.sleep(2)
+    full_c = chrome._in_netns(nsb, "full", {"extra": X})
+    res["after"] = probe(nsb)
+    sys.path.insert(0, os.path.dirname(__file__))
+    import chrome_check
+    res["check"] = chrome_check.main(full_a, full_b, full_c)
     shutil.rmtree(img, ignore_errors=True)
     print(json.dumps(res))
     return 0

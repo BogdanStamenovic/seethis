@@ -114,14 +114,15 @@ def open_tab(port: int, url: str) -> str:
     return http(port, "/json/new?" + url, method="PUT")["id"]
 
 
-def evaluate(port: int, tid: str, expr: str, tries: int = 80, want_url: str | None = None, await_promise=True):
+def evaluate(port: int, tid: str, expr: str, tries: int = 80, want_url: str | None = None, await_promise=True,
+             ws_timeout: float = 15):
     """Evaluate expr in tab tid once the page has loaded. A restored tab may still be navigating, and a
     lazily restored background tab first shows an empty, already 'complete' initial document."""
     last = None
     for i in range(tries):
         ws = None
         try:
-            ws = WS(f"ws://127.0.0.1:{port}/devtools/page/{tid}")
+            ws = WS(f"ws://127.0.0.1:{port}/devtools/page/{tid}", timeout=ws_timeout)
             rs = ws.call("Runtime.evaluate", expression="[document.readyState, location.href]",
                          returnByValue=True)["result"].get("value")
             if not rs or rs[0] != "complete" or (want_url and rs[1] != want_url):
@@ -254,8 +255,8 @@ APPLY_JS = r"""
 """
 
 
-def capture_tab(port: int, tid: str, want_url: str | None = None) -> dict:
-    return evaluate(port, tid, CAPTURE_JS, want_url=want_url)
+def capture_tab(port: int, tid: str, want_url: str | None = None, tries: int = 80) -> dict:
+    return evaluate(port, tid, CAPTURE_JS, want_url=want_url, tries=tries)
 
 
 def apply_tab(port: int, tid: str, st: dict, want_url: str | None = None) -> dict:

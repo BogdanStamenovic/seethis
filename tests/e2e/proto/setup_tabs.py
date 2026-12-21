@@ -18,5 +18,15 @@ document.getElementById('size').value='L'; document.getElementById('terms').chec
 document.getElementById('extras').options[2].selected=true; document.getElementById('rich').innerHTML='<b>bold</b> {token}';
 window.__live='live-{token}'; const n=document.getElementById('notes'); n.focus(); n.setSelectionRange(4,9); window.scrollTo(0,40); 1""")
 if YT:
+    # YouTube first in front until it plays (background tabs defer media), then it keeps playing behind
     y = cdp.open_tab(P, YT)
+    for i in range(60):
+        time.sleep(0.5)
+        try:
+            v = cdp.evaluate(P, y, '(()=>{const v=document.querySelector("video"); return v ? [v.currentTime, v.paused] : [0, true]})()', tries=2)
+            if v[0] > 1 and not v[1]: break
+        except Exception: pass
 print(json.dumps({"token": token}))
+# Chrome defers media loading in background tabs: bring the video tab to the front so it loads and plays
+b = cdp.browser(P); b.call("Target.activateTarget", targetId=first); b.close()
+time.sleep(3)

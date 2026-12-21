@@ -808,16 +808,20 @@ class SessionProvider:
         r = subprocess.run(priv_cmd("_restored", json.dumps(meta), str(pid)), capture_output=True, text=True)
         if r.returncode != 0:
             raise RuntimeError(f"session post_restore: {r.stderr.strip()}")
-        app = _app(meta)
-        if app and hasattr(app, "session_verify"):
-            rep = app.session_verify(meta, pid)  # raises if the app did not survive
-            print(f"seethis: {meta.get('app') or 'app'} after restore: {json.dumps(rep)}", file=sys.stderr)
         if meta.get("gui") and os.environ.get("SEETHIS_NO_VIEWER") != "1":
             try:
                 from seethis import viewer
                 viewer.open_on_desktop(meta)
             except Exception as e:  # a missing viewer must not fail the move
                 print(f"seethis: could not open a viewer: {e}", file=sys.stderr)
+
+    def verify_restore(self, meta: dict, pid: int) -> None:
+        """B, after post_restore: an app adapter checks the app itself (Chrome: every tab answers,
+        hung tabs are reopened with their state). Raising makes core kill this copy and retry."""
+        app = _app(meta)
+        if app and hasattr(app, "session_verify"):
+            rep = app.session_verify(meta, pid)
+            print(f"seethis: {meta.get('app') or 'app'} after restore: {json.dumps(rep)}", file=sys.stderr)
 
     def abort(self, t) -> None:
         _priv_or_local("_mark", t.meta["id"], "clear")
