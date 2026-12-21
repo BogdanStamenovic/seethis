@@ -504,13 +504,17 @@ def teardown(sid: str) -> None:
 
 
 # The session's own mount namespace: /tmp is the run dir's tmp (private, and the same directory
-# TMPDIR names), GPU devices are masked. CRIU never dumps this namespace: the mover runs criu
+# TMPDIR names), GPU devices are masked. /dev/udmabuf too: llvmpipe (Mesa 26) opens it whenever the user
+# may (logind gives the seat user an ACL on a laptop with a local login) and keeps the fd, and CRIU cannot
+# dump a udmabuf fd ("Can't dump file N of that type [20660] (chr 10:258)", laptop round 2026-12-21). Behind
+# /dev/null its ioctl fails and llvmpipe falls back to plain memory. CRIU never dumps this namespace: the mover runs criu
 # inside it, and B's restore mount namespace gets the same mounts from mount_spec().
 MOUNT_SCRIPT = """set -e
 rd=$1; shift
 mount --bind "$rd/tmp" /tmp
 [ -d /dev/dri ] && mount -t tmpfs -o size=4k,mode=755 none /dev/dri
 for f in /dev/nvidia*; do [ -c "$f" ] && mount --bind /dev/null "$f"; done
+[ -c /dev/udmabuf ] && mount --bind /dev/null /dev/udmabuf
 set +e
 """
 
@@ -536,7 +540,7 @@ def mount_spec(meta: dict) -> dict:
     rd = meta["run_dir"]
     import stat as st_
     nv = sorted(f"/dev/{n}" for n in os.listdir("/dev")
-                if n.startswith("nvidia") and st_.S_ISCHR(os.stat(f"/dev/{n}").st_mode))
+                if (n.startswith("nvidia") or n == "udmabuf") and st_.S_ISCHR(os.stat(f"/dev/{n}").st_mode))
     return {"binds": [[os.path.join(rd, "tmp"), "/tmp"]] + [["/dev/null", f] for f in nv],
             "hide": ["/dev/dri"]}
 
