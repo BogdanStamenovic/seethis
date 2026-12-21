@@ -215,6 +215,7 @@ def cycle(sid: str) -> dict:
                 "unit": f"seethis-session-bch-{mid}"}
         r = mover.rootop("restore", spec, wd, scope=spec["unit"])
         res["restore_s"] = round(time.time() - t1, 3)
+        res["pkeys"] = {k: v for k, v in r.items() if "pkey" in k}
         if not r.get("ok"):
             res["error"] = "restore: " + str(r.get("error"))[-600:]
             return res
