@@ -2,3 +2,6 @@
 # send results carry phases_a / remote.phases_b. Full send JSON per move: /mnt/offload/bg-e2e-logs/sends/.
 # Waits for the operator to release memory; may run after batch 14 or instead of it if time is short (~6 min).
 /home/bodas/data/seethis-wt/core :: python3 tests/e2e/run.py --cases game-aliens --dirs a2v,v2a,a2v,v2a,a2v,v2a --no-write
+# Chrome effect of the hook split (core d500e73 + session 3d3a4df): needs BOTH on main; merge origin/main into
+# beam-games right before booting, then this line shows commit_round_trip on Chrome moves (was 2.1-2.2 s).
+/home/bodas/data/seethis-wt/games :: python3 tests/e2e/run.py --cases chrome-session-local --dirs a2v,v2a --no-write
