@@ -333,6 +333,16 @@ def lock_sweep(dry_run: bool = False) -> dict:
         shutil.rmtree(d, ignore_errors=True)
 
 
+def session_sweep(dry_run: bool) -> dict:
+    """Session plumbing (helper, netns, run dir) whose program is gone: session.sweep_orphans as root."""
+    from seethis import session
+    r = subprocess.run(session.priv_cmd("_sweep", "dry" if dry_run else "run"), capture_output=True, text=True, timeout=120)
+    try:
+        return json.loads(r.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return {"error": (r.stderr or r.stdout).strip()[-300:]}
+
+
 def scope_sweep(dry_run: bool = False) -> dict:
     """Restored copies left in seethis-KIND-MID[-x].scope units after their move was aborted.
 
