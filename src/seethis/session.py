@@ -1170,11 +1170,13 @@ class SessionProvider:
         if r.returncode != 0:
             raise RuntimeError(f"session post_restore: {r.stderr.strip()}")
 
-    def post_commit(self, meta: dict, pid: int) -> dict:
-        """B, after A committed and the restored tree was resumed: things that need the app live.
-        (Restores are left stopped until the commit, so an aborted move never ran here.)
+    def post_commit(self, meta: dict, pid: int, app: bool = True) -> dict:
+        """B, after A committed and the restored tree was resumed, before B acknowledges the commit (A
+        waits for this, so it counts as frozen time): open the viewer (starts a process, returns at once).
         Returns what A may show the user: {"view": kind} or {"view_hint": text}, {"app": report}.
-        Never raises: the move is committed, and nothing here may fail it."""
+        app=False leaves the app's own check (Chrome's: ~2.1 s, it waits 2 s before checking tabs) to
+        post_commit_late, which a mover that knows it calls after the ack; an older mover calls this one
+        alone, so it still runs here. Never raises: the move is committed, and nothing here may fail it."""
         res: dict = {}
         if meta.get("gui") and meta.get("view", True) and os.environ.get("SEETHIS_NO_VIEWER") != "1":
             try:
@@ -1195,6 +1197,14 @@ class SessionProvider:
                 res["view_hint"] = f"seethis: could not open a viewer: {e}"
                 print(res["view_hint"], file=sys.stderr)
 
+        if app:
+            res.update(self.post_commit_late(meta, pid))
+        return res
+
+    def post_commit_late(self, meta: dict, pid: int) -> dict:
+        """B, after the commit is acknowledged: the app's own check on the live program (Chrome: every
+        tab answers, a dead one is reopened). Not frozen time. Returns {"app": report}; never raises."""
+        res: dict = {}
         app = _app(meta)
         if app and hasattr(app, "session_post_commit"):
             try:

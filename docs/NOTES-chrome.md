@@ -7,6 +7,26 @@ Two ways to move a Chrome, both behind `seethis send`:
 | `session` (started with `seethis chrome [URL]`) | the whole running browser: every process, JS heap, form contents, playing media, sockets | CRIU of the seethis session; Chrome hooks in `src/seethis/adapters/chrome.py` |
 | `chrome-carry` | a normal desktop Chrome (GPU, sandbox, Wayland: cannot be frozen) | DevTools capture, graceful close, pruned profile + cookie key carried, `--restore-last-session` on B, page state re-applied over DevTools |
 
+## Where it stands (07:20 CET, before archserver's 09:02 CET power-off)
+
+Done and verified:
+- Session Chrome runs stock (JIT, wasm, V8's protection-key hardening) on core's key re-allocation: 20/20
+  send-style cycles on archserver, 10 of them with YouTube, 0 crash dumps (tests/e2e/results/chrome/).
+  Fallbacks: `SEETHIS_CHROME_JIT=nopku` (20/20 too) and `=jitless`.
+- Session move across machines (VM rig): archserver->VM PASS in every batch; VM->archserver 3/3 after
+  core's late-file fix (batch 12).
+- chrome-carry archserver->VM PASS (batches 3, 10).
+- Post-move check and watchdog: verify, then a YouTube player repair (reload + seek) if needed; the
+  watchdog no longer enters a session that has ended.
+
+Open:
+- chrome-carry VM->archserver: the guest's test Xvnc never came up (batches 10, 13). Fix 2bce45d (Xvnc
+  like a session's, waits for it, quotes its log) is pushed and works on archserver, NOT yet run in the VM.
+- Laptop round: never run, `arch` was offline all night. Commands: "Laptop round" below.
+- `seethis chrome --audio`: wired, never tested across a move.
+- s-f92a9d in ~/.local/state/seethis/chrome: an unlisted profile from 06:43, probably mine, left alone.
+- Raw logs of the night: /mnt/offload/bch-logs-1221 (copies of /dev/shm/bch-*).
+
 Everything below was checked by program (DevTools snapshots before/after, `tests/e2e/chrome_check.py`,
 `tests/e2e/chrome_carry_check.py`), not by eye.
 
@@ -213,8 +233,8 @@ moving a key holder from archserver to a box without PKU must then fail at resto
   Tab history is restored by Chrome's session restore; sessionStorage too.
 - **chrome-carry into a session** converts cookies to v10 (fixed key). Anyone who can read the profile can
   read those cookies, which is also true of `--password-store=basic` in general.
-- **Cross-machine e2e runs are incomplete**: one manual `seethis send` session move and one carry to the VM
-  passed; the runner's a2v/v2a for chrome-session-local and chrome-carry has not completed a clean run (see 15, 16).
-  v2a (VM -> archserver) has not run at all. YouTube has only been moved locally.
-- Not yet run against the laptop (offline). The carry from a headed Chrome on a real GNOME/Wayland display
-  with a GPU is untested; the A side there is the same code path (DevTools + SIGTERM/Browser.close).
+- **Cross-machine, tested on the VM rig only** (games-a7's batches 3-12): session move archserver->VM PASS
+  in every batch; VM->archserver 3/3 after core's late-file fix (batch 12; batch 10 failed on a model file
+  Chrome opened after the move was planned). chrome-carry archserver->VM PASS; VM->archserver not yet (the
+  guest's test Chrome exits before DevTools comes up, cause pending). Not run against the laptop: it was
+  offline all night. A carry from a headed Chrome on a real GNOME/Wayland display with a GPU is untested.

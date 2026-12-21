@@ -192,13 +192,16 @@ def send_criu(link: Link, t: Target, prov, dry_run: bool = False, host: str = ""
         if fault("a-raise-before-commit"):
             raise RuntimeError("SEETHIS_FAULT=a-raise-before-commit: an unexpected error before deciding (test)")
         say(f"restored on {host} in {(res.get('criu_s') or 0):.2f} s; handing over")
+        tp = time.time()
         handover.a_decide(mid, rec)
+        st.setdefault("phases_a", {})["decide"] = round(time.time() - tp, 3); tp = time.time()
         phase = "decided"
         link.send_json({"op": "commit"})
         if fault("a-drop-after-commit"):
             link.close()
             raise LinkError("SEETHIS_FAULT=a-drop-after-commit: dropped the link after sending commit (test)")
         ack = link.recv_json()
+        st["phases_a"]["commit_round_trip"] = round(time.time() - tp, 3)
         if ack.get("state") != "committed":
             raise LinkError(f"B did not confirm the commit: {ack}")
         st["freeze_to_running_s"] = round(time.time() - st.pop("freeze_t0"), 3)
@@ -505,6 +508,7 @@ def freeze_and_ship(link: Link, t: Target, info, carry: list[str], img: str, wd:
         e.retryable = True  # type: ignore[attr-defined]  # e.g. a connection in flight; the tree was resumed
         raise e
     open(os.path.join(img, ".seethis-dump-ok"), "w").close()  # rollback restores only from a finished dump
+    tl = time.time()
     if planned is not None:
         late, other = late_files(t, info, planned | set(carry))
         if late:
@@ -524,6 +528,7 @@ def freeze_and_ship(link: Link, t: Target, info, carry: list[str], img: str, wd:
             log(f"{len(late)} file(s) opened after the plan; carrying them: {', '.join(late[:5])}")
         if other:
             st.setdefault("warnings", []).append(f"opened after the plan and not the user's, not carried: {', '.join(other[:5])}")
+    st.setdefault("phases_a", {})["late_files"] = round(time.time() - tl, 3)
     t2 = time.time()
     link.send_json({"op": "image", "target": t.to_json()})
     if fault("transfer"):
@@ -539,7 +544,9 @@ def freeze_and_ship(link: Link, t: Target, info, carry: list[str], img: str, wd:
     if fault("a-drop-after-image"):
         link.close()
         raise LinkError("SEETHIS_FAULT=a-drop-after-image: dropped the link after the image, before B's answer (test)")
+    tw = time.time()
     res = link.recv_json()
+    st["phases_a"]["wait_b_restored"] = round(time.time() - tw, 3)
     if res.get("copy_left"):
         # B's restore failed but its copy could not be removed: thawing here could make two. Go the
         # lost-link way: ask B over a new ssh to discard it; A stays frozen until that is confirmed.
@@ -762,13 +769,52 @@ def b_commit(mid: str, decision: str, prov=None) -> dict:
             try:
                 if fault("b-raise-in-post-commit"):
                     raise RuntimeError("SEETHIS_FAULT=b-raise-in-post-commit (test)")
-                ret = hook(meta, rec["pid"])
+                # a provider with a late hook takes app=False here: only the fast part before the ack
+                # (session-9d 3d3a4df); the app's own check runs in post_commit_late, after it
+                ret = hook(meta, rec["pid"], app=False) if hasattr(prov, "post_commit_late") else hook(meta, rec["pid"])
                 if isinstance(ret, dict) and ret:
                     b["after_commit"] = ret  # goes back to A in the commit reply (view_hint, app checks)
             except Exception as e:
                 log(f"post_commit hook failed (the program runs): {e}")
                 b["after_commit"] = {"warning": f"post_commit failed: {e}"}
+        late = getattr(prov, "post_commit_late", None)
+        if late or fault("late-hook-probe"):
+            b["late_log"] = run_late(mid, late, meta, rec["pid"])
     return b
+
+
+LATE_DIR = os.path.expanduser("~/.local/state/seethis/late")
+
+
+def run_late(mid: str, hook, meta: dict, pid: int) -> str:
+    """The provider's post_commit_late, after B has committed: slow checks (Chrome's tab check and
+    repair, 2.1-2.2 s per move) that used to run before the "committed" reply, while A still counted
+    the program as frozen. Runs in a detached child: A closes the link within seconds, and a check in
+    the ssh session itself would die with it. Output goes to a log, never to the link (an inherited
+    stderr would keep ssh open). It cannot change the move: B already owns the program."""
+    os.makedirs(LATE_DIR, exist_ok=True)
+    path = os.path.join(LATE_DIR, f"{mid}.log")
+    if os.fork():
+        return path
+    try:
+        os.setsid()
+        if os.fork():
+            os._exit(0)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        dn = os.open(os.devnull, os.O_RDONLY)
+        os.dup2(dn, 0), os.dup2(fd, 1), os.dup2(fd, 2)
+        t0 = time.time()
+        try:
+            if fault("late-hook-probe"):
+                time.sleep(3)
+                out = {"probe": "late hook ran"}
+            else:
+                out = hook(meta, pid)
+            print(json.dumps({"ok": True, "s": round(time.time() - t0, 3), "result": out}), flush=True)
+        except BaseException as e:
+            print(json.dumps({"ok": False, "s": round(time.time() - t0, 3), "error": f"{type(e).__name__}: {e}"}), flush=True)
+    finally:
+        os._exit(0)
 
 
 def b_resolve_cli(mid: str, decision: str) -> int:
@@ -787,9 +833,13 @@ def restore_here(plan: dict, prov, meta: dict, stage: str) -> dict:
         # A provider whose post_restore/verify needs the program live (session viewer, Chrome tab check)
         # restores running and is paused again right after: a brief window where an aborted move did run.
         live = bool(meta.get("verify_live") or getattr(prov, "restore_live", False))
+        ph: dict = {}
+        tp = time.time()
         # provider first: it may create (root-owned) dirs that carried files land in
         extra = prov.prepare_restore(meta) or {}
+        ph["prepare"] = round(time.time() - tp, 3); tp = time.time()
         carried = carry_in(stage, mid, meta.get("carry_dirs", []), extra.get("binds", []))
+        ph["carry_in"] = round(time.time() - tp, 3)
         spec = {"img": os.path.join(stage, "img"), "stage": stage,
                 "files": [[staging.cas_path(plan["hashes"][p]), p] for p in plan.get("differ", [])],
                 # stopped until A commits: an aborted move then never ran here (no double side effects)
@@ -804,7 +854,9 @@ def restore_here(plan: dict, prov, meta: dict, stage: str) -> dict:
                 # unique per attempt: the scope of a failed attempt must never block the next one
                 "unit": f"seethis-{t.kind}-{mid}-{uuid.uuid4().hex[:6]}"}
         started = True
+        tp = time.time()
         r = rootop("restore", spec, stage, scope=spec["unit"] if spec.get("pidns") else None)
+        ph["rootops_restore"] = round(time.time() - tp, 3)
         if not r.get("ok"):
             # criu cleans up after itself, but rootops may have failed after it (pid lookup, keys):
             # whatever runs in the scope goes
@@ -825,10 +877,13 @@ def restore_here(plan: dict, prov, meta: dict, stage: str) -> dict:
                                    f"{r.get('pkeys_missing') or r.get('pkeys_error')}")
             if fault("restore-after-criu"):
                 raise RuntimeError("SEETHIS_FAULT=restore-after-criu: failing after criu restored the tree (test)")
+            tp = time.time()
             prov.post_restore(meta, r["pid"])
+            ph["post_restore"] = round(time.time() - tp, 3); tp = time.time()
             verify = getattr(prov, "verify_restore", None)
             if verify:
                 verify(meta, r["pid"])
+                ph["verify"] = round(time.time() - tp, 3)
         except Exception as e:
             # the restored copy is not healthy: remove it, so that A's thaw/retry is the only copy
             left = discard(mid, spec, r["pid"], plan, str(e))
@@ -842,6 +897,7 @@ def restore_here(plan: dict, prov, meta: dict, stage: str) -> dict:
                     e = RuntimeError(f"{e}; failed_restore hook: {he}")
             return {"ok": False, "error": f"after restore: {type(e).__name__}: {e}"}
         r["carried"] = carried
+        r["phases_b"] = ph
         r["restore_total_s"] = round(time.time() - t0, 3)
         r["host"] = os.uname().nodename
         init = pidns_init(r["pid"]) if r.get("pidns") else None

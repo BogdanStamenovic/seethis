@@ -279,3 +279,47 @@ focused window without an activation token).
     whose adapter checks the live app (Chrome) set `verify_live`. The viewer count in `seethis
     sessions` first read only the session's netns and always said "no viewer": the accepted end of a
     unix connection is created in the connecting socket's netns (the host's, for a viewer there).
+21. "Input does nothing after a cross-machine move" (games suite, aliens) was `seethis exec` returning
+    the helper's pid as the supervisor sees it: after a restore that is a pid in the session's own pid
+    namespace (e.g. 17), an unrelated process on the host. gctl waits for that pid to exit, so every
+    key drive sat out its 10 s timeout (0.64 s before the move, 10.66 s after, local fresh-pid-ns
+    restore). Input itself always worked (XTest and RFB keys reach the focused window on the session's
+    own X server, `tests/session/input_probe.py`). exec_in maps the pid via NSpid; aliens passes 5/5
+    cross-machine (batch 5). Sweep of every pid site in session.py/viewer.py: 18 sites, this the only
+    one; `tests/session/pidns_pids.py` checks each handed-out pid by cmdline after a fresh-pid-ns restore.
+22. A rollback that restores locally (kill + criu restore on A) gives the tree new pids and calls no
+    post_restore, so meta kept the dead pid and stop/find/view said "no live session" while it ran
+    (80c4a3 ran 2 h that way). Liveness is now judged by the session's netns (`live_root`: the
+    outermost `_root` in it) everywhere, and the abort hook rewrites meta and clears the moving
+    marker (`tests/session/rollback_relocate.py`, 15/15; batch 11 by-restore rollback: meta pid live).
+23. `seethis stop` returned when it had only asked the supervisor to end; netns, record and helper went
+    ~10 s after the netns emptied, so a `seethis gc` right after a stop saw half-alive sessions. stop
+    now waits for the tree and netns to empty and removes the plumbing itself
+    (`tests/session/stop_clean.py`: nothing left at return, 0.67-0.82 s; batch 11: 6/6 rows clean).
+24. Files a session holds open in its private /tmp were carried to B's host /tmp, not into the
+    session's run dir, so the restored program would miss them. beam-core b3c7326 places carried and
+    late files through prepare_restore's binds. `tests/session/tmpfile_move.py` (a held file from the
+    start plus a stream of new ones): batch 12 PASS A -> VM -> A, 6 held files readable on both sides,
+    B's host /tmp unchanged; 1 late file on the way back.
+25. Silent audio for the laptop round: `seethis run --audio-sink NAME` points the in-session tunnel at
+    a named sink; `tests/session/audio_move.py` plays into a temporary null sink on both machines.
+    Loading a null sink made it the default output on archserver (its only other sink is PipeWire's
+    auto_null): the test stops if the default changes, except from auto_null. Not yet run cross-machine.
+
+## State at 2026-12-21 06:15Z (archserver powers off at 08:02Z)
+
+Done and confirmed on the VM rig (batches 5-12): items 21-24 above; `send_roundtrip`, `view_follow`,
+`game_move`, `tmpfile_move` PASS. Test outputs from this session: `/mnt/offload/bs-logs/`.
+
+Open, in order:
+1. The laptop round: `tests/session/laptop_round.sh arch` from this checkout once `ssh arch` answers
+   (it syncs the checkout, builds the venv, runs doctor, two round trips, the viewer on the laptop's
+   real login without driving it, and the silent audio test). Then the README's "pending: laptop
+   asleep" cells and the `_not measured yet_` laptop rows.
+2. The README's first-five-minutes send output: `tests/session/first_five.sh seethis-vm
+   /home/bodas/seethis-dev/beam-session` in a VM batch (games-a7's tests/e2e/vm-batch-14.txt; did not
+   run before the poweroff, no VM memory), output to /mnt/offload/bs-logs/first-five.txt (not /tmp,
+   which a poweroff clears), pasted over the note in "First five minutes".
+3. Why the game moves took 2.6-5.1 s in batch 11 against 0.82-1.07 s at 04:16 (not looked into).
+4. After main has core-98's `proc.ours`, switch `is_helper()` to it (one mechanism).
+5. Audio across a real move has never run: `audio_move.py` is ready (null sink, nothing audible).

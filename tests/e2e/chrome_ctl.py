@@ -52,6 +52,31 @@ def main(a):
             raise SystemExit(f"setup_tabs failed: {r.stderr[-800:]}")
         print(json.dumps({"sid": m["id"], "netns": m["netns"], "token": json.loads(r.stdout.strip().splitlines()[0])["token"]}))
         return
+    if a[0] == "settle":
+        # Since the hook split (main d0b7854) B's tab check and any repair run AFTER `seethis send` returns, in a
+        # detached child logging to ~/.local/state/seethis/late/<move id>.log. Wait for the newest such log
+        # (one move at a time in the runner) to end with its result line, so the snapshot is not racing a repair.
+        late = os.path.expanduser("~/.local/state/seethis/late")
+        t0, out = time.time(), {"late": None}
+        while time.time() - t0 < float(a[1] if len(a) > 1 else 50):
+            logs = sorted((os.path.join(late, f) for f in (os.listdir(late) if os.path.isdir(late) else [])
+                           if f.endswith(".log")), key=os.path.getmtime)
+            logs = [f for f in logs if time.time() - os.path.getmtime(f) < 120]
+            if logs:
+                for line in reversed(open(logs[-1], errors="replace").read().splitlines()):
+                    try:
+                        r = json.loads(line)
+                    except ValueError:
+                        continue
+                    if "ok" in r:
+                        out = {"late": r, "log": logs[-1]}
+                        break
+                if out["late"]:
+                    break
+            time.sleep(1)
+        out["waited_s"] = round(time.time() - t0, 1)
+        print(json.dumps(out))
+        return
     if a[0] == "snap":
         print(json.dumps(chrome._in_netns(netns(a[1]), "full", {"extra": X}, timeout=240)))
         return

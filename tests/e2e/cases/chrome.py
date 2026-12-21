@@ -34,6 +34,10 @@ class ChromeSession:
 
     def after(self, h, ctx, pre):
         import time
+        try:  # B's late tab check (and any repair) first: since main d0b7854 it runs after send returns
+            late = json.loads(h.py("tests/e2e/chrome_ctl.py", "settle", "50", timeout=90).strip().splitlines()[-1])
+        except Exception as e:  # noqa: BLE001
+            late = {"error": str(e)[:120]}
         b = json.loads(h.py("tests/e2e/chrome_ctl.py", "snap", ctx["sid"], timeout=300))
         time.sleep(2)
         c = json.loads(h.py("tests/e2e/chrome_ctl.py", "snap", ctx["sid"], timeout=300))
@@ -45,6 +49,9 @@ class ChromeSession:
             med = ";".join(f"{m['before']}->{m['after']}->{m['later']}{'' if m['ok'] else '!'}" for m in t.get("media", []))
             parts.append(f"{short}:{'ok' if t['ok'] else 'FAIL ' + ','.join(bad)}{(' ' + med) if med else ''}")
         parts.append(f"cookies:{'ok' if v['cookies'] else 'FAIL'}")
+        app = (((late.get("late") or {}).get("result") or {}).get("app")) or {}
+        parts.append("late check: " + (f"{len(app.get('ok', []))} ok, repaired {[r.get('why') for r in app.get('repaired', [])]}"
+                                       if app else f"none after {late.get('waited_s', '?')} s {late.get('error', '')}".strip()))
         return v["pass"], " | ".join(parts)
 
     def stop(self, h, ctx):
