@@ -121,6 +121,17 @@ def send(src: Host, dst: Host, pick: str, extra_env: str = "") -> dict:
     if res is None:
         res = {"ok": False, "error": f"no JSON result on stdout (rc={r.returncode}, full output {stem}.txt); "
                                      f"stderr tail: " + r.stderr.strip()[-400:]}
+    if pick.startswith("session:") and res.get("ok"):
+        # what a committed session move left on A: its helper, its netns, its run dir (must all be 0;
+        # batch 7 left all three after a KeyError after the commit). Only this session's id is counted.
+        sid = pick.split(":", 1)[1]
+        lr = src.sh(f"echo $(pgrep -fc 'session.py _helper {sid}$') $(ip netns list | grep -c '^st-{sid}\\b') "
+                    f"$(test -e /run/seethis/sessions/{sid} && echo 1 || echo 0)", check=False)
+        try:
+            h, n, d = (int(x) for x in lr.stdout.split()[:3])
+            res["left_on_a"] = {"helpers": h, "netns": n, "dirs": d}
+        except ValueError:
+            res["left_on_a"] = {"error": (lr.stdout + lr.stderr).strip()[-200:]}
     res["wall_s"] = round(wall, 2)
     res["rc"] = r.returncode
     res["cmd"] = cmd
@@ -394,7 +405,9 @@ def run_one(case, dname):
             return row
         moved = True
         ok, detail = case.after(dst, ctx, pre)
-        row["ok"], row["detail"] = ok, detail
+        lo = res.get("left_on_a") or {}
+        clean = not lo or all(lo.get(k) == 0 for k in ("helpers", "netns", "dirs"))
+        row["ok"], row["detail"] = ok and clean, detail + leftovers_on_a(res) + ("" if clean else " FAILED: leftovers on A")
     except CaseError as e:
         row["detail"] = f"harness error: {str(e)[:400]}"
     except Exception as e:  # a crashed case must not take the suite down
@@ -449,6 +462,15 @@ def run_round(case, hops):
                 except Exception:
                     pass
     return row
+
+
+def leftovers_on_a(res: dict) -> str:
+    lo = res.get("left_on_a")
+    if not lo:
+        return ""
+    if "error" in lo:
+        return f"; leftovers on A: unknown ({lo['error']})"
+    return f"; left on A: helpers {lo['helpers']}, netns {lo['netns']}, dirs {lo['dirs']}"
 
 
 def table(rows):
