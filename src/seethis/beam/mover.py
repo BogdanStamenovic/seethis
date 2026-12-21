@@ -339,6 +339,7 @@ def restore_here(plan: dict, prov, meta: dict, stage: str) -> dict:
                 "hide": extra.get("hide", []), "ovl": f"/dev/shm/seethis-ovl-{mid}",
                 # again right before criu restore, as root: prepare_restore may have wiped and rebuilt its own
                 # dirs (session: run/tmp, where Chrome's SingletonSocket is bound)
+                "adopt_tty": meta.get("adopt_tty"),
                 "mkdirs": plan.get("all_dirs", plan.get("dirs", [])), "uid": os.getuid(), "gid": os.getgid(), "devpts": plan.get("has_pty", False),
                 "unit": f"seethis-{t.kind}-{mid}"}
         r = rootop("restore", spec, stage)
