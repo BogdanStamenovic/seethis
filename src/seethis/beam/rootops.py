@@ -55,8 +55,22 @@ def overlay_dirs(files: list[list[str]]) -> tuple[list[tuple[str, str]], dict[st
     return binds, tops
 
 
+def _mkdir_owned(d: str, uid: int, gid: int = -1) -> None:
+    """mkdir -p; directories this creates belong to the user (the restored tree binds sockets in them)."""
+    missing = []
+    p = d
+    while p and p != "/" and not os.path.exists(p):
+        missing.append(p)
+        p = os.path.dirname(p)
+    for m in reversed(missing):
+        os.mkdir(m, 0o700 if m.startswith("/run/") or "/tmp/" in m else 0o755)
+        os.chown(m, uid, gid)
+
+
 def restore(spec: dict) -> dict:
     img, stage, log = spec["img"], spec["stage"], spec["img"] + "/restore.log"
+    for d in spec.get("mkdirs", []):
+        _mkdir_owned(d, int(spec.get("uid", 0)), int(spec.get("gid", -1)))
     os.unshare(os.CLONE_NEWNS)
     sh(["mount", "--make-rprivate", "/"])
     nb = no = 0

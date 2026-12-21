@@ -89,11 +89,12 @@ def send_criu(link: Link, t: Target, prov, dry_run: bool = False) -> dict:
         dirs |= {os.path.dirname(d.rstrip("/")) for d in t.meta.get("carry_dirs", [])}
         pd = [x.rstrip("/") for x in t.meta.get("provider_dirs", [])]
         # dirs the provider makes itself in prepare_restore (root-owned session dirs): not ours to create
+        all_dirs = sorted(dirs)
         dirs = sorted(d for d in dirs if not any(d == x or d.startswith(x + "/") for x in pd))
         st["hash_s"] = round(time.time() - t0, 3)
         st["pids"] = len(info.pids)
         link.send_json({"op": "plan", "id": mid, "target": t.to_json(), "hashes": hashes, "dirs": dirs,
-                        "tids": tids(info.pids), "uid": os.getuid(), "has_pty": info.has_pty, "dry_run": dry_run})
+                        "tids": tids(info.pids), "uid": os.getuid(), "all_dirs": all_dirs, "has_pty": info.has_pty, "dry_run": dry_run})
         plan = link.recv_json()
         st["files_mapped"], st["files_differ"], st["files_cached_on_b"] = len(hashes), len(plan["need"]) + plan.get("cached", 0), plan.get("cached", 0)
         if plan.get("problems"):
@@ -334,7 +335,10 @@ def restore_here(plan: dict, prov, meta: dict, stage: str) -> dict:
                 "files": [[staging.cas_path(plan["hashes"][p]), p] for p in plan.get("differ", [])],
                 "args": list(t.criu_restore_args) + list(extra.get("restore_args", [])),
                 "env": extra.get("env", {}), "netns": extra.get("netns"), "binds": extra.get("binds", []),
-                "hide": extra.get("hide", []), "ovl": f"/dev/shm/seethis-ovl-{mid}", "devpts": plan.get("has_pty", False),
+                "hide": extra.get("hide", []), "ovl": f"/dev/shm/seethis-ovl-{mid}",
+                # again right before criu restore, as root: prepare_restore may have wiped and rebuilt its own
+                # dirs (session: run/tmp, where Chrome's SingletonSocket is bound)
+                "mkdirs": plan.get("all_dirs", plan.get("dirs", [])), "uid": os.getuid(), "gid": os.getgid(), "devpts": plan.get("has_pty", False),
                 "unit": f"seethis-{t.kind}-{mid}"}
         r = rootop("restore", spec, stage)
         if not r.get("ok"):
