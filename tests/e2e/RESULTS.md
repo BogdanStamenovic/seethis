@@ -5,6 +5,12 @@ Each row is a fresh instance moved once with the real `seethis send HOST --pick 
 
 - seethis-vm is a virtme-ng guest on archserver (tests/e2e/vm.sh): own kernel instance and PID space, private /run and /dev/shm, but it sees the host's files, so every library is identical and the pre-staging of differing files ("pre-staged" column) is NOT exercised. Its pids are NOT offset (VM_PID_OFFSET unset): a fresh guest's low pids are taken on archserver, so the VM -> archserver rows exercise restore into a fresh pid ns. Data goes through the ssh tunnel (slirp), not direct TCP.
 
+**Open observation, batch 15 (07:51, main 60d3fec):** aliens moved VM -> archserver showed fps 40 -> 23 and
+16 -> 13 in the 1.5 s right after arrival, while archserver -> VM held 40 (cap). Not the new post-commit late
+hook: for these moves its log says it ran 0.0 s. Not a speed-up, so not the clock bug the check guards
+against. Load average on archserver was ~3 on 12 threads with the VM running. Not yet told apart: an arrival
+transient vs a busy box. run.py now also samples fps ~5 s after arrival with the load average (detail only).
+
 **Update, batches 9-13 (06:42-07:12, main up to a1789fb), all on the VM rig, 0 RIG failures.** The table below
 is still batch 3's; a full rerun on current main (batch 14, `tests/e2e/vm-batch-14.txt`) is written but not run
 (no VM memory before the 08:02Z poweroff). Rows since, all PASS unless said:

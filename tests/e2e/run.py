@@ -206,6 +206,12 @@ class GameCase:
                         and s2["player_x"] != m0["player_x"]:
                     moved_ok = True
                     break
+            # fps again ~5 s after arrival: tells an arrival transient (cold pages, B's post-move work) from a busy
+            # box (v2a showed 40 -> 23 and 16 -> 13 in batch 15 while a2v held 40). Detail only, not a check.
+            time.sleep(max(0.0, 5 - (time.time() - s1["wall"])))
+            l0 = h.gctl("state", g, sid); time.sleep(1.5); l1 = h.gctl("state", g, sid)
+            fps_late = (l1["frames"] - l0["frames"]) / (l1["wall"] - l0["wall"])
+            load = h.sh("cut -d' ' -f1 /proc/loadavg", check=False).stdout.strip()
             checks = {
                 "same process (token)": s1["token"] == pre["token"],
                 "score kept (>=)": s1["score"] >= pre["score"],
@@ -218,7 +224,7 @@ class GameCase:
                 f"game not sped up (fps {pre['fps']:.0f} -> {fps:.0f}, cap 40)": fps <= 1.3 * max(40, pre["fps"]),
             }
             detail = (f"score {pre['score']}->{s1['score']}, frames {pre['frames']}->{s1['frames']}->{s2['frames']}, "
-                      f"Right/Left key: player_x {m0['player_x']}->{s2['player_x']}, fps {pre['fps']:.0f}->{fps:.0f}, "
+                      f"Right/Left key: player_x {m0['player_x']}->{s2['player_x']}, fps {pre['fps']:.0f}->{fps:.0f} (+5 s: {fps_late:.0f}, load {load}), "
                       f"mono +{s1['mono'] - pre['mono']:.1f} s / ticks +{(s1['ticks'] - pre['ticks']) / 1000:.1f} s "
                       f"over wall {s1['wall'] - pre['wall']:.1f} s, timens {pre['timens']}->{s1['timens']}")
         elif g == "bsu":
