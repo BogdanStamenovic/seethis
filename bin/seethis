@@ -42,7 +42,7 @@ case "${1:-}" in
   run|view|sessions|exec|stop|logs) exec python3 "$ROOT/src/seethis/session.py" "$@" ;;
   chrome) shift; exec python3 "$ROOT/src/seethis/adapters/chrome.py" "$@" ;;
   launcher) shift; exec python3 "$ROOT/src/seethis/launcher.py" "$@" ;;
-  send|receive|resolve|list|term|gc)
+  send|receive|resolve|doctor|list|term|gc)
     PY=$ROOT/.venv/bin/python; [ -x "$PY" ] || { echo "seethis: $ROOT/.venv is missing (run: ownbox update seethis)" >&2; exit 1; }
     PYTHONPATH=$ROOT/src exec "$PY" -m seethis.beam.cli "$@" ;;
   check) check ;;
