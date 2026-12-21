@@ -342,7 +342,7 @@ def restore_here(plan: dict, prov, meta: dict, stage: str) -> dict:
                 "files": [[staging.cas_path(plan["hashes"][p]), p] for p in plan.get("differ", [])],
                 "args": list(t.criu_restore_args) + list(extra.get("restore_args", [])),
                 "env": extra.get("env", {}), "netns": extra.get("netns"), "binds": extra.get("binds", []),
-                "hide": extra.get("hide", []), "ovl": f"/dev/shm/seethis-ovl-{mid}",
+                "hide": extra.get("hide", []), "ovl": f"/dev/shm/seethis-ovl-{mid}-{uuid.uuid4().hex[:6]}",  # per attempt: a retry must not meet the last one's dirs
                 # again right before criu restore, as root: prepare_restore may have wiped and rebuilt its own
                 # dirs (session: run/tmp, where Chrome's SingletonSocket is bound)
                 "adopt_tty": meta.get("adopt_tty"),
