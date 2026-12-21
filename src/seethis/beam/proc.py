@@ -181,10 +181,11 @@ def _unix_table() -> dict[int, dict]:
     return out
 
 
-def _inet_table() -> dict[int, dict]:
+def _inet_table(in_ns_of: int | None = None) -> dict[int, dict]:
     out: dict[int, dict] = {}
+    base = f"/proc/{in_ns_of}/net" if in_ns_of else "/proc/net"
     for proto in ("tcp", "tcp6", "udp", "udp6"):
-        for line in read(f"/proc/net/{proto}").splitlines()[1:]:
+        for line in read(f"{base}/{proto}").splitlines()[1:]:
             f = line.split()
             if len(f) < 10:
                 continue
@@ -230,10 +231,14 @@ class TreeInfo:
         return self.fsroot + path
 
 
-def inspect(root: int, pids: list[int] | None = None) -> TreeInfo:
+def inspect(root: int, pids: list[int] | None = None, own_netns: bool = False) -> TreeInfo:
+    """own_netns: the tree lives in a net namespace of its own (a seethis session); its
+    processes must share the root's netns, and sockets are looked up in that netns."""
     pids = pids or tree(root)
     ti = TreeInfo(root, pids)
     myns = {k: ns(os.getpid(), k) for k in ("net", "pid", "mnt")}
+    if own_netns:
+        myns["net"] = ns(root, "net")
     if ns(root, "mnt") and ns(root, "mnt") != myns["mnt"]:
         ti.fsroot = f"/proc/{root}/root"
     unix = inet = None
@@ -285,7 +290,7 @@ def inspect(root: int, pids: list[int] | None = None) -> TreeInfo:
     if sid != root:
         ti.shell_job = True
     if inos:
-        unix, inet = _unix_table(), _inet_table()
+        unix, inet = _unix_table(), _inet_table(root if own_netns else None)
         tree_inos = set(inos)
         for ino, p in inos.items():
             if ino in unix:
@@ -308,7 +313,7 @@ def inspect(root: int, pids: list[int] | None = None) -> TreeInfo:
                     if s["st"] == TCP_LISTEN:
                         ti.listen_ports.append(s["local"])
                         host = s["local"].rsplit(":", 1)[0]
-                        if host not in ("0.0.0.0", "127.0.0.1", "[0000:0000:0000:0000:0000:0000:0000:0000]",
+                        if not own_netns and host not in ("0.0.0.0", "127.0.0.1", "[0000:0000:0000:0000:0000:0000:0000:0000]",
                                         "[0000:0000:0000:0000:0000:0000:0000:0001]"):
                             ti.blockers.append(f"{comm(p)} ({p}) listens on {s['local']}, an address only this machine has")
                     elif s["st"] == TCP_ESTABLISHED:
