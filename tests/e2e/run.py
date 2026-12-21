@@ -1,0 +1,314 @@
+#!/usr/bin/env python3
+"""End-to-end suite for `seethis send`: start real software on one machine, move it with the real CLI,
+check on the other machine by program that its state came along and that it keeps running.
+
+  tests/e2e/run.py [--cases a,b,...] [--dirs a2l,l2a] [--list] [--keep] [--no-write]
+
+Machines: archserver ("a", local, this checkout) and the laptop ("l", `ssh arch`, a dev checkout at
+~/seethis-dev/<branch>, rsynced by the runner unless --no-sync). Each case runs once per direction, on a
+fresh instance started on the source. The table goes to stdout and tests/e2e/RESULTS.md (and .json).
+
+A case is a class with start(src) -> ctx (ctx["pick"] is the `seethis send --pick` id), before(src, ctx)
+-> state, after(dst, ctx, state) -> (ok, detail), stop(host, ctx). Cases owned by other workers live in
+tests/e2e/cases/*.py and export CASES = [instance, ...]; they are picked up automatically.
+Stdlib only: it runs with the system python3.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime
+import glob
+import importlib.util
+import json
+import os
+import shlex
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
+BRANCH = subprocess.run(["git", "-C", REPO, "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True).stdout.strip()
+
+
+class Host:
+    def __init__(self, key, name, ssh, repo, peer_name):
+        self.key, self.name, self.ssh, self.repo, self.peer_name = key, name, ssh, repo, peer_name
+
+    def sh(self, cmd: str, check=True, timeout=300) -> subprocess.CompletedProcess:
+        argv = ["bash", "-c", cmd] if not self.ssh else ["ssh", "-o", "BatchMode=yes", self.ssh, "bash -c " + shlex.quote(cmd)]
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+        if check and r.returncode != 0:
+            raise CaseError(f"[{self.name}] {cmd}\nrc={r.returncode}\n{r.stdout[-2000:]}{r.stderr[-2000:]}")
+        return r
+
+    def py(self, script: str, *args, check=True, timeout=300) -> str:
+        return self.sh(" ".join(["python3", shlex.quote(f"{self.repo}/{script}"), *map(shlex.quote, map(str, args))]),
+                       check=check, timeout=timeout).stdout
+
+    def gctl(self, *args):
+        out = self.py("tests/e2e/games/gctl.py", *args)
+        return json.loads(out) if out.strip() else None
+
+    @property
+    def seethis(self):
+        return f"{self.repo}/bin/seethis"
+
+
+A = Host("a", "archserver", None, REPO, "archserver")
+L_HOME = os.environ.get("E2E_LAPTOP_HOME", "/home/bodas")
+L = Host("l", "laptop", "arch", f"{L_HOME}/seethis-dev/{BRANCH}", "arch")
+DIRS = {"a2l": (A, L), "l2a": (L, A)}
+
+
+class CaseError(Exception):
+    pass
+
+
+def send(src: Host, dst: Host, pick: str, extra_env: str = "") -> dict:
+    # the source runs the real CLI; B runs the destination's dev checkout (SEETHIS_REMOTE)
+    remote = f"{dst.repo}/bin/seethis"
+    cmd = (f"SEETHIS_REMOTE='{remote}' SEETHIS_NS_PREFIX=bg {extra_env} "
+           f"{src.seethis} send {dst.peer_name} --pick {shlex.quote(pick)} --yes --json")
+    t0 = time.time()
+    r = src.sh(cmd, check=False, timeout=900)
+    wall = time.time() - t0
+    out = r.stdout
+    try:
+        res = json.loads(out[out.index("{"):])
+    except ValueError:
+        res = {"ok": False, "error": (out + r.stderr).strip()[-500:]}
+    res["wall_s"] = round(wall, 2)
+    res["rc"] = r.returncode
+    res["cmd"] = cmd
+    res["stderr"] = r.stderr.strip()[-800:]
+    return res
+
+
+# ------------------------------------------------------------------ game cases
+
+def thumb_diff(a: dict, b: dict) -> float:
+    """mean absolute difference of two 160x100 grayscale thumbnails, 0..1"""
+    x, y = bytes.fromhex(a["thumb"]), bytes.fromhex(b["thumb"])
+    if len(x) != len(y):
+        return 1.0
+    return sum(abs(p - q) for p, q in zip(x, y)) / (255 * len(x))
+
+
+class GameCase:
+    def __init__(self, game):
+        self.game = game
+        self.name = f"game-{game}"
+
+    def start(self, h):
+        ctx = h.gctl("start", self.game)
+        ctx["pick"] = f"session:{ctx['sid']}"
+        return ctx
+
+    def before(self, h, ctx):
+        g, sid = self.game, ctx["sid"]
+        if g == "aliens":
+            h.gctl("drive", g, sid, "play")
+            return h.gctl("state", g, sid)
+        if g == "bsu":
+            h.gctl("drive", g, sid, "play")
+            h.gctl("drive", g, sid, "pause")
+            s1 = h.gctl("state", g, sid)
+            time.sleep(0.5)
+            s2 = h.gctl("state", g, sid)
+            return {"f1": s1, "noise": thumb_diff(s1, s2)}
+        if g == "nethack":
+            h.gctl("drive", g, sid, "play")
+            return h.gctl("state", g, sid)
+
+    def after(self, h, ctx, pre):
+        g, sid = self.game, ctx["sid"]
+        if g == "aliens":
+            s1 = h.gctl("state", g, sid)
+            h.gctl("drive", g, sid, "move")
+            s2 = h.gctl("state", g, sid)
+            checks = {
+                "same process (token)": s1["token"] == pre["token"],
+                "score kept (>=)": s1["score"] >= pre["score"],
+                "frames continued, not restarted": s1["frames"] >= pre["frames"] and s1["rounds"] >= pre["rounds"],
+                "advances after move": s2["frames"] > s1["frames"],
+                "input works after move": s2["player_x"] != s1["player_x"] or s2["rounds"] != s1["rounds"],
+            }
+            detail = (f"score {pre['score']}->{s1['score']}, frames {pre['frames']}->{s1['frames']}->{s2['frames']}, "
+                      f"player_x {s1['player_x']}->{s2['player_x']}")
+        elif g == "bsu":
+            s1 = h.gctl("state", g, sid)
+            d1 = thumb_diff(pre["f1"], s1)
+            h.gctl("drive", g, sid, "unpause")
+            h.gctl("drive", g, sid, "move")
+            s2 = h.gctl("state", g, sid)
+            time.sleep(0.3)
+            s3 = h.gctl("state", g, sid)
+            dmoved = thumb_diff(pre["f1"], s3)
+            # paused: the frame after the move must match the frame before it as closely as two paused
+            # frames on the source match each other (the "paused" text pulses, the fps counter changes)
+            lim = max(3 * pre["noise"], 0.01)
+            checks = {
+                f"paused frame equal (diff {d1:.4f} <= {lim:.4f})": d1 <= lim,
+                "advances after unpause": s2["sha256"] != s3["sha256"],
+                "differs from pre-move frame once played": dmoved > d1,
+            }
+            detail = f"frame diff pre/post {d1:.4f} (noise {pre['noise']:.4f}), after play {dmoved:.4f}"
+        else:
+            s1 = h.gctl("state", g, sid)
+            h.gctl("drive", g, sid, "play")
+            s2 = h.gctl("state", g, sid)
+            checks = {
+                "screen identical": s1["screen"] == pre["screen"],
+                "turns advance after input": (s2["turn"] or 0) > (s1["turn"] or 0),
+            }
+            detail = f"turn {pre['turn']}->{s1['turn']}->{s2['turn']}"
+        bad = [k for k, v in checks.items() if not v]
+        return not bad, detail + ("" if not bad else "; FAILED: " + ", ".join(bad))
+
+    def stop(self, h, ctx):
+        h.gctl("stop", ctx["sid"])
+
+
+# ------------------------------------------------------------------ CLI tree case
+
+class CliTreeCase:
+    """A plain background program (no session): a Python counter, its count read through SIGUSR1."""
+    name = "cli-tree"
+
+    def start(self, h):
+        out = h.py("tests/e2e/cli_counter.py", "start")
+        ctx = json.loads(out)
+        ctx["pick"] = f"tree:{ctx['pid']}"
+        time.sleep(1)
+        return ctx
+
+    def before(self, h, ctx):
+        return json.loads(h.py("tests/e2e/cli_counter.py", "state", ctx["pid"]))
+
+    def after(self, h, ctx, pre):
+        s1 = json.loads(h.py("tests/e2e/cli_counter.py", "state", ctx["pid"]))
+        time.sleep(0.5)
+        s2 = json.loads(h.py("tests/e2e/cli_counter.py", "state", ctx["pid"]))
+        checks = {"same process (token)": s1["token"] == pre["token"], "count kept": s1["n"] >= pre["n"],
+                  "keeps counting": s2["n"] > s1["n"], "runs on the destination": s1["host"] != pre["host"]}
+        bad = [k for k, v in checks.items() if not v]
+        return not bad, f"n {pre['n']}->{s1['n']}->{s2['n']} on {s1['host']}" + ("" if not bad else "; FAILED: " + ", ".join(bad))
+
+    def stop(self, h, ctx):
+        h.sh(f"kill {ctx['pid']} 2>/dev/null", check=False)
+
+
+BUILTIN = [CliTreeCase(), GameCase("aliens"), GameCase("bsu"), GameCase("nethack")]
+
+
+def load_cases():
+    cases = list(BUILTIN)
+    for f in sorted(glob.glob(os.path.join(HERE, "cases", "*.py"))):
+        spec = importlib.util.spec_from_file_location(f"e2e_case_{os.path.basename(f)[:-3]}", f)
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        spec.loader.exec_module(mod)
+        cases += getattr(mod, "CASES", [])
+    return cases
+
+
+# ------------------------------------------------------------------ runner
+
+def mb(x):
+    return f"{x / 1e6:.1f}" if isinstance(x, (int, float)) else "-"
+
+
+def run_one(case, dname):
+    src, dst = DIRS[dname]
+    row = {"case": case.name, "dir": f"{src.name} -> {dst.name}", "ok": False, "detail": "", "send": {}}
+    ctx = None
+    moved = False
+    try:
+        ctx = case.start(src)
+        pre = case.before(src, ctx)
+        res = send(src, dst, ctx["pick"], getattr(case, "send_env", ""))
+        row["send"] = res
+        if not res.get("ok"):
+            row["detail"] = f"send failed: {res.get('error', '')}".strip()[:400]
+            return row
+        moved = True
+        ok, detail = case.after(dst, ctx, pre)
+        row["ok"], row["detail"] = ok, detail
+    except CaseError as e:
+        row["detail"] = f"harness error: {str(e)[:400]}"
+    except Exception as e:  # a crashed case must not take the suite down
+        row["detail"] = f"{type(e).__name__}: {str(e)[:400]}"
+    finally:
+        if ctx is not None and not ARGS.keep:
+            for h in ((dst, src) if moved else (src, dst)):
+                try:
+                    case.stop(h, ctx)
+                except Exception:
+                    pass
+    return row
+
+
+def table(rows):
+    hdr = ("| case | direction | result | freeze -> running (s) | dump (s) | transfer (s) | pre-staged (MB wire) "
+           "| image (MB raw / wire) | send wall (s) | detail |")
+    out = [hdr, "|" + "---|" * 10]
+    for r in rows:
+        s = r["send"]
+        out.append(f"| {r['case']} | {r['dir']} | {'PASS' if r['ok'] else 'FAIL'} | {s.get('freeze_to_running_s', '-')} | "
+                   f"{s.get('dump_s', '-')} | {s.get('transfer_s', '-')} | {mb(s.get('prestage_wire'))} | "
+                   f"{mb(s.get('image_raw'))} / {mb(s.get('image_wire'))} | {s.get('wall_s', '-')} | "
+                   f"{r['detail'].replace('|', '/').replace(chr(10), ' ')} |")
+    return "\n".join(out)
+
+
+def sync_laptop():
+    subprocess.run(["rsync", "-a", "--delete", "--exclude", ".venv", "--exclude", "spike/.venv", "--exclude", "spike/*/bin",
+                    "--exclude", "spike/*/work*", "--exclude", "tests/e2e/RESULTS.*", REPO + "/", f"arch:seethis-dev/{BRANCH}/"], check=True)
+    L.sh(f"cd {L.repo} && ( [ -x .venv/bin/python ] || uv venv -q -p /usr/bin/python3.14 .venv ) && "
+         f"uv pip install -q -p .venv/bin/python cryptography && bash tests/e2e/games/fetch.sh >/dev/null")
+    A.sh(f"bash {A.repo}/tests/e2e/games/fetch.sh >/dev/null")
+
+
+def main():
+    global ARGS
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--cases", default="")
+    ap.add_argument("--dirs", default="a2l,l2a")
+    ap.add_argument("--list", action="store_true")
+    ap.add_argument("--keep", action="store_true", help="do not stop the moved things afterwards")
+    ap.add_argument("--no-sync", action="store_true")
+    ap.add_argument("--no-write", action="store_true")
+    ARGS = ap.parse_args()
+    cases = load_cases()
+    if ARGS.list:
+        print("\n".join(c.name for c in cases))
+        return 0
+    if ARGS.cases:
+        want = ARGS.cases.split(",")
+        cases = [c for c in cases if c.name in want]
+    if not ARGS.no_sync:
+        sync_laptop()
+    rows = []
+    for c in cases:
+        for d in ARGS.dirs.split(","):
+            r = run_one(c, d)
+            rows.append(r)
+            print(f"{'PASS' if r['ok'] else 'FAIL'} {r['case']} {r['dir']}: {r['detail']}", flush=True)
+    t = table(rows)
+    print(t)
+    if not ARGS.no_write:
+        stamp = datetime.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M %Z")
+        rev = subprocess.run(["git", "-C", REPO, "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
+        with open(os.path.join(HERE, "RESULTS.md"), "w") as f:
+            f.write(f"# seethis e2e results\n\nRun {stamp}, branch {BRANCH} at {rev}, `tests/e2e/run.py "
+                    f"{' '.join(sys.argv[1:])}`.\nEach row is a fresh instance moved once with the real "
+                    f"`seethis send HOST --pick ID --yes`; checks are by program (see run.py).\n\n{t}\n")
+        with open(os.path.join(HERE, "RESULTS.json"), "w") as f:
+            json.dump(rows, f, indent=1)
+    return 0 if all(r["ok"] for r in rows) else 1
+
+
+ARGS = None
+if __name__ == "__main__":
+    sys.exit(main())

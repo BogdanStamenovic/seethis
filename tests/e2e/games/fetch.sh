@@ -24,9 +24,10 @@ import sys
 b = open(sys.argv[1], "rb").read()
 old, new = b"/etc/nethack/sysconf\0", b"/tmp/bg-nethack/sysc\0"
 assert len(old) == len(new) and b.count(old) == 1, "sysconf path not found once"
-open(sys.argv[1] + ".bg", "wb").write(b.replace(old, new))
+# write beside and rename: a running nethack keeps its old inode ("Text file busy" otherwise)
+open(sys.argv[1] + ".bg.new", "wb").write(b.replace(old, new))
 PY
-chmod +x $G/root/usr/lib/nethack/nethack.bg
+chmod +x $G/root/usr/lib/nethack/nethack.bg.new; cmp -s $G/root/usr/lib/nethack/nethack.bg.new $G/root/usr/lib/nethack/nethack.bg && rm $G/root/usr/lib/nethack/nethack.bg.new || mv -f $G/root/usr/lib/nethack/nethack.bg.new $G/root/usr/lib/nethack/nethack.bg
 [ -x $G/venv/bin/python ] || uv venv -q -p /usr/bin/python3.14 $G/venv
 uv pip install -q -p $G/venv/bin/python pygame-ce==2.5.8 python-xlib==0.33 pillow
 # helpers that run inside the moved tree live beside the games (same path on both machines)
