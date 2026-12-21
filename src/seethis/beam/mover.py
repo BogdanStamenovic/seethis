@@ -329,8 +329,9 @@ def restore_here(plan: dict, prov, meta: dict, stage: str) -> dict:
     try:
         if os.environ.get("SEETHIS_FAULT") == "restore":
             raise RuntimeError("SEETHIS_FAULT=restore: failing the restore on purpose (test)")
-        carried = carry_in(stage, mid, meta.get("carry_dirs", []))
+        # provider first: it may create (root-owned) dirs that carried files land in
         extra = prov.prepare_restore(meta) or {}
+        carried = carry_in(stage, mid, meta.get("carry_dirs", []))
         spec = {"img": os.path.join(stage, "img"), "stage": stage,
                 "files": [[staging.cas_path(plan["hashes"][p]), p] for p in plan.get("differ", [])],
                 "args": list(t.criu_restore_args) + list(extra.get("restore_args", [])),
