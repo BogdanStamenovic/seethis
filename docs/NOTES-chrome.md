@@ -85,11 +85,11 @@ preventScroll, caret, then scroll last).
 | in-process, B = "desktop" (Xvnc stand-in) with a test keyring holding a different secret | archserver | PASS: v11 re-encrypted for B's key (2 cookie rows), login "alice" | wall 1.53 s, 1.25 MB wire |
 | `seethis send seethis-vm --pick chrome-carry:PID` | VM | PASS: login "alice", all tabs equal, video playing | |
 
-### Send-style cycles on one host (after the JIT fix)
+### Send-style cycles on one host (first with `--jitless`; see 18 for the later, narrower flag)
 
 | run | result | numbers |
 |---|---|---|
-| without `--jitless` | 4/4 FAIL: form tab dead after the capture | |
+| plain Chrome (V8 uses PKU) | 4/4 FAIL: form tab dead after the capture | |
 | 10 cycles, fresh session each: video + login/history + form | 10/10 PASS, 0 crash dumps, 0 repairs | dump 0.52-1.21 s, image ~452 MB, restore 0.30-0.51 s, post-resume check 2.1 s |
 | 10 cycles, fresh session each, + YouTube playing | 10/10 PASS, 0 repairs (1 cycle left one crash dump of unknown origin; every check passed) | dump 0.71-0.91 s, image 715-828 MB, restore 0.41-0.52 s |
 | ONE session moved 15 times in a row, with YouTube (after core's crashpad fix) | 15/15 hops restored and ran; YouTube repaired by reload once; last 4 hops PASS on the corrected storage check | dump 0.51-0.76 s, restore 0.54-0.90 s |
@@ -139,18 +139,24 @@ cookies equal, every playing video at >= its frozen time and advancing.
 17. `tests/e2e/chrome_local_cycle.py` is now stale: it runs criu with `nsenter --net` only, but sessions have
     their own mount ns since session-9d's change, so the dump fails on a host mount (`~/.kinreply ...
     unsupported id`). The real path is `seethis send`, whose rootops enters the session's mount ns.
-18. **The "dead form tab after arrival" (16) was V8's JIT, not the form.** One-host send-style cycles
-    (`tests/e2e/chrome_send_cycle.py`: rootops dump/restore with a move's specs, fresh pid ns, B's hooks,
-    pause/resume/post_commit) reproduced it 4/4. Bisected: verify passes, the tab lives 30 s untouched,
-    every single expression (storage, cookie, layout, selection) answers, but the capture script as a whole
-    kills the tab, and so does a plain `for` loop of 1e5 iterations on any page (100 iterations: fine). The
-    renderer dies with SIGTRAP (V8 CHECK; minidump code 0x5 in the session's Crash Reports) and the browser
-    does not notice, so the tab looks hung with all threads idle. YouTube's player is hot JS: the same thing.
-    Ruled out: `ss -K` (keeps 127/8 and the session address), focus/IME, sync storage/cookie IPC, layout,
-    PKU (no protection keys in use), CET shadow stacks (off), V8 code-space double mapping (code space is one
-    private 512 MB rwxp range), `--no-sparkplug` and `--no-short-builtin-calls` (each still crashes).
-    **Fix: `--js-flags=--jitless`** for session Chromes. Cost: hot JS ~15x slower (a 1e8 loop 1.5 s), no
-    WebAssembly. `SEETHIS_CHROME_JIT=1` keeps the JIT for a session that will not move.
+18. **The "dead form tab after arrival" (16) was V8's use of memory protection keys, not the form.**
+    One-host send-style cycles (`tests/e2e/chrome_send_cycle.py`: rootops dump/restore with a move's specs,
+    fresh pid ns, B's hooks, pause/resume/post_commit) reproduced it 4/4. Bisected: verify passes, the tab
+    lives 30 s untouched, every single expression (storage, cookie, layout, selection) answers, but the
+    capture script as a whole kills the tab, and so does a plain `for` loop of 1e5 iterations on any page
+    (100 iterations: fine). The renderer dies with SIGTRAP (V8 CHECK; minidump code 0x5 in the session's
+    Crash Reports) and the browser does not notice, so the tab looks hung. YouTube's player: the same.
+    gdb on a restored renderer: the trap sits right after a call that set errno 22. `strace -Z`:
+    `pkey_mprotect(0x283fc000c000, 16384, PROT_READ|PROT_WRITE, 1) = -1 EINVAL`, then SIGTRAP. V8 allocated
+    PKU key 1 before the dump; criu 4.3.1 restores the memory but not the process's key allocation, so every
+    pkey_mprotect with that key fails afterwards. This is generic: anything using pkey_alloc (V8 in Node,
+    Electron) breaks the same way on a PKU CPU (the Ryzen 5 5600 here has it).
+    Dead ends on the way: `ss -K` (keeps 127/8 and the session address), focus/IME, sync storage/cookie IPC,
+    layout, CET shadow stacks (off), V8 code-space double mapping (one private 512 MB rwxp range),
+    `--no-sparkplug`, `--no-short-builtin-calls`. My first PKU check was wrong: smaps showed no page with a
+    key, because the key was allocated but not yet applied to the pages I looked at.
+    **Fix: `--js-flags=--no-memory-protection-keys`** (JIT and WebAssembly stay on; a 1e8 loop 0.14 s).
+    `--jitless` also fixes it (1.25 s, no wasm) and stays available as `SEETHIS_CHROME_JIT=jitless`.
 19. Crashpad was adopted by the pid-ns init after a restore, so a moved session could not move again
     ("connected to a process outside the tree"). core-98 fixed it in rootops (crit rewrites pstree.img).
 20. YouTube's player sometimes gives up after the restore resets its media connections ("Something went
@@ -172,8 +178,8 @@ cookies equal, every playing video at >= its frozen time and advancing.
   WebGL pages will be slow.
 - **Established connections** to the outside are closed on restore (`--tcp-close` / `ss -K`); pages reconnect.
   YouTube's player re-fetches; a WebSocket app sees a reconnect.
-- **No JIT** in a session Chrome (see 18): hot JS is ~15x slower and WebAssembly is off. Sites that need
-  wasm (some editors, games, video calls) will not work in a movable Chrome.
+- **No PKU hardening of V8's JIT** in a session Chrome (see 18): `--no-memory-protection-keys` turns off the
+  write protection of JIT memory by protection keys. JIT and WebAssembly work.
 - **YouTube** images are sometimes unrestorable (see 6). The mover retries with a fresh dump; each attempt
   freezes the browser again for ~1-3 s.
 - **chrome-carry is not a freeze**: JS heap state (in-memory variables, unsaved app state that is not in a form
