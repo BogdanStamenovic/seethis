@@ -382,9 +382,19 @@ def cmd_gc(a) -> int:
               f"({len(used)} in use by restored trees); {st['overlays']} overlay dirs")
         return 0
     r = staging.gc(cap=None if a.max_mb is None else int(a.max_mb * 1024 * 1024), dry_run=a.dry_run)
-    from .mover import lock_sweep, scope_sweep
+    from .mover import lock_sweep, scope_sweep, session_sweep
     r["criu_locks"] = lock_sweep(a.dry_run)
     r["scopes"] = scope_sweep(a.dry_run)
+    r["sessions"] = session_sweep(a.dry_run)
+    ss = r["sessions"]
+    if not a.json:
+        if "error" in ss:
+            print(f"session leftovers: not swept: {ss['error']}")
+        else:
+            print(f"session leftovers (no process left in their netns): {len(ss['removed'])} "
+                  f"{'found' if a.dry_run else 'removed'}" + (f" ({', '.join(ss['removed'])})" if ss["removed"] else "")
+                  + (f"; left alone, no record here: {', '.join(ss['unknown_netns'])}" if ss["unknown_netns"] else "")
+                  + (f"; live but the record names a dead pid: {', '.join(ss['stale_pid'])}" if ss["stale_pid"] else ""))
     sc = r["scopes"]
     if not a.json:
         print(f"restored copies of aborted moves: {len(sc['stopped'])} {'found' if a.dry_run else 'stopped'}"

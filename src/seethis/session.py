@@ -39,6 +39,7 @@ import signal
 import socket
 import subprocess
 import sys
+import re
 import threading
 import time
 
@@ -405,6 +406,49 @@ def helper_main(sid: str) -> None:
 
 
 MOVE_HOLD = 600
+
+
+def sweep_orphans(dry_run: bool) -> dict:
+    """Root: sessions whose plumbing outlived the program (batch 7: a move's cleanup on A stopped
+    half-way and left helper, netns and run dir). Liveness is "a process in the session's netns",
+    never meta.json's pid: after a local rollback the tree runs under new pids while the record
+    still names the old root (80c4a3 on 2026-12-21), so judging by pid would kill a live session.
+    Removed: no process in the netns, no move marker younger than MOVE_HOLD, older than a minute.
+    Only listed: netns that look like ours but have no record here (another SEETHIS_SESSION_DIR, or
+    a session mid-move elsewhere), and live sessions whose record names a dead pid."""
+    out = {"removed": [], "unknown_netns": [], "stale_pid": []}
+    known = set()
+    for sid in sorted(os.listdir(STATE)) if os.path.isdir(STATE) else []:
+        m = read_meta(sid)
+        if not m:
+            continue
+        ns = m.get("netns") or names(sid)[0]
+        known.add(ns)
+        ino = netns_inode(f"/run/netns/{ns}")
+        n = len(procs_in_netns(ino)) if ino else 0
+        mk = os.path.join(sess_dir(sid), "moving")
+        holding = os.path.exists(mk) and time.time() - os.path.getmtime(mk) < MOVE_HOLD
+        young = time.time() - (m.get("started") or 0) < 60
+        if n:
+            if m.get("pid") and not os.path.exists(f"/proc/{m['pid']}"):
+                out["stale_pid"].append(sid)
+            continue
+        if holding or young:
+            continue
+        out["removed"].append(sid)
+        if dry_run:
+            continue
+        hp = m.get("helper_pid")
+        if hp and is_helper(hp, sid):
+            try:
+                os.kill(hp, signal.SIGTERM)
+            except OSError:
+                pass
+        teardown(sid)
+    for ns in sorted(os.listdir("/run/netns")) if os.path.isdir("/run/netns") else []:
+        if ns not in known and re.fullmatch(r"[a-z]+-[0-9a-f]{6}", ns):
+            out["unknown_netns"].append(ns)
+    return out
 
 
 def pulse_socket(user: str) -> str | None:
@@ -1344,6 +1388,8 @@ def main() -> None:
             _mark(rest[0], rest[1])
         elif op == "_teardown":
             teardown(rest[0])
+        elif op == "_sweep":
+            print(json.dumps(sweep_orphans(rest[0] == "dry")))
         else:
             sys.exit(f"unknown internal op {op}")
         return
