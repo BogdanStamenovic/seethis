@@ -8,7 +8,7 @@ port = int(os.environ.get("TK_PORT", "47201"))
 u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); u.bind(("0.0.0.0", port)); u.setblocking(False)
 root = tk.Tk(); root.geometry("+0+0"); root.title("tkstate")
 n = tk.IntVar(value=0); lab = tk.Label(root, font=("Monospace", 28), bg="white"); lab.pack()
-ent = tk.Entry(root, font=("Monospace", 20), width=30); ent.pack(); ent.focus_force()
+ent = tk.Entry(root, font=("Monospace", 20), width=30, insertofftime=0); ent.pack(); ent.focus_force()  # no blink: stable screenshots
 cv = tk.Canvas(root, width=600, height=200, bg="#203040"); cv.pack()
 seq = [random.random() for _ in range(5)]
 def tick():
