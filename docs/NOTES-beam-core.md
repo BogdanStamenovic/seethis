@@ -207,3 +207,9 @@ Earlier VM run (7/7, before the pid ns change) had the same shape: 0.18-0.48 s.
 - A failed rollback deleted the image, the only copy left. Now the image is kept, plus seethis restore-kept. (fb2afea)
 - "Unable to detach from PID": two handover.py runs at once (a VM batch and my unshimmed run) shared one work dir and kill pattern. A harness collision, not a seethis bug; the work dir is now per run.
 - Mistake of mine: I ran handover.py without the shim and hit seethis-vm during games-a7's batch. Rule: the VM only through games-a7's runner; shim runs set E2E_B=fakehost.
+- Batches 11-12, run on two machines (2026-12-21, main 736a105 / a1789fb): everything passed.
+  - handover: 20/20.
+  - Session rollback by restore, both directions: the game came back with a live meta pid.
+  - latefiles moving out of the VM: 7 late files carried, the program kept counting.
+  - Chrome session moving out of the VM: 3/3 with protection keys on; batch 10's model.tflite failure did not recur.
+  - session-9d's tmpfile_move A->B->A: the /tmp files were inside the session on B, and nothing landed in B's host /tmp (b3c7326).
