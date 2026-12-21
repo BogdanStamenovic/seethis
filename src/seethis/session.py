@@ -1185,11 +1185,12 @@ def _priv_or_local(*args: str) -> None:
 
 
 def priv_prepare(meta: dict) -> None:
-    """Root, on B: same address, same netns name, DNS helper, run dir."""
+    """Root, on B (or on A for core's `seethis restore-kept` after a failed rollback): same address, same
+    netns name, DNS helper, run dir. Leftovers of the same session are replaced once nothing runs there."""
     sid, k = meta["id"], meta["k"]
     ns, veth = meta["netns"], veth_for(meta["netns"])
     old = read_meta(sid)
-    if old and alive(old.get("pid")):
+    if old and live_root(old):  # by netns: after a local rollback the record may name a dead pid
         raise RuntimeError(f"session {sid} is already running here")
     # leftovers of this same session (e.g. it lived here before and moved away): remove them,
     # but only if nothing runs in that netns any more
