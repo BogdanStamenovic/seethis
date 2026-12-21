@@ -5,6 +5,21 @@ Each row is a fresh instance moved once with the real `seethis send HOST --pick 
 
 - seethis-vm is a virtme-ng guest on archserver (tests/e2e/vm.sh): own kernel instance and PID space, private /run and /dev/shm, but it sees the host's files, so every library is identical and the pre-staging of differing files ("pre-staged" column) is NOT exercised. Its pids are NOT offset (VM_PID_OFFSET unset): a fresh guest's low pids are taken on archserver, so the VM -> archserver rows exercise restore into a fresh pid ns. Data goes through the ssh tunnel (slirp), not direct TCP.
 
+**Update, batches 9-13 (06:42-07:12, main up to a1789fb), all on the VM rig, 0 RIG failures.** The table below
+is still batch 3's; a full rerun on current main (batch 14, `tests/e2e/vm-batch-14.txt`) is written but not run
+(no VM memory before the 08:02Z poweroff). Rows since, all PASS unless said:
+- game-aliens, game-bsu, chrome-session-local: a2v and v2a (batch 11), each also checking that after `seethis
+  stop` gc lists nothing on either side (session-9d 6d5c19a; batch 9 had left a stopped session half-alive).
+- rollback-restore-game-aliens and rollback-restore-game-aliens-by-restore (SEETHIS_ROLLBACK=restore): a2v and
+  v2a; the game runs again on A with score and input, meta.json names a live pid, nothing on B.
+- chrome-session-local v2a three times with stock Chrome (PKU on): 3/3 (batch 12; batch 10 had one restore
+  failure on a lazily downloaded model.tflite, fixed by core 75d77f5 carrying files opened after the plan).
+- core latefiles v2a: 7 late files carried, program counting on archserver; session-9d tmpfile_move A->B->A:
+  6 held /tmp files readable on both sides (core b3c7326); core handover 20/20.
+- OPEN: chrome-carry v2a FAILS (batches 10, 13): the carry test's Chrome A in the guest had no X server.
+  chrome-a0 2bce45d starts its own Xvnc for it; not yet run on the rig.
+Logs: /mnt/offload/bg-e2e-logs/batch-1221-0642 ... batch-1221-0710.
+
 **Update, batch 5 (06:20, main with beam-core b729fc0 and beam-session 0ad8bad):** the three game-aliens rows
 below that FAILED on input now PASS in all three directions (archserver -> seethis-vm, back, and the round
 trip), plus both rollback-restore-game-aliens rows; the cause was `seethis exec` reporting a pid from the

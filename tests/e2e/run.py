@@ -565,7 +565,14 @@ def main():
     ap.add_argument("--keep", action="store_true", help="do not stop the moved things afterwards")
     ap.add_argument("--no-sync", action="store_true")
     ap.add_argument("--no-write", action="store_true")
+    ap.add_argument("--rows-out", help="also save this run's rows as JSON (a long suite split over batch jobs)")
+    ap.add_argument("--merge", nargs="+", metavar="ROWS.json", help="write RESULTS.md/.json from saved rows; run nothing")
     ARGS = ap.parse_args()
+    if ARGS.merge:
+        rows = [r for f in ARGS.merge for r in json.load(open(f))]
+        write_results(rows, "merged from " + " ".join(os.path.basename(f) for f in ARGS.merge))
+        print(table(rows))
+        return 0 if all(r["ok"] for r in rows) else 1
     cases = load_cases()
     if ARGS.list:
         print("\n".join(c.name for c in cases))
@@ -583,18 +590,24 @@ def main():
                 continue
             rows.append(r)
             print(f"{'PASS' if r['ok'] else 'FAIL'} {r['case']} {r['dir']}: {r['detail']}", flush=True)
-    t = table(rows)
-    print(t)
-    if not ARGS.no_write:
-        stamp = datetime.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M %Z")
-        rev = subprocess.run(["git", "-C", REPO, "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
-        with open(os.path.join(HERE, "RESULTS.md"), "w") as f:
-            f.write(f"# seethis e2e results\n\nRun {stamp}, branch {BRANCH} at {rev}, `tests/e2e/run.py "
-                    f"{' '.join(sys.argv[1:])}`.\nEach row is a fresh instance moved once with the real "
-                    f"`seethis send HOST --pick ID --yes`; checks are by program (see run.py).\n\n{caveats()}{t}\n")
-        with open(os.path.join(HERE, "RESULTS.json"), "w") as f:
+    print(table(rows))
+    if ARGS.rows_out:
+        with open(ARGS.rows_out, "w") as f:
             json.dump(rows, f, indent=1)
+    if not ARGS.no_write:
+        write_results(rows, f"`tests/e2e/run.py {' '.join(sys.argv[1:])}`")
     return 0 if all(r["ok"] for r in rows) else 1
+
+
+def write_results(rows, how):
+    stamp = datetime.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M %Z")
+    rev = subprocess.run(["git", "-C", REPO, "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
+    with open(os.path.join(HERE, "RESULTS.md"), "w") as f:
+        f.write(f"# seethis e2e results\n\nRun {stamp}, branch {BRANCH} at {rev}, {how}.\nEach row is a fresh instance "
+                f"moved with the real `seethis send HOST --pick ID --yes`; checks are by program (see run.py).\n\n"
+                f"{caveats()}{table(rows)}\n")
+    with open(os.path.join(HERE, "RESULTS.json"), "w") as f:
+        json.dump(rows, f, indent=1)
 
 
 ARGS = None

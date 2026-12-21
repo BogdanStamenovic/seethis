@@ -7,3 +7,4 @@
 /home/bodas/data/seethis-wt/session :: python3 tests/session/view_follow.py seethis-vm archserver agent
 # session-9d: window manager across a move (to be added if ready by the boot)
 /home/bodas/data/seethis-wt/core :: git pull -q && tests/beam/sync-vm.sh && E2E_B=seethis-vm E2E_B_DIR=/home/bodas/seethis-dev/beam-core .venv/bin/python tests/beam/e2e.py clock ttyjob counter term rollback tcp-rollback tunnel > /tmp/claude-1000/bc-batch.txt 2>&1
+/home/bodas/data/seethis-wt/core :: .venv/bin/python tests/beam/handover.py >> /tmp/claude-1000/bc-batch.txt 2>&1
