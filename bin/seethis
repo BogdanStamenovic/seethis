@@ -31,6 +31,7 @@ check() {
   local bad=0 c
   for c in criu ip nsenter unshare setpriv setsid ssh sshd ssh-keygen pgrep sha256sum rsync sudo ss nft iptables systemd-run fzf Xvnc; do
     command -v $c >/dev/null && echo "ok   $c" || { echo "MISS $c"; bad=1; }; done
+  crit -h >/dev/null 2>&1 && echo "ok   crit (keeps double-forked daemons such as Chrome's crashpad inside a moved tree)" || echo "warn crit missing or broken: such daemons restore outside the tree and block a second move (ships with criu)"
   modinfo -n wireguard >/dev/null 2>&1 || [ -d /sys/module/wireguard ] && echo "ok   wireguard kernel module" || { echo "MISS wireguard kernel module"; bad=1; }
   $S/.venv/bin/python -c 'import cryptography, pyroute2' 2>/dev/null && echo "ok   python venv (spikes)" || { echo "MISS python venv for the spikes (rerun: ownbox update seethis)"; bad=1; }
   $ROOT/.venv/bin/python -c 'import cryptography, compression.zstd' 2>/dev/null && echo "ok   python venv (beam: send/receive)" || { echo "MISS beam venv .venv with python 3.14 + cryptography (rerun: ownbox update seethis)"; bad=1; }

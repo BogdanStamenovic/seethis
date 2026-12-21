@@ -52,6 +52,15 @@ def local_checks(role: str) -> list[dict]:
                          "" if ok else f"on {host}: sudo criu check (the kernel lacks something CRIU needs)"))
         else:
             c.append(chk("criu check", None, f"criu {ver}; not run (needs passwordless sudo)"))
+    # rootops.adopt_orphan_sessions needs crit: without it a double-forked daemon with its own session
+    # (Chrome's crashpad) is restored outside the tree, and the next move of it refuses
+    crit = shutil.which("crit") or ("/usr/bin/crit" if os.path.exists("/usr/bin/crit") else "")
+    crit_ok = bool(crit) and _run([crit, "-h"]).returncode == 0
+    c.append(chk("crit (CRIU image tool)", True if crit_ok else None,
+                 "works" if crit_ok else ("installed but fails to start (python-protobuf?)" if crit else "not installed")
+                 + ("" if crit_ok else ": daemons that started their own session (Chrome's crashpad) come back outside "
+                                       "the moved tree, so that program cannot move a second time"),
+                 "" if crit_ok else f"on {host}: ownbox update seethis --yes (crit ships with criu on Arch)"))
     c.append(chk("kernel", True, os.uname().release))
     m = meminfo()
     avail = m.get("MemAvailable", 0)
