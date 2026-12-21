@@ -108,8 +108,10 @@ See the table at the end (filled from `tests/beam/e2e.py` runs).
     (12th case, bounded wait, added after; runs in the next VM batch).
 23. Clocks: games-a7 saw a game race after a move and inferred a monotonic jump (not measured, as they
     said themselves). CRIU 4.3.1 already restores into a fresh time ns with offsets: locally, offsets
-    -4.93 s, max MONOTONIC/RAW/BOOTTIME step 0.101 s across a 3 s freeze. Cross-machine: e2e `clock`
-    scenario, in the VM batch. No time-ns code written until that says it is needed.
+    -4.93 s, max MONOTONIC/RAW/BOOTTIME step 0.101 s across a 3 s freeze. Cross-machine, measured
+    by games-a7 (batch 1, seethis-vm -> archserver): restored trees land in a new time ns, cli-tree
+    monotonic +6.0 s over wall 6.6 s, aliens session monotonic +3.5 s / SDL ticks +2.1 s over wall
+    4.2 s. Settled: no time-ns code needed. The 40 -> 245 fps race is unexplained, not a clock jump.
 24. The shared VM was rebooted under running tests three times; results from a run that died with
     ssh exit 255 are not mover results. VM runs are now batched by games-a7.
 
@@ -134,3 +136,21 @@ restores in a fresh pid ns, 2026-12-21 ~04:25, B code rsynced: 6/6 (+ tcp-rollba
 
 Dump 0.02-0.05 s, restore 0.02-0.06 s; image 0.7 MB (tree) / 1.26 MB (term) on the wire.
 Earlier VM run (7/7, before the pid ns change) had the same shape: 0.18-0.48 s.
+25. A restored Chrome session could not move a second time (chrome-a0): its crashpad handlers came
+    back as children of the pid ns init, outside the session's tree, and the next inspect refused
+    their unix socket. Reproduced without Chrome: a subreaper root whose child calls setsid, forks,
+    and exits. My subreaper test (16) missed it because its middle process never called setsid.
+    Cause: the task's session leader is dead, so CRIU restores it under a temporary helper that plays
+    the leader and then exits. The task is orphaned before CRIU re-arms the root's
+    PR_SET_CHILD_SUBREAPER, so the init adopts it. Without a pid ns, systemd did: the old crashpad
+    ppid=593.
+    Fix (rootops adopt_orphan_sessions, before every restore): crit rewrites pstree.img so that the
+    topmost task of such a session leads it (sid = pgid = its pid, as if it had called setsid
+    itself; manager-27's shape, instead of my first try of joining the root's session, which would
+    have let a terminal's ^C reach the daemon). CRIU then calls setsid in the task itself. There is
+    no helper and no orphan.
+    Checked locally:
+    - session shape: daemon ppid = root after the restore, and again after a second dump + restore;
+      inspect shows no blockers;
+    - terminal-job shape (the job is a subreaper with a setsid daemon, restored onto the holder's
+      pty): ^C through the holder ended the job, and the daemon kept running.

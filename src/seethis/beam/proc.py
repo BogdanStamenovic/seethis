@@ -105,6 +105,12 @@ def ns(pid: int, kind: str) -> str:
         return ""
 
 
+def anon_bytes(pid: int) -> int:
+    """Private memory a dump has to write (Anonymous in smaps_rollup); the image is about the sum of these."""
+    m = re.search(r"^Anonymous:\s+(\d+) kB", read(f"/proc/{pid}/smaps_rollup"), re.M)
+    return int(m.group(1)) * 1024 if m else 0
+
+
 def ns_pid(pid: int) -> int:
     """pid as seen inside its innermost pid ns."""
     m = re.search(r"^NSpid:\s+(.*)$", read(f"/proc/{pid}/status"), re.M)

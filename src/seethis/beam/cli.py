@@ -59,6 +59,26 @@ def match(ts, q: str):
     return [t for t in ts if q in t.id.lower() or q in t.title.lower() or q in t.detail.lower()]
 
 
+def est_size(t) -> int:
+    """About what the image will be: the private memory of the target's processes."""
+    from . import proc
+    pids = list(t.meta.get("pids") or [])
+    if not pids and t.root_pid:
+        todo = [t.root_pid]
+        while todo and len(pids) < 500:
+            p = todo.pop()
+            pids.append(p)
+            todo += proc.children(p)
+    return sum(proc.anon_bytes(p) for p in pids)
+
+
+def pick_line(t) -> str:
+    mb = est_size(t) / 1e6 if t.root_pid else 0
+    size = f"{mb:6.0f} MB" if mb >= 1 else "      -  "
+    why = f"  x {t.why_not[:60]}" if not t.movable else ""
+    return f"{'  ' if t.movable else 'x '}{t.kind:<11} {t.title[:52]:<52} {size}{why}"
+
+
 def fzf_pick(ts, host: str, query: str = ""):
     with tempfile.TemporaryDirectory(prefix="seethis-pick-") as d:
         lines = []
@@ -66,9 +86,9 @@ def fzf_pick(ts, host: str, query: str = ""):
             with open(os.path.join(d, str(i)), "w") as f:
                 f.write(f"{t.title}\n\nkind: {t.kind}   id: {t.id}\n{t.detail}\n")
                 f.write("\nmovable\n" if t.movable else f"\nCANNOT MOVE: {t.why_not}\n")
-            lines.append(f"{i}\t{'  ' if t.movable else 'x '}{t.kind:<12} {t.title}")
+            lines.append(f"{i}\t{pick_line(t)}")
         r = subprocess.run(["fzf", "--delimiter", "\t", "--with-nth", "2..", "--query", query, "--select-1",
-                            "--header", f"send to {host}: pick one (x = cannot move; see the preview)",
+                            "--header", f"send to {host}: type to filter, Enter sends, Esc quits  (size = about what is copied; x = cannot move)",
                             "--preview", f"cat {d}/{{1}}", "--preview-window", "down,40%,wrap"],
                            input="\n".join(lines), capture_output=False, stdout=subprocess.PIPE, text=True)
         if r.returncode or not r.stdout.strip():
@@ -140,7 +160,16 @@ def cmd_send(a) -> int:
             rargs += f" --ports {os.environ['SEETHIS_BEAM_PORTS']}"
         if os.environ.get("SEETHIS_FAULT"):
             rargs += f" --fault {os.environ['SEETHIS_FAULT']}"
-        r = Remote(a.host, rargs)
+        from .remote import VersionMismatch
+        try:
+            r = Remote(a.host, rargs)
+        except VersionMismatch as e:
+            interactive = not a.json and sys.stdin.isatty() and sys.stderr.isatty()
+            if interactive:
+                log(str(e))  # shown before the offer; otherwise the failure line below says it once
+            if not interactive or not offer_update(a.host):
+                raise
+            r = Remote(a.host, rargs)  # nothing was frozen yet: just try again with the updated B
         out["link"] = r.link.kind
         try:
             if getattr(prov, "criu", True):
@@ -172,7 +201,9 @@ def cmd_send(a) -> int:
                     print(f"  note: {w}")
         else:
             rem = out.get("remote", {})
-            print(f"moved {t.id} to {rem.get('host', a.host)}: now pid {rem.get('pid')} there "
+            print(f"running on {rem.get('host', a.host)} (pid {rem.get('pid')}); "
+                  f"stopped for {out.get('freeze_to_running_s')} s")
+            print(f"  {t.id}: "  # details
                   f"(freeze -> running {out.get('freeze_to_running_s')} s; dump {out.get('dump_s')} s, "
                   f"image {out.get('image_wire', 0) / 1e6:.1f} MB on the wire in {out.get('transfer_s')} s, "
                   f"restore {rem.get('criu_s')} s; pre-staged {out.get('files_differ')} files, "
@@ -181,6 +212,8 @@ def cmd_send(a) -> int:
                 print(f"  {t.meta['hint']} (on {a.host})")
     else:
         log(f"move failed: {out['error']}")
+        if "UNRESOLVED" in out["error"]:
+            log(f"nothing runs twice; it is frozen here until: seethis resolve {a.host} {out.get('id')}")
         if "rollback" in out:
             rb = out["rollback"]
             log("it is running here again" if rb.get("ok") else f"ROLLBACK FAILED: {rb.get('error')}")
@@ -221,6 +254,70 @@ def cmd_resolve(a) -> int:
                 log(f"post_send hook failed: {e}")
     print(json.dumps({"id": a.id, "decision": rec["decision"], "b": b, **r}) if a.json else f"{a.id}: {r['how']}")
     return 0 if r["owner"] in ("A", "B") else 1
+
+
+def offer_update(host: str) -> bool:
+    """On a protocol mismatch with a terminal: offer to run the fix. True if B was updated."""
+    from .version import fix_for
+    if not (sys.stdin.isatty() and sys.stderr.isatty()):
+        return False
+    ans = input(f"run it now ({fix_for(host)})? [Y/n] ").strip().lower()
+    if ans not in ("", "y", "yes"):
+        return False
+    r = subprocess.run(fix_for(host).split())
+    return r.returncode == 0
+
+
+def cmd_doctor(a) -> int:
+    from . import doctor
+    from .remote import Remote, VersionMismatch
+    from .wire import LinkError
+    host, me = a.host, os.uname().nodename
+    out = {"host": host, "A": doctor.local_checks("A")}
+    lines = [f"seethis doctor: {me} -> {host}"] + doctor.render(out["A"], me)
+    ssh = doctor.ssh_probe(host)
+    out["ssh"] = ssh
+    lines += doctor.render([ssh], "ssh")
+    if ssh["ok"]:
+        for attempt in (1, 2):
+            try:
+                r = Remote(host)
+                link_chk = doctor.chk("data link", True if r.link.kind == "tcp" else None,
+                                      f"direct TCP to {r.info.get('addr')}" if r.link.kind == "tcp" else
+                                      "direct TCP blocked; data goes through ssh (works, slower)",
+                                      "" if r.link.kind == "tcp" else
+                                      f"allow TCP {os.environ.get('SEETHIS_BEAM_PORTS', 'ephemeral ports')} into {host}")
+                r.link.send_json({"op": "doctor"})
+                b = r.link.recv_json()
+                r.link.send_json({"op": "bye"})
+                r.close()
+                out["B"] = b["checks"] + [link_chk]
+                if r.info.get("kernel") != os.uname().release:
+                    out["B"].append(doctor.chk("same kernel as here", None, f"{r.info.get('kernel')} there, {os.uname().release} here: "
+                                               "usually fine; if a restore fails, the kernel difference is a suspect"))
+                lines += doctor.render(out["B"], host)
+                break
+            except VersionMismatch as e:
+                out["B"] = [doctor.chk("same seethis protocol", False, str(e).split("; update")[0], __import__(
+                    "seethis.beam.version", fromlist=["fix_for"]).fix_for(host))]
+                if attempt == 1 and not a.json and offer_update(host):
+                    continue
+                lines += doctor.render(out["B"], host)
+                break
+            except (LinkError, OSError) as e:
+                out["B"] = [doctor.chk("seethis on " + host, False, str(e))]
+                lines += doctor.render(out["B"], host)
+                break
+    fails = [c for k in ("A", "B") for c in out.get(k, [])] + [ssh]
+    bad = sum(c["ok"] is False for c in fails)
+    out["ok"] = bad == 0
+    if a.json:
+        print(json.dumps(out, indent=1))
+    else:
+        print("\n".join(lines))
+        print(f"{'ready' if not bad else str(bad) + ' problem(s)'}: "
+              f"{'seethis send ' + host + ' should work' if not bad else 'fix the FAIL lines above, then rerun seethis doctor ' + host}")
+    return 0 if not bad else 1
 
 
 def cmd_term(a) -> int:
@@ -286,6 +383,9 @@ def main(argv=None) -> int:
     r.add_argument("--fault", help=argparse.SUPPRESS)  # tests: make B fail on purpose
     r.add_argument("--resolve", metavar="MID", help=argparse.SUPPRESS)  # A asks after a lost link
     r.add_argument("--decision", choices=["commit", "abort"], default="abort", help=argparse.SUPPRESS)
+    dr = sub.add_parser("doctor", help="check that a move to HOST can work, and say what to run if not")
+    dr.add_argument("host")
+    dr.add_argument("--json", action="store_true")
     rs = sub.add_parser("resolve", help="finish a move whose link died mid-handover (asks B, then thaws or retires the copy here)")
     rs.add_argument("host", nargs="?", help="B (default: from the record)")
     rs.add_argument("id", help="move id (printed when the move failed)")
@@ -301,9 +401,18 @@ def main(argv=None) -> int:
     g.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
     try:
-        return {"send": cmd_send, "list": cmd_list, "receive": cmd_receive, "resolve": cmd_resolve, "term": cmd_term, "gc": cmd_gc}[a.verb](a)
+        return {"send": cmd_send, "list": cmd_list, "receive": cmd_receive, "resolve": cmd_resolve, "doctor": cmd_doctor, "term": cmd_term, "gc": cmd_gc}[a.verb](a)
     except KeyboardInterrupt:
         return 130
+    except Exception as e:
+        # one plain sentence and the detail; the traceback only on request
+        log(f"{a.verb} failed: {type(e).__name__}: {e}")
+        if os.environ.get("SEETHIS_DEBUG") == "1":
+            import traceback
+            traceback.print_exc()
+        else:
+            log("(SEETHIS_DEBUG=1 shows where)")
+        return 1
 
 
 if __name__ == "__main__":
