@@ -36,6 +36,8 @@ CASES = {
     "a-drop-after-commit": "B",               # A decided and sent commit, drops: ask B, commit
     "b-drop-before-committed": "B",           # B committed, drops before replying: ask B, commit
     "a-drop-before-done": "B",                # everything decided, only "done" lost
+    "a-raise-after-commit": "B",              # A fails after B confirmed: still a success, nothing thawed
+    "b-raise-in-post-commit": "B",            # B's post_commit hook raises: the program runs, move succeeds
     "a-stall-after-restored,b-short-commit-wait": "B",  # B's wait (5 s) runs out: copy kept stopped,
                                                         # then A's late commit (8 s) resumes it
     "a-drop-after-commit,resolve-unreachable": "frozen",  # then `seethis resolve` -> B
@@ -124,7 +126,9 @@ def run(case: str, expect: str) -> dict:
     l1 = (locks(None), locks(B))
     out["lock_rules_added"] = [l1[0] - locks0[0], l1[1] - locks0[1]]  # A, B; another agent's dump can race
     out["no_leaked_locks"] = l1[0] <= locks0[0] and l1[1] <= locks0[1]
-    out["ok"] = bool(out["exactly_one"] and out["owner_ok"] and out["counting"] and out["no_leaked_locks"]
+    # after the commit nothing may turn the move into a failure (manager-27, batch 5)
+    out["send_ok_ok"] = res.get("ok") is True if case in ("a-raise-after-commit", "b-raise-in-post-commit", "none") else True
+    out["ok"] = bool(out["send_ok_ok"] and out["exactly_one"] and out["owner_ok"] and out["counting"] and out["no_leaked_locks"]
                      and out.get("frozen_ok", True) and out.get("resolve_owner_ok", True))
     return out
 
