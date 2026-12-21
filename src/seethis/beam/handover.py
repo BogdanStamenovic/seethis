@@ -126,7 +126,11 @@ def b_restored(mid: str, rec: dict) -> bool:
         return True
 
 
-def b_link_lost(mid: str) -> str:
+def pause(root: int) -> None:
+    _signal(root, signal.SIGSTOP)
+
+
+def b_link_lost(mid: str, why: str = "") -> str:
     """The link died before A's decision arrived: stop our copy and wait for A (never resume or kill it
     on our own: A may already have thawed its copy, or may already have decided commit)."""
     with locked(mid):
@@ -135,7 +139,8 @@ def b_link_lost(mid: str) -> str:
             _signal(rec["pid"], signal.SIGSTOP)
             rec["state"] = "pending"
             write(mid, rec)
-            log(f"link to A lost before its decision: copy {rec['pid']} stopped, waiting for `resolve {mid}`")
+            log(f"{why or 'link to A lost before its decision'}: copy {rec['pid']} kept stopped; "
+                f"A resolves it (seethis resolve on A), nothing here resumes or kills it")
         return rec.get("state") if rec else "none"
 
 
@@ -151,8 +156,7 @@ def b_resolve(mid: str, decision: str) -> dict:
         st = rec.get("state")
         if st in ("awaiting", "pending"):
             if decision == "commit":
-                if st == "pending":
-                    _signal(rec["pid"], signal.SIGCONT)
+                _signal(rec["pid"], signal.SIGCONT)  # the copy is stopped while undecided
                 rec["state"] = "committed"
             else:
                 kill_copy(rec)
