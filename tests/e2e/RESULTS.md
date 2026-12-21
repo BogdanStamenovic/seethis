@@ -5,6 +5,11 @@ Each row is a fresh instance moved once with the real `seethis send HOST --pick 
 
 - seethis-vm is a virtme-ng guest on archserver (tests/e2e/vm.sh): own kernel instance and PID space, private /run and /dev/shm, but it sees the host's files, so every library is identical and the pre-staging of differing files ("pre-staged" column) is NOT exercised. Its pids are NOT offset (VM_PID_OFFSET unset): a fresh guest's low pids are taken on archserver, so the VM -> archserver rows exercise restore into a fresh pid ns. Data goes through the ssh tunnel (slirp), not direct TCP.
 
+**Update, batch 5 (06:20, main with beam-core b729fc0 and beam-session 0ad8bad):** the three game-aliens rows
+below that FAILED on input now PASS in all three directions (archserver -> seethis-vm, back, and the round
+trip), plus both rollback-restore-game-aliens rows; the cause was `seethis exec` reporting a pid from the
+session's pid namespace (fixed in 0ad8bad). That run's table: /mnt/offload/bg-e2e-logs/RESULTS-batch5-aliens.md.
+
 | case | direction | result | freeze -> running (s) | dump (s) | transfer (s) | pre-staged (MB wire) | image (MB raw / wire) | send wall (s) | detail |
 |---|---|---|---|---|---|---|---|---|---|
 | cli-tree | archserver -> seethis-vm | PASS | 0.6 | 0.017 | 0.037 | 0.0 | 7.2 / 1.5 | 6.03 | n 21->158->174 on seethis-vm, monotonic +6.9 s / wall 7.0 s, timens time:[4026531834]->time:[4026532296] |
