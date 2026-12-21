@@ -115,14 +115,26 @@ preventScroll, caret, then scroll last).
 13. `seethis list` showed ~20 "Chrome (your profile)" carry targets that were not the user's browser: Chrome's
     zygotes rewrite their cmdline into one space-joined string, so `--type=` and `--user-data-dir=` were not
     seen. Fixed in `_cmdline`.
+15. 04:40, runner a2v to the VM: `criu dump` failed in criu's CUDA plugin
+    (`cuCheckpointProcessGetRestoreThreadId ... CUDA_ERROR_OPERATING_SYSTEM`, then "Unable to detach ... No
+    such process"): the plugin probes every process, and a Chrome renderer that exits during the dump aborts
+    it. Reported to core-98 (suggestion: run criu without plugins for trees with no /dev/nvidia* fds).
+16. Rerun a2v (after the VM was powered off under the first run by another worker's script): the session
+    arrived on the VM, but the per-tab snapshot then hung: video tab answered (t = 250 s, still playing),
+    the form tab's DevTools socket closed on connect (EOF), page/2 refused the connection. Not explained yet;
+    the move was not judged. `cdp.snapshot` now bounds every tab (tries + 10 s socket timeout) and records an
+    "error" instead of blocking the whole runner.
+17. `tests/e2e/chrome_local_cycle.py` is now stale: it runs criu with `nsenter --net` only, but sessions have
+    their own mount ns since session-9d's change, so the dump fails on a host mount (`~/.kinreply ...
+    unsupported id`). The real path is `seethis send`, whose rootops enters the session's mount ns.
 14. The laptop went offline at ~03:58 (idle suspend, probably), so the cross-machine runs used seethis-vm
     (QEMU/KVM, own kernel, same files). The VM showed stale host files ~03:55-04:12; my VM runs use a copy
     rsynced into the guest (`E2E_VM_REPO`).
 
 ## Limitations
 
-- **Audio**: a session Chrome plays to a null sink unless the session is started with audio (session-9d added
-  `audio=True`; not wired into `seethis chrome` yet). The carry restarts Chrome on B, so sound follows B's own setup.
+- **Audio**: a session Chrome plays to a null sink unless started with `seethis chrome --audio` (session-9d's
+  in-session PulseAudio). `--audio` is wired but NOT exercised yet: no run has checked sound before or after a move. The carry restarts Chrome on B, so sound follows B's own setup.
 - **No sandbox** for Chrome in a session (CRIU cannot dump nested pid namespaces). Chrome shows the
   "--no-sandbox" warning bar.
 - **No GPU** for Chrome in a session: software compositing and video decode. Fine for video at 640x360; heavy
@@ -137,5 +149,8 @@ preventScroll, caret, then scroll last).
   Tab history is restored by Chrome's session restore; sessionStorage too.
 - **chrome-carry into a session** converts cookies to v10 (fixed key). Anyone who can read the profile can
   read those cookies, which is also true of `--password-store=basic` in general.
+- **Cross-machine e2e runs are incomplete**: one manual `seethis send` session move and one carry to the VM
+  passed; the runner's a2v/v2a for chrome-session-local and chrome-carry has not completed a clean run (see 15, 16).
+  v2a (VM -> archserver) has not run at all. YouTube has only been moved locally.
 - Not yet run against the laptop (offline). The carry from a headed Chrome on a real GNOME/Wayland display
   with a GPU is untested; the A side there is the same code path (DevTools + SIGTERM/Browser.close).
