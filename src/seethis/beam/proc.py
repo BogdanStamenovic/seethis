@@ -39,6 +39,57 @@ def stat_fields(pid: int) -> list[str]:
     return [s[:s.index(" ")], s[s.index("(") + 1:r]] + s[r + 2:].split()
 
 
+def start(pid: int) -> int:
+    """Start time in clock ticks since boot: with the pid, the identity of a process (pids are reused)."""
+    f = stat_fields(pid)
+    return int(f[21]) if len(f) > 21 else 0
+
+
+def starts(pids) -> dict[str, int]:
+    return {str(p): start(p) for p in pids}
+
+
+def same(pid: int, st: int | None) -> bool:
+    """pid is alive and (if st is known) is the process that had start time st."""
+    s = start(pid)
+    return bool(s) and (st is None or s == st)
+
+
+def under(pid: int, init: int | None) -> bool:
+    """pid descends from init (no init: nothing to check)."""
+    if not init:
+        return True
+    p = pid
+    for _ in range(64):
+        if p == init:
+            return True
+        if p <= 1:
+            return False
+        p = ppid(p)
+    return False
+
+
+def ours(pid: int, init: int | None = None, st: int | None = None) -> bool:
+    """The process we recorded: same start time, and under the move's pid ns init when there is one."""
+    return same(pid, st) and under(pid, init)
+
+
+def signal_pids(pids, sig: int, starts_: dict | None = None) -> int:
+    """Signal each pid that is still the process recorded in starts_ ({str(pid): start}); returns how
+    many. Every signal seethis sends to a remembered pid goes through here or through ours(): a pid
+    seen inside a pid ns, or one reused since, names a stranger (core-98 ttyjob, session-9d exec)."""
+    n = 0
+    for p in pids:
+        if not same(p, (starts_ or {}).get(str(p))):
+            continue
+        try:
+            os.kill(p, sig)
+            n += 1
+        except ProcessLookupError:
+            pass
+    return n
+
+
 def ppid(pid: int) -> int:
     f = stat_fields(pid)
     return int(f[3]) if f else 0
@@ -266,6 +317,7 @@ class TreeInfo:
     tcp: list[dict] = field(default_factory=list)
     listen_ports: list[str] = field(default_factory=list)
     has_pty: bool = False
+    starts: dict = field(default_factory=dict)  # str(pid) -> start time, to never signal a reused pid
     ext_tty: bool = False        # some fd/ctty is a terminal whose master is outside the tree
     shell_job: bool = False      # root is not its own session leader
     rss_kb: int = 0
@@ -282,6 +334,7 @@ def inspect(root: int, pids: list[int] | None = None, own_netns: bool = False) -
     processes must share the root's netns, and sockets are looked up in that netns."""
     pids = pids or tree(root)
     ti = TreeInfo(root, pids)
+    ti.starts = starts(pids)
     myns = {k: ns(os.getpid(), k) for k in ("net", "pid", "mnt")}
     if own_netns:
         myns["net"] = ns(root, "net")

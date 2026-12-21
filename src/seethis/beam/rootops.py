@@ -441,16 +441,110 @@ def local_restore(spec: dict) -> dict:
     return {"ok": True, "pid": int(open(pidfile).read().strip())}
 
 
+def _hostport(a: str) -> tuple:
+    import ipaddress
+    h, _, port = a.rpartition(":")
+    return ipaddress.ip_address(h.strip("[]")), int(port)
+
+
+def repair_off(pids: list[int], want: set) -> list[str]:
+    """Take the tree's locked TCP sockets out of repair mode.
+
+    criu dump puts every established socket in TCP_REPAIR mode to read its queues and, with
+    --leave-stopped, leaves it there (only a restore switches it off). A socket in repair mode sends
+    nothing, so after a thaw the program's connections time out even with the DROP rules gone (measured:
+    0 echoes, 12 timeouts in 2.5 s). We reach into the stopped process with pidfd_getfd (root), check the
+    socket is one of the tree's connections, and set TCP_REPAIR off as criu itself does on restore."""
+    import ctypes
+    import ipaddress
+    import socket
+    libc = ctypes.CDLL(None, use_errno=True)
+    SYS_pidfd_getfd, TCP_REPAIR, TCP_REPAIR_OFF = 438, 19, 0
+    done = []
+    for pid in pids:
+        try:
+            pfd = os.pidfd_open(pid)
+        except OSError:
+            continue
+        try:
+            for fd in os.listdir(f"/proc/{pid}/fd"):
+                try:
+                    if not os.readlink(f"/proc/{pid}/fd/{fd}").startswith("socket:"):
+                        continue
+                except OSError:
+                    continue
+                n = libc.syscall(SYS_pidfd_getfd, pfd, int(fd), 0)
+                if n < 0:
+                    continue
+                try:
+                    sk = socket.socket(fileno=n)
+                except OSError:
+                    os.close(n)
+                    continue
+                try:
+                    if sk.type != socket.SOCK_STREAM or sk.family not in (socket.AF_INET, socket.AF_INET6):
+                        continue
+                    lo, re_ = sk.getsockname(), sk.getpeername()
+                    key = (ipaddress.ip_address(lo[0]), lo[1], ipaddress.ip_address(re_[0]), re_[1])
+                    if key in want:
+                        sk.setsockopt(socket.IPPROTO_TCP, TCP_REPAIR, TCP_REPAIR_OFF)
+                        done.append(f"repair off: pid {pid} fd {fd} {lo[0]}:{lo[1]} -> {re_[0]}:{re_[1]}")
+                except OSError:
+                    pass
+                finally:
+                    sk.detach()
+                    os.close(n)
+        finally:
+            os.close(pfd)
+    return done
+
+
 def unlock(spec: dict) -> dict:
-    """Drop the nftables tables CRIU leaves behind to keep a dumped tree's TCP
-    connections silent. Only tables named CRIU-<pid> for our root pid."""
-    name = f"CRIU-{spec['pid']}"
-    r = subprocess.run(["nft", "list", "tables"], capture_output=True, text=True)
+    """Undo CRIU's network lock for a tree that is thawed (or killed) instead of restored.
+
+    criu dump --tcp-established locks each connection. CRIU 4.3's default method is iptables: two DROP
+    rules per connection (INPUT and OUTPUT, matching its 4-tuple, everything not marked 0xC114), in the
+    tree's net namespace. They stay after --leave-stopped, and only a criu restore removes them. So after
+    a thaw the program's connections hang until they time out. The nftables method (--network-lock
+    nftables) uses one table CRIU-<root pid as criu saw it> instead. Until 2026-12-21 this only knew the
+    nftables form and removed nothing; 88 stale rules had piled up on archserver.
+    spec: conns [[local, remote], ...] (the tree's established TCP), netns (optional), pids (root pid as
+    host and as ns pid, for the nftables form).
+    """
+    pre = ["nsenter", f"--net={spec['netns']}"] if spec.get("netns") else []
+    env = dict(os.environ, PATH=CRIU_PATH)
+    want = set()
+    for loc, rem in spec.get("conns", []):
+        try:
+            (lh, lp), (rh, rp) = _hostport(loc), _hostport(rem)
+        except ValueError:
+            continue
+        want |= {(lh, lp, rh, rp), (rh, rp, lh, lp)}
     gone = []
+    for tool in ("iptables", "ip6tables"):
+        r = subprocess.run(pre + [tool, "-w", "-S"], capture_output=True, text=True, env=env)
+        for line in r.stdout.splitlines():
+            if "0xc114" not in line.lower() or not line.startswith("-A "):
+                continue
+            f = line.split()
+            try:
+                g = {k: f[f.index(k) + 1] for k in ("-s", "-d", "--sport", "--dport")}
+                import ipaddress
+                key = (ipaddress.ip_network(g["-s"]).network_address, int(g["--sport"]),
+                       ipaddress.ip_network(g["-d"]).network_address, int(g["--dport"]))
+            except (ValueError, KeyError):
+                continue
+            if key in want:
+                d = subprocess.run(pre + [tool, "-w", "-D", *f[1:]], capture_output=True, text=True, env=env)
+                if d.returncode == 0:
+                    gone.append(line)
+    gone += repair_off(spec.get("tree", []), want)
+    names = {f"CRIU-{p}" for p in spec.get("pids", []) if p} | ({f"CRIU-{spec['pid']}"} if spec.get("pid") else set())
+    r = subprocess.run(pre + ["nft", "list", "tables"], capture_output=True, text=True, env=env)
     for line in r.stdout.splitlines():
         f = line.split()
-        if len(f) == 3 and f[2] == name:
-            subprocess.run(["nft", "delete", "table", f[1], f[2]])
+        if len(f) == 3 and f[2] in names:
+            subprocess.run(pre + ["nft", "delete", "table", f[1], f[2]], env=env)
             gone.append(line)
     return {"ok": True, "removed": gone}
 

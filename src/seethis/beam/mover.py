@@ -256,19 +256,17 @@ def send_criu(link: Link, t: Target, prov, dry_run: bool = False, host: str = ""
 
 def rec_for(mid: str, host: str, t: Target, info) -> dict:
     return {"id": mid, "host": host, "pids": list(info.pids) if info else [], "root": t.root_pid,
-            "tcp": bool(info and info.tcp), "target": t.to_json()}
+            "starts": proc.starts(info.pids) if info else {},
+            "tcp": bool(info and info.tcp), "unlock": unlock_spec(info, t.root_pid, t.meta.get("netns_path")),
+            "target": t.to_json()}
 
 
 def finish_on_a(t: Target, prov, rec: dict | None, wd: str, kill: bool = True) -> None:
     """B owns the program: retire A's stopped copy (unless a_apply already did), run post_send."""
     if kill and rec:
-        for p in reversed(rec["pids"]):
-            try:
-                os.kill(p, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+        proc.signal_pids(list(reversed(rec["pids"])), signal.SIGKILL, rec.get("starts"))
         if rec["tcp"]:
-            rootop_unlock(rec["root"])
+            rootop_unlock(rec["unlock"])  # A's copy is gone, but its connections' DROP rules are not
     hook = getattr(prov, "post_send", None)
     if hook:
         try:
@@ -277,10 +275,17 @@ def finish_on_a(t: Target, prov, rec: dict | None, wd: str, kill: bool = True) -
             log(f"{t.kind} post_send hook failed (the move itself succeeded): {e}")
 
 
-def rootop_unlock(root_pid: int) -> None:
+def unlock_spec(info, root: int, netns: str | None) -> dict:
+    """What rootops.unlock needs to find CRIU's lock: the connections (iptables method) and the root pid
+    as the host and as criu saw it inside a pid ns (nftables method's table name)."""
+    return {"conns": [[c["local"], c["remote"]] for c in (info.tcp if info else [])], "netns": netns,
+            "pids": [root, proc.ns_pid(root)], "tree": list(info.pids) if info else []}
+
+
+def rootop_unlock(spec: dict) -> None:
     d = workdir("unlock", uuid.uuid4().hex[:8])
     try:
-        rootop("unlock", {"pid": root_pid}, d)
+        rootop("unlock", spec, d)
     finally:
         shutil.rmtree(d, ignore_errors=True)
 
@@ -339,7 +344,8 @@ def freeze_and_ship(link: Link, t: Target, info, carry: list[str], img: str, wd:
 def rollback(t: Target, info, img: str, wd: str) -> dict:
     alive = [p for p in info.pids if os.path.exists(f"/proc/{p}")] if info else []
     # A failed move must never lose the program. Default: thaw the stopped original; it always survives,
-    # its TCP connections may reconnect (thaw + unlock: 3 reconnects in 3 attempts on seethis-vm).
+    # its TCP connections keep working once rootops.unlock drops CRIU's DROP rules and takes the sockets
+    # out of repair mode (before 2026-12-21 it did neither, hence "3 reconnects in 3 attempts").
     # meta["rollback"] = "restore" kills it and restores the image locally instead (0 reconnects), but only
     # when there is a complete image: a failed dump leaves none, and criu has already resumed the tree.
     # Thaw does not need every pid alive: a short-lived child may exit during the freeze (seen: criu's
@@ -348,23 +354,15 @@ def rollback(t: Target, info, img: str, wd: str) -> dict:
     complete = os.path.exists(os.path.join(img, ".seethis-dump-ok"))
     if alive and not (mode == "restore" and complete):
         if info.tcp:
-            rootop("unlock", {"pid": t.root_pid}, wd)
-        for p in info.pids:
-            try:
-                os.kill(p, signal.SIGCONT)
-            except ProcessLookupError:
-                pass
+            rootop("unlock", unlock_spec(info, t.root_pid, t.meta.get("netns_path")), wd)
+        proc.signal_pids(info.pids, signal.SIGCONT, info.starts)
         how = "thaw" + (" + network unlock" if info.tcp else "")
         if len(alive) < len(info.pids):
             how += f" ({len(info.pids) - len(alive)} of {len(info.pids)} processes had exited)"
         return {"ok": True, "how": how}
     if not complete:
         return {"ok": False, "how": "none", "error": "the tree is gone here and there is no complete image to restore from"}
-    for p in alive:
-        try:
-            os.kill(p, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+    proc.signal_pids(alive, signal.SIGKILL, info.starts)
     for _ in range(100):
         if not any(os.path.exists(f"/proc/{p}") for p in alive):
             break
@@ -593,7 +591,7 @@ def restore_here(plan: dict, prov, meta: dict, stage: str) -> dict:
         if live:
             handover.pause(r["pid"], init)
         r["live_window_s"] = round(time.time() - t0, 3) if live else 0
-        if not handover.b_restored(mid, {"id": mid, "target": plan["target"], "pid": r["pid"], "init": init,
+        if not handover.b_restored(mid, {"id": mid, "target": plan["target"], "pid": r["pid"], "init": init, "start": proc.start(r["pid"]), "init_start": proc.start(init) if init else None,
                                          "unit": spec["unit"]}):
             return {"ok": False, "error": "A gave this move up while the restore ran; the copy here was removed"}
         return r
