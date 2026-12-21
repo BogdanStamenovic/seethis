@@ -107,3 +107,10 @@ class BaseProvider:
 
     def abort(self, t: Target) -> None:
         pass
+
+    # optional hooks (core calls them only if present)
+    def post_send(self, t: Target) -> None:
+        """On A, after B confirmed the restore and A's copy is killed."""
+
+    def failed_restore(self, meta: dict) -> None:
+        """On B, when the restore failed (before A rolls back)."""
