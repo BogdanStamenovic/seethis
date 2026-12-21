@@ -53,6 +53,10 @@ r1 = subprocess.run(["bash", "-c", f"cd {ROOT} && SEETHIS_REMOTE={BDIR}/bin/seet
 o1 = json.loads(r1.stdout) if r1.stdout.strip().startswith("{") else {"ok": False, "error": r1.stdout + r1.stderr}
 print("A->B:", {k: o1.get(k) for k in ("ok", "dump_s", "image_wire", "prestage_wire", "transfer_s", "freeze_to_running_s", "error")})
 check(o1.get("ok"), "send A->B ok")
+# stdout above was parsed whole, so it held exactly one JSON object. B's post_commit reports where the
+# viewer went: "view" (a desktop there) or "view_hint" (headless B, e.g. the VM), carried as after_commit.
+ac1 = o1.get("after_commit") or {}
+check("view" in ac1 or "view_hint" in ac1, f"A->B: after_commit tells where the window went ({ac1})")
 if not o1.get("ok"):
     sys.exit(1)
 time.sleep(1)
@@ -79,6 +83,8 @@ r2 = subprocess.run(["ssh", B, f"cd {BDIR} && SEETHIS_REMOTE={ROOT}/bin/seethis 
 o2 = json.loads(r2.stdout) if r2.stdout.strip().startswith("{") else {"ok": False, "error": r2.stdout + r2.stderr}
 print("B->A:", {k: o2.get(k) for k in ("ok", "dump_s", "image_wire", "prestage_wire", "transfer_s", "freeze_to_running_s", "error")})
 check(o2.get("ok"), "send B->A ok")
+ac2 = o2.get("after_commit") or {}
+check("view" in ac2 or "view_hint" in ac2, f"B->A: after_commit tells where the window went ({ac2})")
 if o2.get("ok"):
     time.sleep(1)
     g2 = probe_local(ip, 47201, gui=True)
