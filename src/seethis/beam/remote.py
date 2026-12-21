@@ -134,6 +134,15 @@ class Remote:
 
     def _connect(self, info: dict) -> Link:
         addr, port = info.get("addr"), info.get("port")
+        if addr and info.get("host") != os.uname().nodename:
+            import ipaddress
+            try:
+                if ipaddress.ip_address(addr.split("%")[0]).is_loopback:
+                    # B was reached through a port forward (ssh into a VM's slirp, a jump tunnel): its
+                    # address names B's own loopback, which is A's here. Not worth a refused connect.
+                    addr = None
+            except ValueError:
+                pass
         if addr and port and not os.environ.get("SEETHIS_FORCE_TUNNEL"):
             try:
                 s = socket.create_connection((addr, port), timeout=CONNECT_TIMEOUT)
