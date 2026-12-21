@@ -38,6 +38,9 @@ class TreeProvider(BaseProvider):
     def discover(self) -> list[Target]:
         me = os.getpid()
         mine = {me, *proc.ancestors(me)}
+        here = os.getcwd()
+        near_cwd = here if here not in ("/", os.path.expanduser("~")) else None
+        my_tty = proc.tty_nr(me)
         out = []
         for pid in proc.all_pids():
             if proc.owner(pid) != proc.UID or pid in self.claimed or pid in mine:
@@ -61,7 +64,13 @@ class TreeProvider(BaseProvider):
             pids = proc.tree(pid)
             if mine & set(pids) or self.claimed & set(pids):
                 continue
-            out.append(self.target_for(pid, pids))
+            t = self.target_for(pid, pids)
+            c = proc.cwd(pid)
+            # "near" = plausibly what the caller means: started under the caller's cwd or on its terminal.
+            # The bare picker shows only these, so a stray Enter cannot move someone else's database.
+            t.meta["near"] = bool((near_cwd and (c == near_cwd or c.startswith(near_cwd + "/")))
+                                  or (my_tty and proc.tty_nr(pid) == my_tty))
+            out.append(t)
         out.sort(key=lambda t: (not t.movable, -t.root_pid))
         return out
 

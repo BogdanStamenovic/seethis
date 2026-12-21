@@ -162,11 +162,15 @@ def rss_kb(pid: int) -> int:
 
 # ------------------------------------------------------------------ sockets
 
-def _unix_table() -> dict[int, dict]:
-    """inode -> {path, peer, type, state} for every unix socket, via ss (peer inodes are only there)."""
+def _unix_table(in_ns_of: int | None = None) -> dict[int, dict]:
+    """inode -> {path, peer, type, state} for every unix socket, via ss (peer inodes are only there).
+    in_ns_of: list the unix sockets of that process's netns (a session); entering a netns needs root."""
     out: dict[int, dict] = {}
+    cmd = ["ss", "-xanH"]
+    if in_ns_of and ns(in_ns_of, "net") != ns(os.getpid(), "net"):
+        cmd = ["sudo", "-n", "nsenter", f"--net=/proc/{in_ns_of}/ns/net", *cmd]
     try:
-        txt = subprocess.run(["ss", "-xanH"], capture_output=True, text=True, timeout=10).stdout
+        txt = subprocess.run(cmd, capture_output=True, text=True, timeout=10).stdout
     except Exception:
         return out
     for line in txt.splitlines():
@@ -252,7 +256,7 @@ def inspect(root: int, pids: list[int] | None = None, own_netns: bool = False) -
             ti.blockers.append(f"{comm(p)} ({p}) runs in a nested PID namespace (a sandbox?); CRIU cannot dump that")
         for k in ("net", "pid"):
             if ns(p, k) and ns(p, k) != myns[k]:
-                ti.blockers.append(f"{comm(p)} ({p}) is in its own {k} namespace: move it as a seethis session instead")
+                ti.blockers.append(f"{comm(p)} is in its own {k} namespace (not one seethis made): it cannot move as a plain process tree")
                 break
         ti.mapped |= mapped_files(p)
         c = cwd(p)
@@ -290,7 +294,7 @@ def inspect(root: int, pids: list[int] | None = None, own_netns: bool = False) -
     if sid != root:
         ti.shell_job = True
     if inos:
-        unix, inet = _unix_table(), _inet_table(root if own_netns else None)
+        unix, inet = _unix_table(root if own_netns else None), _inet_table(root if own_netns else None)
         tree_inos = set(inos)
         for ino, p in inos.items():
             if ino in unix:

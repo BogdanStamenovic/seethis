@@ -255,6 +255,8 @@ def restore_here(plan: dict, prov, meta: dict, stage: str) -> dict:
     mid = plan["id"]
     t = Target.from_json(plan["target"])
     try:
+        if os.environ.get("SEETHIS_FAULT") == "restore":
+            raise RuntimeError("SEETHIS_FAULT=restore: failing the restore on purpose (test)")
         carried = carry_in(stage, mid)
         extra = prov.prepare_restore(meta) or {}
         spec = {"img": os.path.join(stage, "img"), "stage": stage,
