@@ -47,6 +47,7 @@ SUBNET = ipaddress.ip_network(os.environ.get("SEETHIS_SESSION_SUBNET", "10.97.0.
 PFX = os.environ.get("SEETHIS_NS_PREFIX", "st")
 STATE = os.environ.get("SEETHIS_SESSION_DIR", "/run/seethis/sessions")
 VNC_PORT = 5900
+AUDIO_PORT = 4713  # on the host side of the veth: the helper's TCP -> host PipeWire/Pulse proxy
 CHAIN = "SEETHIS"
 RING = 256 * 1024
 HERE = os.path.abspath(__file__)
@@ -355,6 +356,9 @@ def helper_main(sid: str) -> None:
 
     threading.Thread(target=udp_loop, daemon=True).start()
     threading.Thread(target=tcp_loop, daemon=True).start()
+    meta = read_meta(sid) or {}
+    if meta.get("audio"):
+        threading.Thread(target=audio_proxy, args=(meta, pump), daemon=True).start()
 
     # Reaper: the tree is gone (ended, or dumped and moved). A "moving" marker (pre_dump) holds
     # the plumbing for up to MOVE_HOLD so a failed move can restore locally into it.
@@ -379,6 +383,53 @@ def helper_main(sid: str) -> None:
 MOVE_HOLD = 600
 
 
+def pulse_socket(user: str) -> str | None:
+    import pwd
+    try:
+        uid = pwd.getpwnam(user).pw_uid
+    except KeyError:
+        return None
+    p = f"/run/user/{uid}/pulse/native"
+    return p if os.path.exists(p) else None
+
+
+def audio_proxy(meta: dict, pump) -> None:
+    """Root, host netns: host_ip:4713 (TCP, reachable only from the session) -> the user's
+    PipeWire/PulseAudio socket on this machine."""
+    ls = socket.socket()
+    ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    for _ in range(50):  # the veth address may still be settling
+        try:
+            ls.bind((meta["host_ip"], AUDIO_PORT))
+            break
+        except OSError:
+            time.sleep(0.1)
+    ls.listen(8)
+    while True:
+        c, _ = ls.accept()
+        path = pulse_socket(meta["user"])
+        if not path:
+            c.close()
+            continue
+        u = socket.socket(socket.AF_UNIX)
+        try:
+            u.connect(path)
+        except OSError:
+            c.close()
+            continue
+        threading.Thread(target=pump, args=(c, u), daemon=True).start()
+        threading.Thread(target=pump, args=(u, c), daemon=True).start()
+
+
+def find_pulse_root() -> str | None:
+    """Where a pulseaudio daemon is: SEETHIS_PULSE_ROOT, the repo's user-space copy, or the system."""
+    for r in (os.environ.get("SEETHIS_PULSE_ROOT"),
+              os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(HERE))), "bin", "pa", "root"), "/"):
+        if r and os.access(os.path.join(r, "usr/bin/pulseaudio"), os.X_OK):
+            return r
+    return None
+
+
 def teardown(sid: str) -> None:
     net_down(sid)
     subprocess.run(["rm", "-rf", "--one-file-system", sess_dir(sid)])
@@ -397,6 +448,8 @@ def priv_start(spec: dict) -> dict:
     else:
         raise RuntimeError("no free session address")
     sid = spec.get("id") or secrets.token_hex(3)
+    if spec.get("audio") and not find_pulse_root():
+        raise RuntimeError("--audio needs a pulseaudio daemon (SEETHIS_PULSE_ROOT, bin/pa/root or /usr/bin/pulseaudio)")
     ns, veth = names(sid)
     host_ip, ns_ip = addrs(k)
     uid, gid = spec["uid"], spec["gid"]
@@ -411,6 +464,7 @@ def priv_start(spec: dict) -> dict:
         "name": spec.get("name") or os.path.basename(spec["cmd"][0]), "cmd": spec["cmd"],
         "gui": spec.get("gui", False), "display": 100 + k if spec.get("gui") else None,
         "geometry": spec.get("geometry", "1280x800"), "dbus": spec.get("dbus", False),
+        "audio": spec.get("audio", False), "pulse_root": find_pulse_root() if spec.get("audio") else None,
         "uid": uid, "gid": gid, "user": spec["user"], "home": spec["home"], "cwd": spec.get("cwd"),
         "run_dir": rd, "vnc": f"{ns_ip}:{VNC_PORT}" if spec.get("gui") else None,
         "started": time.time(), "host": socket.gethostname(), "env": spec.get("env", {}),
@@ -461,8 +515,10 @@ def child_env(meta: dict, extra: dict | None = None) -> dict:
         "DBUS_SESSION_BUS_ADDRESS": "disabled:",
         "NO_AT_BRIDGE": "1",
         **SOFT_GL_ENV,
-        **NO_AUDIO_ENV,
+        **({} if meta.get("audio") else NO_AUDIO_ENV),
     }
+    if meta.get("audio"):
+        env["PULSE_SERVER"] = f"unix:{rd}/pulse/native"
     lvp = "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json"
     # no Vulkan GPU either (Chrome's Dawn grabbed the RTX over Vulkan after a restore)
     env["VK_DRIVER_FILES"] = env["VK_ICD_FILENAMES"] = lvp if os.path.exists(lvp) else "/nonexistent.json"
@@ -541,6 +597,32 @@ class Supervisor:
             time.sleep(0.05)
         raise RuntimeError("Xvnc did not come up:\n" + bytes(self.ring[-2000:]).decode(errors="replace"))
 
+    def start_audio(self) -> None:
+        """An in-tree PulseAudio: apps keep their streams with it across a move. Its only link out
+        is a tunnel sink over TCP to the host side of the veth (the helper proxies that to the
+        host's PipeWire). The TCP is closed on restore and the tunnel reconnects to B's helper."""
+        m, rd = self.meta, self.meta["run_dir"]
+        root = m["pulse_root"]
+        os.makedirs(os.path.join(rd, "pulse"), mode=0o700, exist_ok=True)
+        conf = os.path.join(rd, "pulse", "seethis.pa")
+        with open(conf, "w") as f:
+            f.write(f"""load-module module-native-protocol-unix socket={rd}/pulse/native auth-anonymous=1
+load-module module-null-sink sink_name=seethis_null sink_properties=device.description=seethis-null
+load-module module-tunnel-sink-new server=tcp:{m['host_ip']}:{AUDIO_PORT} sink_name=seethis_out reconnect_interval_ms=500
+load-module module-switch-on-connect
+""")
+        lib = f"{root}/usr/lib" if root != "/" else "/usr/lib"
+        self.spawn([f"{root.rstrip('/')}/usr/bin/pulseaudio", "-n", "--daemonize=no", "--exit-idle-time=-1",
+                    "--use-pid-file=no", "--system=no", "--realtime=no", "--high-priority=no", "--log-target=stderr", "--log-level=notice",
+                    f"--dl-search-path={lib}/pulseaudio/modules", "-F", conf],
+                   "pulseaudio", {"LD_LIBRARY_PATH": f"{lib}:{lib}/pulseaudio:{lib}/pulseaudio/modules", "PULSE_SERVER": ""})
+        sock = os.path.join(rd, "pulse", "native")
+        for _ in range(100):
+            if os.path.exists(sock):
+                return
+            time.sleep(0.05)
+        raise RuntimeError("pulseaudio did not come up:\n" + bytes(self.ring[-2000:]).decode(errors="replace"))
+
     def start_dbus(self) -> None:
         addr = f"unix:abstract=/seethis/{self.meta['id']}/bus"
         self.spawn(["dbus-daemon", "--session", "--nofork", "--nopidfile", f"--address={addr}"], "dbus")
@@ -612,6 +694,8 @@ class Supervisor:
         try:
             if self.meta.get("dbus"):
                 self.start_dbus()
+            if self.meta.get("audio"):
+                self.start_audio()
             if self.meta.get("gui"):
                 self.start_x()
             self.main_pid = self.spawn(self.meta["cmd"], "main")
@@ -689,19 +773,19 @@ def ctl_call(path: str, req: dict, timeout: float = 10) -> dict:
 def priv_cmd(*args: str) -> list[str]:
     """Re-run this file as root (sudo -n), with the session env knobs carried across."""
     keep = [f"{k}={v}" for k, v in os.environ.items()
-            if k in ("SEETHIS_NS_PREFIX", "SEETHIS_SESSION_SUBNET", "SEETHIS_SESSION_DIR")]
+            if k in ("SEETHIS_NS_PREFIX", "SEETHIS_SESSION_SUBNET", "SEETHIS_SESSION_DIR", "SEETHIS_PULSE_ROOT")]
     pre = [] if os.geteuid() == 0 else ["sudo", "-n"]
     return [*pre, "env", *keep, sys.executable, "-I", HERE, *args]
 
 
 def start(cmd: list[str], gui: bool = False, name: str | None = None, env: dict | None = None,
-          geometry: str = "1280x800", dbus: bool = False) -> dict:
+          geometry: str = "1280x800", dbus: bool = False, audio: bool = False) -> dict:
     """Start CMD in a new movable session. Returns the meta record (id, pid, ns_ip, vnc, ...).
     Callable as any user with passwordless sudo; the tree runs as that user."""
     import pwd
     uid = int(os.environ.get("SUDO_UID", os.getuid())) if os.geteuid() == 0 else os.getuid()
     pw = pwd.getpwuid(uid)
-    spec = {"cmd": cmd, "gui": gui, "name": name, "env": env or {}, "geometry": geometry, "dbus": dbus,
+    spec = {"cmd": cmd, "gui": gui, "name": name, "env": env or {}, "geometry": geometry, "dbus": dbus, "audio": audio,
             "uid": uid, "gid": pw.pw_gid, "user": pw.pw_name, "home": pw.pw_dir, "cwd": os.getcwd()}
     r = subprocess.run(priv_cmd("_start", json.dumps(spec)), capture_output=True, text=True)
     if r.returncode != 0:
@@ -760,6 +844,7 @@ def _target(m: dict):
     detail = f"{'GUI ' if m['gui'] else ''}session {m['id']}: {shown} ({len(pids)} procs, {rss // 1024} MB)"
     meta = {k: m[k] for k in ("id", "k", "netns", "started", "cwd", "ns_ip", "host_ip", "name", "cmd", "gui", "display",
                               "geometry", "dbus", "user", "home", "run_dir", "vnc", "env")}
+    meta["audio"], meta["pulse_root"] = m.get("audio", False), m.get("pulse_root")
     meta["pids"] = pids
     meta["netns_path"] = f"/run/netns/{m['netns']}"  # criu dump runs inside it, so the netns is not dumped
     # created by prepare_restore (as root); the mover must not try to create them as the user
@@ -929,6 +1014,7 @@ def cli(argv: list[str]) -> int:
     r.add_argument("--name")
     r.add_argument("--geometry", default="1280x800")
     r.add_argument("--dbus", action="store_true", help="private D-Bus session bus inside the session")
+    r.add_argument("--audio", action="store_true", help="in-session PulseAudio tunnelled to this machine's audio")
     r.add_argument("--env", action="append", default=[], metavar="K=V")
     r.add_argument("--view", action="store_true", help="open a viewer right away")
     r.add_argument("--json", action="store_true")
@@ -953,7 +1039,7 @@ def cli(argv: list[str]) -> int:
             if not cmd:
                 ap.error("run: missing CMD")
             env = dict(x.split("=", 1) for x in a.env)
-            m = start(cmd, gui=a.gui, name=a.name, env=env, geometry=a.geometry, dbus=a.dbus)
+            m = start(cmd, gui=a.gui, name=a.name, env=env, geometry=a.geometry, dbus=a.dbus, audio=a.audio)
             if a.json:
                 print(json.dumps(m))
             else:
