@@ -92,6 +92,14 @@ class ChromeCarry:
                          + (f" {med}" if med else ""))
         return v["pass"], " | ".join(parts)
 
+    def repick(self, h, ctx):
+        # the carried Chrome is not the chrome-carry:PID target any more: on B it runs in a session (or, on a
+        # machine with a desktop, as a new Chrome with another pid), so hop 2 picks what B actually has
+        f = json.loads(h.sh(f"cd {h.repo} && python3 tests/e2e/chrome_carry_ctl.py find", timeout=60).stdout.strip().splitlines()[-1])
+        if not f:
+            raise RuntimeError(f"repick: no carried Chrome found on {h.name}")
+        ctx["pick"] = f"session:{f['sid']}" if f["kind"] == "session" else f"chrome-carry:{f['pid']}"
+
     def stop(self, h, ctx):
         h.sh(f"cd {h.repo} && python3 tests/e2e/chrome_carry_ctl.py clean", check=False)
 
