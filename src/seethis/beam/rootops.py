@@ -499,6 +499,87 @@ def repair_off(pids: list[int], want: set) -> list[str]:
     return done
 
 
+def criu_rules(pre: list[str], env: dict) -> list[tuple]:
+    """CRIU's iptables lock rules: (tool, rule args, key) with key = (local ip, port, remote ip, port) of
+    the socket the rule locks (OUTPUT: -s side is the socket's; INPUT: the -d side is)."""
+    import ipaddress
+    out = []
+    for tool in ("iptables", "ip6tables"):
+        r = subprocess.run(pre + [tool, "-w", "-S"], capture_output=True, text=True, env=env)
+        for line in r.stdout.splitlines():
+            if "0xc114" not in line.lower() or not line.startswith("-A "):
+                continue
+            f = line.split()
+            try:
+                g = {k: f[f.index(k) + 1] for k in ("-s", "-d", "--sport", "--dport")}
+                src = (ipaddress.ip_network(g["-s"]).network_address, int(g["--sport"]))
+                dst = (ipaddress.ip_network(g["-d"]).network_address, int(g["--dport"]))
+            except (ValueError, KeyError):
+                continue
+            key = src + dst if f[1] == "OUTPUT" else dst + src
+            out.append((tool, f[1:], key))
+    return out
+
+
+def _isk_addr(v: list):
+    """An inet socket address from crit: a string with --pretty, else 1 (v4) or 4 (v6) u32 in network
+    byte order as read little-endian (16777343 is 127.0.0.1)."""
+    import ipaddress
+    import struct
+    if isinstance(v[0], str):
+        return ipaddress.ip_address(v[0])
+    return ipaddress.ip_address(struct.pack(f"<{len(v)}I", *v))
+
+
+def sweep(spec: dict) -> dict:
+    """Delete CRIU lock rules whose socket no longer exists here (and no hibernate image holds it).
+
+    Every dump of a tree with TCP adds two DROP rules per connection; only a restore on the same machine
+    removes them. A move's A side (before 2026-12-21), a crashed move, or any manual criu run leaves them
+    behind, and each one silently drops a future connection that happens to reuse that address/port
+    pair. A frozen tree's sockets still exist, so a move in progress keeps its rules. spec: netns
+    (optional), keep [[local, remote], ...] (hibernated images), dry_run."""
+    import ipaddress
+    pre = ["nsenter", f"--net={spec['netns']}"] if spec.get("netns") else []
+    env = dict(os.environ, PATH=CRIU_PATH)
+    live = set()
+    r = subprocess.run(pre + ["ss", "-tanH"], capture_output=True, text=True, env=env)
+    for line in r.stdout.splitlines():
+        f = line.split()
+        if len(f) >= 5:
+            try:
+                (lh, lp), (rh, rp) = _hostport(f[3]), _hostport(f[4])
+                live.add((lh, lp, rh, rp))
+            except ValueError:
+                pass
+    keep = set()
+    for img in spec.get("keep_images", []):
+        fi = os.path.join(img, "files.img")
+        if not os.path.exists(fi):
+            continue
+        r = subprocess.run(["crit", "decode", "-i", fi], capture_output=True, text=True, env=env)
+        try:
+            for e in json.loads(r.stdout)["entries"]:
+                k = e.get("isk") or {}
+                if k.get("proto") in ("TCP", 6) and k.get("src_addr") and k.get("dst_addr"):
+                    keep.add((_isk_addr(k["src_addr"]), k["src_port"], _isk_addr(k["dst_addr"]), k["dst_port"]))
+        except (ValueError, KeyError, IndexError):
+            # an image we cannot read: keep every rule rather than break a hibernated program
+            return {"ok": False, "error": f"cannot read {fi}; nothing removed"}
+    for loc, rem in spec.get("keep", []):
+        try:
+            keep.add(_hostport(loc) + _hostport(rem))
+        except ValueError:
+            pass
+    stale = [(t, a, k) for t, a, k in criu_rules(pre, env) if k not in live and k not in keep]
+    n = 0
+    if not spec.get("dry_run"):
+        for tool, args, _ in stale:
+            n += subprocess.run(pre + [tool, "-w", "-D", *args], capture_output=True, env=env).returncode == 0
+    total = len(criu_rules(pre, env))
+    return {"ok": True, "stale": len(stale), "removed": n, "left": total}
+
+
 def unlock(spec: dict) -> dict:
     """Undo CRIU's network lock for a tree that is thawed (or killed) instead of restored.
 
@@ -553,7 +634,7 @@ if __name__ == "__main__":
     verb, path = sys.argv[1], sys.argv[2]
     spec = json.load(open(path))
     try:
-        out = {"restore": restore, "dump": dump, "local_restore": local_restore, "unlock": unlock}[verb](spec)
+        out = {"restore": restore, "dump": dump, "local_restore": local_restore, "unlock": unlock, "sweep": sweep}[verb](spec)
     except SystemExit as e:
         out = {"ok": False, "error": str(e)}
     except Exception as e:

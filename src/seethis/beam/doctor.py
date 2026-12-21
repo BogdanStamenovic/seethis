@@ -61,6 +61,16 @@ def local_checks(role: str) -> list[dict]:
                  + ("" if crit_ok else ": daemons that started their own session (Chrome's crashpad) come back outside "
                                        "the moved tree, so that program cannot move a second time"),
                  "" if crit_ok else f"on {host}: ownbox update seethis --yes (crit ships with criu on Arch)"))
+    if sudo:
+        try:
+            from .mover import lock_sweep
+            lk = lock_sweep(dry_run=True)
+            c.append(chk("stale CRIU lock rules", True if lk.get("ok") and not lk.get("stale") else None,
+                         f"{lk.get('stale')} iptables DROP rules left by old dumps (each drops a future connection "
+                         f"that reuses its address/port pair)" if lk.get("ok") else lk.get("error", ""),
+                         f"on {host}: seethis gc" if lk.get("stale") else ""))
+        except Exception as e:
+            c.append(chk("stale CRIU lock rules", None, f"not checked: {e}"))
     c.append(chk("kernel", True, os.uname().release))
     m = meminfo()
     avail = m.get("MemAvailable", 0)

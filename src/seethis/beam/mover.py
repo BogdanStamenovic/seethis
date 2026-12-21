@@ -282,6 +282,22 @@ def unlock_spec(info, root: int, netns: str | None) -> dict:
             "pids": [root, proc.ns_pid(root)], "tree": list(info.pids) if info else []}
 
 
+def lock_sweep(dry_run: bool = False) -> dict:
+    """Stale CRIU lock rules on this machine (rootops.sweep); hibernated images keep theirs."""
+    try:
+        from .. import hib
+        imgs = [r["image"] for r in hib.records() if r.get("state") == "hibernated" and r.get("image")]
+    except Exception:
+        imgs = None
+    if imgs is None:
+        return {"ok": False, "error": "cannot read the hibernate records; nothing removed"}
+    d = workdir("sweep", uuid.uuid4().hex[:8])
+    try:
+        return rootop("sweep", {"keep_images": imgs, "dry_run": dry_run}, d)
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
 def rootop_unlock(spec: dict) -> None:
     d = workdir("unlock", uuid.uuid4().hex[:8])
     try:
@@ -370,6 +386,9 @@ def rollback(t: Target, info, img: str, wd: str) -> dict:
     args = [a for a in t.criu_dump_args if a in ROLLBACK_OK]
     r = rootop("local_restore", {"img": img, "args": args, "netns": t.meta.get("netns_path")}, wd)
     r["how"] = "kill + local criu restore"
+    # no unlock here: criu restore removes the dump's DROP rules itself (measured: 2 after the dump, 0
+    # after a restore on the same machine). The rules leak only where nothing is restored: A after a
+    # successful move, or after a thaw; finish_on_a / a_apply / the thaw path unlock those.
     return r
 
 
