@@ -34,6 +34,8 @@ CASES = {
     "a-drop-after-commit": "B",               # A decided and sent commit, drops: ask B, commit
     "b-drop-before-committed": "B",           # B committed, drops before replying: ask B, commit
     "a-drop-before-done": "B",                # everything decided, only "done" lost
+    "a-stall-after-restored,b-short-commit-wait": "B",  # B's wait (5 s) runs out: copy kept stopped,
+                                                        # then A's late commit (8 s) resumes it
     "a-drop-after-commit,resolve-unreachable": "frozen",  # then `seethis resolve` -> B
     "a-drop-after-image,resolve-unreachable": "frozen",   # then `seethis resolve` -> A
 }
