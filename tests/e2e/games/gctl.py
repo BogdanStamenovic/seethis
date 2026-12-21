@@ -179,6 +179,10 @@ def drive(game, sid, action):
                                    "Right:down", "space", "sleep:0.3", "space", "sleep:0.3", "Right:up"] * 3))
         elif action == "move":
             gx(sid, "keys", d, "Right:down", "sleep:0.5", "Right:up", "Left:down", "sleep:0.2", "Left:up")
+        elif action == "right":   # toward the middle, so a player at the right edge still moves
+            x = state(game, sid).get("player_x") or 0
+            k = "Left" if x > 320 else "Right"
+            gx(sid, "keys", d, f"{k}:down", "sleep:0.4", f"{k}:up")
     elif game == "bsu":
         d = disp(sid)
         if action in ("pause", "unpause"):

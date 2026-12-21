@@ -133,7 +133,11 @@ class GameCase:
         g, sid = self.game, ctx["sid"]
         if g == "aliens":
             h.gctl("drive", g, sid, "play")
-            return h.gctl("state", g, sid)
+            f0 = h.gctl("state", g, sid)
+            time.sleep(1.5)
+            st = h.gctl("state", g, sid)
+            st["fps"] = (st["frames"] - f0["frames"]) / (st["wall"] - f0["wall"])
+            return st
         if g == "bsu":
             h.gctl("drive", g, sid, "play")
             h.gctl("drive", g, sid, "pause")
@@ -149,17 +153,29 @@ class GameCase:
         g, sid = self.game, ctx["sid"]
         if g == "aliens":
             s1 = h.gctl("state", g, sid)
-            h.gctl("drive", g, sid, "move")
-            s2 = h.gctl("state", g, sid)
+            time.sleep(1.5)
+            s1b = h.gctl("state", g, sid)
+            fps = (s1b["frames"] - s1["frames"]) / (s1b["wall"] - s1["wall"])
+            moved_ok = False
+            for _ in range(4):    # a death in between resets x; only a move within one round counts
+                m0 = h.gctl("state", g, sid)
+                h.gctl("drive", g, sid, "right")
+                s2 = h.gctl("state", g, sid)
+                if s2["rounds"] == m0["rounds"] and s2["player_x"] is not None and m0["player_x"] is not None \
+                        and s2["player_x"] != m0["player_x"]:
+                    moved_ok = True
+                    break
             checks = {
                 "same process (token)": s1["token"] == pre["token"],
                 "score kept (>=)": s1["score"] >= pre["score"],
                 "frames continued, not restarted": s1["frames"] >= pre["frames"] and s1["rounds"] >= pre["rounds"],
                 "advances after move": s2["frames"] > s1["frames"],
-                "input works after move": s2["player_x"] != s1["player_x"] or s2["rounds"] != s1["rounds"],
+                "input works after move (Right moves the player right)": moved_ok,
+                # pygame caps aliens at 40 fps with Clock.tick; a game clock that jumps at restore breaks the cap
+                f"game speed kept (fps {pre['fps']:.0f} -> {fps:.0f}, within 30%)": abs(fps - pre["fps"]) <= 0.3 * pre["fps"],
             }
             detail = (f"score {pre['score']}->{s1['score']}, frames {pre['frames']}->{s1['frames']}->{s2['frames']}, "
-                      f"player_x {s1['player_x']}->{s2['player_x']}")
+                      f"Right/Left key: player_x {m0['player_x']}->{s2['player_x']}, fps {pre['fps']:.0f}->{fps:.0f}")
         elif g == "bsu":
             s1 = h.gctl("state", g, sid)
             d1 = thumb_diff(pre["f1"], s1)
@@ -208,12 +224,12 @@ class CliTreeCase:
         return ctx
 
     def before(self, h, ctx):
-        return json.loads(h.py("tests/e2e/cli_counter.py", "state", ctx["pid"]))
+        return json.loads(h.py("tests/e2e/cli_counter.py", "state", ctx["token"]))
 
     def after(self, h, ctx, pre, moved=True):
-        s1 = json.loads(h.py("tests/e2e/cli_counter.py", "state", ctx["pid"]))
+        s1 = json.loads(h.py("tests/e2e/cli_counter.py", "state", ctx["token"]))
         time.sleep(0.5)
-        s2 = json.loads(h.py("tests/e2e/cli_counter.py", "state", ctx["pid"]))
+        s2 = json.loads(h.py("tests/e2e/cli_counter.py", "state", ctx["token"]))
         checks = {"same process (token)": s1["token"] == pre["token"], "count kept": s1["n"] >= pre["n"],
                   "keeps counting": s2["n"] > s1["n"],
                   ("runs on the destination" if moved else "still on the source"): (s1["host"] != pre["host"]) == moved}
@@ -221,7 +237,7 @@ class CliTreeCase:
         return not bad, f"n {pre['n']}->{s1['n']}->{s2['n']} on {s1['host']}" + ("" if not bad else "; FAILED: " + ", ".join(bad))
 
     def stop(self, h, ctx):
-        h.sh(f"kill {ctx['pid']} 2>/dev/null", check=False)
+        h.sh(f"pkill -f 'cli_counter.py run {ctx['token']}$'", check=False)
 
 
 class TermCase:
@@ -283,8 +299,8 @@ class RollbackCase:
         if "sid" in ctx:
             r = dst.sh(f"ls -d /run/seethis/sessions/{ctx['sid']} 2>/dev/null; ip netns list | grep -c {ctx['sid']} || true", check=False)
             return [x for x in r.stdout.split() if x not in ("0",)]
-        r = dst.sh(f"kill -0 {ctx['pid']} 2>/dev/null && cat /proc/{ctx['pid']}/cmdline | tr '\\0' ' '", check=False)
-        return [r.stdout.strip()] if "cli_counter" in r.stdout else []
+        r = dst.sh(f"pgrep -af 'cli_counter.py run {ctx['token']}$'", check=False)
+        return [r.stdout.strip()] if r.stdout.strip() else []
 
     def stop(self, h, ctx):
         self.inner.stop(h, ctx)
@@ -318,6 +334,8 @@ def run_one(case, dname):
     ctx = None
     moved = False
     try:
+        if V in (src, dst):   # the guest's virtiofs cache can hold stale sources; drop it first
+            A.sh(f"{REPO}/tests/e2e/vm.sh sync", check=False)
         ctx = case.start(src)
         pre = case.before(src, ctx)
         res = send(src, dst, ctx["pick"], getattr(case, "send_env", ""))
