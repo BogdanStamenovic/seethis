@@ -1056,6 +1056,14 @@ class SessionProvider:
             except Exception as e:  # a missing viewer must not fail the move
                 print(f"seethis: could not open a viewer: {e}", file=sys.stderr)
 
+        app = _app(meta)
+        if app and hasattr(app, "session_post_commit"):
+            try:
+                rep = app.session_post_commit(meta, pid)
+                print(f"seethis: {meta.get('app') or 'app'} after resume: {json.dumps(rep)}", file=sys.stderr)
+            except Exception as e:  # the move is committed; report, never fail it here
+                print(f"seethis: {meta.get('app') or 'app'} check after resume failed: {e}", file=sys.stderr)
+
     def verify_restore(self, meta: dict, pid: int) -> None:
         """B, after post_restore: an app adapter checks the app itself (Chrome: every tab answers,
         hung tabs are reopened with their state). Raising makes core kill this copy and retry."""
