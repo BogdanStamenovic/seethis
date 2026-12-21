@@ -14,6 +14,26 @@ import chrome_check  # noqa: E402
 
 SITE = os.environ.get("E2E_CHROME_SITE", "http://192.168.1.139:47301")
 YT = os.environ.get("E2E_CHROME_YT", "https://www.youtube.com/watch?v=aqz-KE-bpKQ")
+DEFAULT_SITE = "http://192.168.1.139:47301"
+
+
+def ensure_site(h):
+    """The test site must answer before a Chrome opens it: a dead site gives Chrome's error page, and the tab
+    scripts then fail in odd ways (e.g. "Identifier 'n' has already been declared") that read like product bugs.
+    Starts the default site here (archserver) if it is down, then checks it from the controller and from h."""
+    import subprocess, urllib.request
+    if SITE == DEFAULT_SITE:
+        subprocess.run(["python3", os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "chrome_ctl.py"), "site"],
+                       check=False, capture_output=True, timeout=120)
+    try:
+        urllib.request.urlopen(SITE + "/whoami", timeout=5).read()
+    except Exception as e:  # noqa: BLE001
+        raise RuntimeError(f"test site down: {SITE} does not answer from archserver ({e}); "
+                           f"start it with tests/e2e/chrome_ctl.py site, or set E2E_CHROME_SITE") from None
+    r = h.sh(f"python3 -c \"import urllib.request; urllib.request.urlopen('{SITE}/whoami', timeout=5).read()\"",
+             check=False, timeout=30)
+    if r.returncode != 0:
+        raise RuntimeError(f"test site down: {SITE} does not answer from {h.name}: {((r.stderr or '').strip().splitlines() or [''])[-1][-160:]}")
 
 
 class ChromeSession:
@@ -21,9 +41,7 @@ class ChromeSession:
         self.name, self.yt = name, yt
 
     def start(self, h):
-        import subprocess
-        subprocess.run(["python3", os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "chrome_ctl.py"), "site"],
-                       check=True, capture_output=True)
+        ensure_site(h)
         jit = [f"--jit={os.environ['E2E_CHROME_JIT']}"] if os.environ.get("E2E_CHROME_JIT") is not None else []
         ctx = json.loads(h.py("tests/e2e/chrome_ctl.py", "start", *jit, SITE, self.yt, timeout=300).strip().splitlines()[-1])
         ctx["pick"] = f"session:{ctx['sid']}"
@@ -70,6 +88,7 @@ class ChromeCarry:
 
     def start(self, h):
         h.sh(f"python3 {h.repo}/tests/e2e/chrome_carry_ctl.py clean", check=False)
+        ensure_site(h)
         out = h.sh(f"cd {h.repo} && python3 tests/e2e/chrome_carry_ctl.py start {SITE}", timeout=180).stdout
         ctx = json.loads(out.strip().splitlines()[-1])
         return ctx
