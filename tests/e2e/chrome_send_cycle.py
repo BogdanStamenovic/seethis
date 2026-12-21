@@ -233,6 +233,10 @@ def cycle(sid: str) -> dict:
         if hasattr(prov, "post_commit"):
             prov.post_commit(meta, r["pid"])
         res["post_commit_s"] = round(time.time() - t3, 2)
+        if os.environ.get("CYC_STOP_AFTER_VERIFY"):
+            res["netns"] = meta["netns"]
+            res["unit"] = spec["unit"]
+            return res
         print(json.dumps({"progress": "verified", "verify": res["verify"], "restore_s": res["restore_s"]}), flush=True)
         nsb = f"/run/netns/{meta['netns']}"
         res["timeline"] = timeline(nsb, int(os.environ.get("CYC_IDLE", "30")))
