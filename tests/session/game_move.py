@@ -25,7 +25,7 @@ def probe(host, sid):
         r = json.loads(out)
     except ValueError:
         return {"error": (out + err)[-600:]}
-    return {"host": r["host"], "focus": r["state"].get("focus"),
+    return {"host": r["host"], "server": r["state"].get("server"), "focus": r["state"].get("focus"),
             "tops": [(t["id"], t["class"], t["geom"]) for t in r["state"].get("tops", [])],
             "xtest": r["xtest"], "rfb": r["rfb"], "log": r.get("session_log_tail", "")[-400:]}
 

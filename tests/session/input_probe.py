@@ -32,7 +32,12 @@ for w in root.query_tree().children:
     if a.map_state == X.IsViewable and not a.override_redirect:
         g = w.get_geometry()
         tops.append({"id": w.id, "class": w.get_wm_class(), "geom": [g.x, g.y, g.width, g.height]})
-out = {"focus": fid, "tops": tops}
+import os
+out = {"focus": fid, "tops": tops,
+       # which X server this connection reached: abstract X sockets are per netns, so a driver outside the
+       # session's netns (or with a stale DISPLAY) would talk to another server or none
+       "server": {"display": os.environ.get("DISPLAY"), "vendor": d.get_display_name() and d.display.info.vendor,
+                  "release": d.display.info.release_number, "netns": os.readlink("/proc/self/ns/net")}}
 target = d.create_resource_object("window", fid) if isinstance(fid, int) and fid > 1 else (
     d.create_resource_object("window", tops[-1]["id"]) if tops else None)
 if mode == "listen" and target:
