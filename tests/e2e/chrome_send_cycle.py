@@ -233,6 +233,16 @@ def cycle(sid: str) -> dict:
         if hasattr(prov, "post_commit"):
             prov.post_commit(meta, r["pid"])
         res["post_commit_s"] = round(time.time() - t3, 2)
+        # pid sweep check: chrome-carry must not offer the restored (pid-ns) Chrome, and every pid it reports
+        # must be a Chrome browser process as seen from the host
+        found = chrome.ChromeCarryProvider().discover()
+        prof = (meta.get("env") or {}).get("SEETHIS_CHROME_PROFILE", "")
+        res["carry_pids_ok"] = all("chrome" in " ".join(chrome._cmdline(t.root_pid))[:200] for t in found) and \
+            not any(t.meta.get("udd") == prof for t in found)
+        if os.environ.get("CYC_STOP_AFTER_VERIFY"):
+            res["netns"] = meta["netns"]
+            res["unit"] = spec["unit"]
+            return res
         print(json.dumps({"progress": "verified", "verify": res["verify"], "restore_s": res["restore_s"]}), flush=True)
         nsb = f"/run/netns/{meta['netns']}"
         res["timeline"] = timeline(nsb, int(os.environ.get("CYC_IDLE", "30")))
@@ -247,7 +257,7 @@ def cycle(sid: str) -> dict:
         time.sleep(2)
         c = full(nsb)
         v = chrome_check.main(full_a, b, c)
-        res["pass"] = v.get("pass")
+        res["pass"] = v.get("pass") and res["carry_pids_ok"]
         res["tabs"] = {u.split("/", 3)[-1][:24]: {k: x for k, x in tv.items() if x is not True} for u, tv in v.get("tabs", {}).items()}
         return res
     finally:
