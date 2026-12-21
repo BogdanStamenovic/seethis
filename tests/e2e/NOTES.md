@@ -115,3 +115,9 @@ laptop does that. pids are offset (see 14). Data goes over the ssh tunnel when d
      +8.6 s, ticks +10.0 s over wall 9.8 s). The 40 -> 245 fps race of 04:5x did not reproduce.
    Rig prelude added to `vm.sh batch` (manager-27): working tree copied to the guest, guest .venv, protocol
    check, RIG failures reported apart. Chrome cases leave my suite line; chrome-a0 runs them.
+26. Batch 3 (05:47-06:05, rig prelude, beam-games 4c432a6): 0 RIG failures. session-9d 3/3 + game_move PASS,
+   core-98 PASS, chrome-a0 3/4 (carry VM -> archserver harness error), my suite 21/24 (RESULTS.md). The 3 FAILs
+   are the aliens input rows. Cause found by session-9d: `seethis exec` printed the helper's pid from the
+   session's pid ns, so gctl waited 10 s on an unrelated host /proc/N before each read and the player was
+   reset meanwhile (fixed in 0ad8bad). gctl now waits only while the pid is its own helper and fails loudly
+   on timeout, so this kind of harness stall cannot hide as a game bug again.

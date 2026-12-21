@@ -1,0 +1,4 @@
+# Batch 4. Run with: tests/e2e/vm.sh batch tests/e2e/vm-batch-4.txt (games checkout must carry beam-session 0ad8bad)
+/home/bodas/data/seethis-wt/games :: python3 tests/e2e/run.py --cases game-aliens,rollback-restore-game-aliens --dirs a2v,v2a,a2v2a
+# core-98: needs beam-core 4a6d83a or main with it; e2e uses sudo -n iptables in the guest
+/home/bodas/data/seethis-wt/core :: { .venv/bin/python tests/beam/e2e.py ttyjob clock counter tunnel tcp-rollback; E2E_TCP_ROLLBACK=restore .venv/bin/python tests/beam/e2e.py tcp-rollback; } > /tmp/claude-1000/bc-batch4.txt 2>&1

@@ -94,8 +94,18 @@ def in_session(sid, argv, timeout=20):
     os.unlink(out)
     # wait until the helper is reaped, not just exited: a zombie still in the tree at inspect time makes
     # the mover refuse the move ("pid N () belongs to another user")
+    # only while that pid is still OUR helper (its argv carries the out path): `seethis exec` once printed a
+    # pid from the session's own pid ns, /proc/N on the host was an unrelated process, and every drive
+    # silently sat out the timeout (2026-12-21). A wait that runs out is now an error, not a shrug.
+    def ours():
+        try:
+            return out.encode() in open(f"/proc/{hpid}/cmdline", "rb").read()
+        except OSError:
+            return False
     t0 = time.time()
-    while os.path.exists(f"/proc/{hpid}") and time.time() - t0 < 10:
+    while ours():
+        if time.time() - t0 > 10:
+            raise SystemExit(f"in-session helper {hpid} still running after 10 s: {argv}")
         time.sleep(0.05)
     if not data.rstrip().endswith("rc=0"):
         raise SystemExit(f"in-session helper failed: {argv}\n{data}")
