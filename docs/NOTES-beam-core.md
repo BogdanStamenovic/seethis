@@ -108,8 +108,10 @@ See the table at the end (filled from `tests/beam/e2e.py` runs).
     (12th case, bounded wait, added after; runs in the next VM batch).
 23. Clocks: games-a7 saw a game race after a move and inferred a monotonic jump (not measured, as they
     said themselves). CRIU 4.3.1 already restores into a fresh time ns with offsets: locally, offsets
-    -4.93 s, max MONOTONIC/RAW/BOOTTIME step 0.101 s across a 3 s freeze. Cross-machine: e2e `clock`
-    scenario, in the VM batch. No time-ns code written until that says it is needed.
+    -4.93 s, max MONOTONIC/RAW/BOOTTIME step 0.101 s across a 3 s freeze. Cross-machine, measured
+    by games-a7 (batch 1, seethis-vm -> archserver): restored trees land in a new time ns, cli-tree
+    monotonic +6.0 s over wall 6.6 s, aliens session monotonic +3.5 s / SDL ticks +2.1 s over wall
+    4.2 s. Settled: no time-ns code needed. The 40 -> 245 fps race is unexplained, not a clock jump.
 24. The shared VM was rebooted under running tests three times; results from a run that died with
     ssh exit 255 are not mover results. VM runs are now batched by games-a7.
 
