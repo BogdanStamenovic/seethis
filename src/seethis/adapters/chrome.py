@@ -75,13 +75,22 @@ def session_argv(profile: str, urls: list[str], extra: list[str] | None = None) 
 
 
 def JIT_FLAGS() -> list[str]:  # noqa: N802
-    """V8 runs interpreter-only in a movable session. Measured 2026-12-21 (tests/e2e/chrome_send_cycle.py,
-    Chrome 157, criu 4.3.1): after a restore, the first JS hot enough to be compiled to machine code (a
-    1e5-iteration loop; YouTube's player; our own form capture) kills that renderer with a V8 CHECK
-    (SIGTRAP, a minidump in Crash Reports), and the browser never notices: the tab looks hung. 100 iterations
-    (interpreted) are fine. With --jitless: 0 crashes, every tab answers. Cost: hot JS ~15x slower (a 1e8 loop
-    1.5 s) and no WebAssembly. SEETHIS_CHROME_JIT=1 keeps the JIT for a session that will not move."""
-    return [] if os.environ.get("SEETHIS_CHROME_JIT") == "1" else ["--js-flags=--jitless"]
+    """V8 must not use memory protection keys in a movable session. V8 allocates a PKU key (pkey_alloc) and
+    later calls pkey_mprotect(..., key) whenever it needs new protected pages; CRIU 4.3.1 restores the
+    memory but not the process's key allocation, so after a restore that call fails with EINVAL and V8's
+    CHECK kills the renderer (SIGTRAP). The browser does not notice: the tab just hangs. It hits the first
+    JS hot enough to be compiled (a 1e5-iteration loop, YouTube's player, a capture script); 100 iterations
+    are fine. Found 2026-12-21 with gdb + strace -Z on a restored renderer (Chrome 157, Ryzen 5 5600 = PKU).
+    Fixes measured on the same canary: --no-memory-protection-keys (JIT and wasm stay on; a 1e8 loop 0.14 s)
+    and --jitless (1.25 s, no wasm). Cost of the default: V8's PKU write protection of JIT memory is off.
+    SEETHIS_CHROME_JIT=jitless for the interpreter-only fallback, =1 for plain Chrome (a session that will
+    not move)."""
+    mode = os.environ.get("SEETHIS_CHROME_JIT", "")
+    if mode == "1":
+        return []
+    if mode == "jitless":
+        return ["--js-flags=--jitless"]
+    return ["--js-flags=--no-memory-protection-keys"]
 
 
 def session_env(profile: str) -> dict:

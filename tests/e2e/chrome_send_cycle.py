@@ -115,7 +115,9 @@ def steps(nsp):
             g = [p for p in pages if p["url"].endswith("/page/2")][0]
             loops = ["(() => { let s = 0; for (let i = 0; i < 100; i++) s += i; return s; })()",
                      "(() => { let s = 0; for (let i = 0; i < 1e5; i++) s += i; return s; })()",
-                     "(() => { let s = 0; for (let i = 0; i < 1e8; i++) s += i; return s; })()"]
+                     "(() => { let s = 0; for (let i = 0; i < 1e8; i++) s += i; return s; })()",
+                     # wasm: a module exporting add(a, b); instantiating it compiles machine code (Liftoff)
+                     "WebAssembly.instantiate(new Uint8Array([0,97,115,109,1,0,0,0,1,7,1,96,2,127,127,1,127,3,2,1,0,7,7,1,3,97,100,100,0,0,10,9,1,7,0,32,0,32,1,106,11])).then(r => r.instance.exports.add(40, 2))"]
             parts = [(f"page2:loop{i}", "eval1", {"tid": g["id"], "expr": e}) for i, e in enumerate(loops)] + parts
         f = [p for p in pages if p["url"].endswith("/form")][0]
         parts = parts if os.environ.get("CYC_BISECT") == "loop" else [(f"form:V{i}", "eval1", {"tid": f["id"], "expr": e}) for i, e in enumerate(VARIANTS)] + parts
