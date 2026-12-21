@@ -76,6 +76,9 @@ def session_argv(profile: str, urls: list[str], extra: list[str] | None = None) 
 
 def session_env(profile: str) -> dict:
     return {"SEETHIS_APP": "chrome", "SEETHIS_CHROME_PROFILE": profile,
+            # crashpad writes to $CHROME_CONFIG_HOME/google-chrome/Crash Reports, by default the user's real
+            # ~/.config/google-chrome even with --user-data-dir; keep it next to the session's profile
+            "CHROME_CONFIG_HOME": os.path.join(os.path.dirname(profile), "config"),
             "VK_ICD_FILENAMES": "/nonexistent.json",
             # GSettings over dconf maps $XDG_RUNTIME_DIR/dconf/user; in-memory settings keep that file out of the tree
             "GSETTINGS_BACKEND": "memory"}

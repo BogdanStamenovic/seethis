@@ -59,7 +59,8 @@ A = Host("a", "archserver", None, REPO, "archserver")
 L_HOME = os.environ.get("E2E_LAPTOP_HOME", "/home/bodas")
 L = Host("l", "laptop", "arch", f"{L_HOME}/seethis-dev/{BRANCH}", "arch")
 # the test VM (tests/e2e/vm.sh): sees the host's files, so it runs this very checkout
-V = Host("v", "seethis-vm", "seethis-vm", REPO, "seethis-vm")
+# the VM sees host checkouts through a stale overlay: E2E_VM_REPO points it at a copy rsynced into the guest
+V = Host("v", "seethis-vm", "seethis-vm", os.environ.get("E2E_VM_REPO", REPO), "seethis-vm")
 DIRS = {"a2l": (A, L), "l2a": (L, A), "a2v": (A, V), "v2a": (V, A)}
 
 
