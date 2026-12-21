@@ -187,3 +187,26 @@ def open_on_desktop(meta: dict) -> int | None:
     p = subprocess.Popen(argv, env=full, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL, start_new_session=True)
     return p.pid
+
+
+def close_viewers(ns_ip: str) -> list[int]:
+    """Terminate this user's vncviewers that show the session at ns_ip (they would only show an
+    error after the move; B opens its own)."""
+    me, out = os.getuid(), []
+    for p in os.listdir("/proc"):
+        if not p.isdigit():
+            continue
+        try:
+            if os.stat(f"/proc/{p}").st_uid != me and me != 0:
+                continue
+            argv = open(f"/proc/{p}/cmdline", "rb").read().split(b"\0")
+        except OSError:
+            continue
+        if argv and os.path.basename(argv[0]) == b"vncviewer" and any(
+                a.startswith(f"{ns_ip}::".encode()) or a.startswith(f"{ns_ip}:".encode()) for a in argv[1:]):
+            try:
+                os.kill(int(p), 15)
+                out.append(int(p))
+            except OSError:
+                pass
+    return out
