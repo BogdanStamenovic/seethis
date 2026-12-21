@@ -218,9 +218,13 @@ def freeze_and_ship(link: Link, t: Target, info, carry: list[str], img: str, wd:
 
 def rollback(t: Target, info, img: str, wd: str) -> dict:
     alive = [p for p in info.pids if os.path.exists(f"/proc/{p}")] if info else []
-    if info and alive and len(alive) == len(info.pids) and os.environ.get("SEETHIS_ROLLBACK") != "restore":
-        # the stopped original is intact: thaw it. With TCP, first drop CRIU's nftables lock so its
-        # connections pass packets again (measured in tests/beam/e2e.py tcp-rollback).
+    # The stopped original is intact: thaw it, unless it has TCP connections. After a --tcp-established
+    # dump its sockets are no longer usable as they were: thaw + unlock cost 3 reconnects in 3 attempts
+    # (tests/beam/e2e.py tcp-rollback, seethis-vm), while kill + local restore of the image kept the
+    # connection (0 reconnects). A provider whose image itself may be unrestorable (Chrome: an fd in
+    # flight) sets meta["rollback"] = "thaw": the program survives for sure, its connections reconnect.
+    mode = os.environ.get("SEETHIS_ROLLBACK") or t.meta.get("rollback") or ("restore" if info and info.tcp else "thaw")
+    if info and alive and len(alive) == len(info.pids) and mode == "thaw":
         if info.tcp:
             rootop("unlock", {"pid": t.root_pid}, wd)
         for p in info.pids:

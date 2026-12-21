@@ -127,5 +127,7 @@ class BaseProvider:
     #                          (B's old copy renamed to NAME.seethis-bak-ID)
     #   carry_exclude  [glob]  basenames skipped inside carry_dirs ("Cache", "Code Cache", "GPUCache")
     #   provider_dirs  [str]   dirs prepare_restore creates itself; core does not mkdir them on B
+    #   rollback       "thaw"|"restore"  how A puts a tree with TCP back after a failed move (default restore:
+    #                          keeps connections, but needs a restorable image; thaw: always works, connections reset)
     #   hint           str     printed after a successful send ("attach there with ...")
     # pre_dump may write into t.meta: B receives the meta as of each freeze.
