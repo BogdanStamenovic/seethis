@@ -108,7 +108,10 @@ def dump(spec: dict) -> dict:
     img, log = spec["img"], spec["img"] + "/dump.log"
     os.makedirs(img, exist_ok=True)
     cmd = ["criu", "dump", "-t", str(spec["pid"]), "-D", img, "-o", log, "--leave-stopped", *spec.get("args", [])]
+    if "--skip-in-flight" not in cmd:
+        cmd.append("--skip-in-flight")  # a half-accepted connection on a listening socket otherwise fails the dump
     if spec.get("netns"):
+        # nsenter, never `ip netns exec`: that also makes a new mount ns, and the dump then trips over host mounts
         cmd = ["nsenter", f"--net={spec['netns']}", *cmd]
     if spec.get("mntns"):
         # a tree restored here earlier lives in its own mount ns (A's files bound in): dump from inside it,

@@ -85,9 +85,11 @@ def send_criu(link: Link, t: Target, prov, dry_run: bool = False) -> dict:
         carry = sorted(p for p, o in info.open_files.items() if o["write"])
         ro = info.mapped | {p for p, o in info.open_files.items() if not o["write"]}
         hashes = staging.hash_files(ro, info.fsroot)
-        dirs = sorted(info.cwds | {os.path.dirname(p) for p in info.unix_binds} | {os.path.dirname(p) for p in carry})
-        own = [d.rstrip("/") + "/" for d in t.meta.get("provider_dirs", [])]  # made by prepare_restore
-        dirs = [d for d in dirs if not any((d + "/").startswith(o) for o in own)]
+        dirs = info.cwds | {os.path.dirname(p) for p in info.unix_binds} | {os.path.dirname(p) for p in carry}
+        dirs |= {os.path.dirname(d.rstrip("/")) for d in t.meta.get("carry_dirs", [])}
+        pd = [x.rstrip("/") for x in t.meta.get("provider_dirs", [])]
+        # dirs the provider makes itself in prepare_restore (root-owned session dirs): not ours to create
+        dirs = sorted(d for d in dirs if not any(d == x or d.startswith(x + "/") for x in pd))
         st["hash_s"] = round(time.time() - t0, 3)
         st["pids"] = len(info.pids)
         link.send_json({"op": "plan", "id": mid, "target": t.to_json(), "hashes": hashes, "dirs": dirs,
@@ -105,24 +107,37 @@ def send_criu(link: Link, t: Target, prov, dry_run: bool = False) -> dict:
         s = link.send_dir([(info.fs(p), "root" + p) for p in plan["need"] if os.path.exists(info.fs(p))])
         st["prestage_raw"], st["prestage_wire"], st["prestage_s"] = s["raw"], s["wire"], round(time.time() - t1, 3)
         # ------------------------------------------------------------ freeze
-        img = os.path.join(wd, "img")
-        dump_args = list(t.criu_dump_args)
-        tf = time.time()
-        frozen = True
-        d = rootop("dump", {"pid": t.root_pid, "img": img, "uid": os.getuid(), "args": dump_args,
-                            "netns": t.meta.get("netns_path"),
-                            "mntns": f"/proc/{t.root_pid}/ns/mnt" if info.fsroot else None}, wd)
-        st["dump_s"] = d.get("dump_s")
-        if not d["ok"]:
-            raise MoveError(d["error"])
-        t2 = time.time()
-        link.send_json({"op": "image"})
-        s = link.send_dir([(img, "img")] + [(info.fs(p), "carry" + p) for p in carry if os.path.exists(info.fs(p))])
-        st["image_raw"], st["image_wire"], st["transfer_s"] = s["raw"], s["wire"], round(time.time() - t2, 3)
-        res = link.recv_json()
-        if not res.get("ok"):
-            raise MoveError(f"restore on B failed: {res.get('error')}")
-        st["freeze_to_running_s"] = round(time.time() - tf, 3)
+        # Up to ATTEMPTS freezes: a restore can fail on something transient in the image itself (an fd in
+        # flight in a unix socket queue at the instant of the dump, seen with Chrome), so the retry thaws
+        # A's still-intact tree and dumps afresh; restoring the same image again would fail the same way.
+        attempts = int(os.environ.get("SEETHIS_ATTEMPTS", "3"))
+        st["attempts"] = []
+        for attempt in range(1, attempts + 1):
+            if attempt > 1:
+                time.sleep(1.0)
+                prov.pre_dump(t)  # re-capture app state; meta goes to B with the image
+                info = proc.inspect(t.root_pid, t.meta.get("pids"), own_netns=bool(t.meta.get("netns_path")))
+                if info.blockers:
+                    raise MoveError("cannot move: " + "; ".join(info.blockers))
+                carry = sorted(p for p, o in info.open_files.items() if o["write"])
+            img = os.path.join(wd, "img")
+            shutil.rmtree(img, ignore_errors=True)
+            frozen = True
+            try:
+                res = freeze_and_ship(link, t, info, carry, img, wd, st)
+                st["attempts"].append({"ok": True})
+                break
+            except MoveError as e:
+                st["attempts"].append({"ok": False, "error": str(e)[:500]})
+                retryable = getattr(e, "retryable", False) and attempt < attempts
+                log(f"attempt {attempt} failed after the freeze: {str(e)[:300]}")
+                rb = rollback(t, info, img, wd)
+                st["rollback"] = rb
+                frozen = False
+                log(f"rollback: {'ok, running again here (' + rb.get('how', '') + ')' if rb.get('ok') else 'FAILED: ' + str(rb.get('error'))}")
+                if not (retryable and rb.get("ok")):
+                    raise
+                log(f"retrying with a fresh dump ({attempt + 1}/{attempts})")
         st["remote"] = res
         # B runs it: retire A's stopped copy
         for p in reversed(info.pids):
@@ -146,10 +161,10 @@ def send_criu(link: Link, t: Target, prov, dry_run: bool = False) -> dict:
             rb = rollback(t, info, os.path.join(wd, "img"), wd)
             st["rollback"] = rb
             log(f"rollback: {'ok, running again here' if rb.get('ok') else 'FAILED: ' + str(rb.get('error'))}")
-            try:
-                link.send_error(f"A aborted: {e}")
-            except Exception:
-                pass
+        try:
+            link.send_error(f"A aborted: {e}")
+        except Exception:
+            pass
         try:
             prov.abort(t)
         except Exception as ae:
@@ -161,15 +176,58 @@ def send_criu(link: Link, t: Target, prov, dry_run: bool = False) -> dict:
         shutil.rmtree(wd, ignore_errors=True)
 
 
+def carry_entries(t: Target, info, carry: list[str]) -> list[tuple[str, str]]:
+    ent = [(info.fs(p), "carry" + p) for p in carry if os.path.exists(info.fs(p))]
+    for d in t.meta.get("carry_dirs", []):
+        if os.path.isdir(info.fs(d)):
+            ent.append((info.fs(d), "carrydir" + d))
+    return ent
+
+
+def freeze_and_ship(link: Link, t: Target, info, carry: list[str], img: str, wd: str, st: dict) -> dict:
+    """One freeze: dump (A's tree stays stopped), stream, wait for B. Raises MoveError
+    (with .retryable when B got the image but could not run it)."""
+    tf = time.time()
+    d = rootop("dump", {"pid": t.root_pid, "img": img, "uid": os.getuid(), "args": list(t.criu_dump_args),
+                        "netns": t.meta.get("netns_path"),
+                        "mntns": f"/proc/{t.root_pid}/ns/mnt" if info.fsroot else None}, wd)
+    st["dump_s"] = d.get("dump_s")
+    if not d["ok"]:
+        e = MoveError(d["error"])
+        e.retryable = True  # type: ignore[attr-defined]  # e.g. a connection in flight; the tree was resumed
+        raise e
+    t2 = time.time()
+    link.send_json({"op": "image", "target": t.to_json()})
+    if os.environ.get("SEETHIS_FAULT") == "transfer":
+        link.send(b"D", b"\x00" * 1000)
+        link.flush()
+        link.close()
+        raise MoveError("SEETHIS_FAULT=transfer: dropped the link mid-image on purpose (test)")
+    excl = set(t.meta.get("carry_exclude", []))
+    s = link.send_dir([(img, "img")] + carry_entries(t, info, carry), exclude=excl)
+    st["image_raw"], st["image_wire"], st["transfer_s"] = s["raw"], s["wire"], round(time.time() - t2, 3)
+    res = link.recv_json()
+    if not res.get("ok"):
+        e = MoveError(f"restore on B failed: {res.get('error')}")
+        e.retryable = True  # type: ignore[attr-defined]
+        raise e
+    st["freeze_to_running_s"] = round(time.time() - tf, 3)
+    return res
+
+
 def rollback(t: Target, info, img: str, wd: str) -> dict:
     alive = [p for p in info.pids if os.path.exists(f"/proc/{p}")] if info else []
-    if info and alive and len(alive) == len(info.pids) and not info.tcp:
+    if info and alive and len(alive) == len(info.pids) and os.environ.get("SEETHIS_ROLLBACK") != "restore":
+        # the stopped original is intact: thaw it. With TCP, first drop CRIU's nftables lock so its
+        # connections pass packets again (measured in tests/beam/e2e.py tcp-rollback).
+        if info.tcp:
+            rootop("unlock", {"pid": t.root_pid}, wd)
         for p in info.pids:
             try:
                 os.kill(p, signal.SIGCONT)
             except ProcessLookupError:
                 pass
-        return {"ok": True, "how": "SIGCONT (the stopped tree was still here)"}
+        return {"ok": True, "how": "thaw" + (" + network unlock" if info.tcp else "")}
     for p in alive:
         try:
             os.kill(p, signal.SIGKILL)
@@ -232,6 +290,11 @@ def serve(link: Link) -> int:
                 link.recv_dir(stage)
                 staging.cas_put(os.path.join(stage, "root"), plan["hashes"])
             elif op == "image":
+                if msg.get("target"):
+                    plan["target"] = msg["target"]  # meta as of this freeze (pre_dump may add state)
+                    meta = msg["target"].get("meta", meta)
+                for sub in ("img", "carry", "carrydir"):
+                    shutil.rmtree(os.path.join(stage, sub), ignore_errors=True)
                 link.recv_dir(stage)
                 link.send_json(restore_here(plan, prov, meta, stage))
             elif op == "carry":
@@ -259,7 +322,7 @@ def restore_here(plan: dict, prov, meta: dict, stage: str) -> dict:
     try:
         if os.environ.get("SEETHIS_FAULT") == "restore":
             raise RuntimeError("SEETHIS_FAULT=restore: failing the restore on purpose (test)")
-        carried = carry_in(stage, mid)
+        carried = carry_in(stage, mid, meta.get("carry_dirs", []))
         extra = prov.prepare_restore(meta) or {}
         spec = {"img": os.path.join(stage, "img"), "stage": stage,
                 "files": [[staging.cas_path(plan["hashes"][p]), p] for p in plan.get("differ", [])],
@@ -276,7 +339,21 @@ def restore_here(plan: dict, prov, meta: dict, stage: str) -> dict:
                 except Exception as e:
                     r["error"] += f"; failed_restore hook: {e}"
             return r
-        prov.post_restore(meta, r["pid"])
+        try:
+            prov.post_restore(meta, r["pid"])
+            verify = getattr(prov, "verify_restore", None)
+            if verify:
+                verify(meta, r["pid"])
+        except Exception as e:
+            # the restored copy is not healthy: remove it, so that A's thaw/retry is the only copy
+            stop_unit(spec["unit"], r["pid"])
+            hook = getattr(prov, "failed_restore", None)
+            if hook:
+                try:
+                    hook(meta)
+                except Exception as he:
+                    e = RuntimeError(f"{e}; failed_restore hook: {he}")
+            return {"ok": False, "error": f"after restore: {type(e).__name__}: {e}"}
         r["carried"] = carried
         r["restore_total_s"] = round(time.time() - t0, 3)
         r["host"] = os.uname().nodename
@@ -288,7 +365,12 @@ def restore_here(plan: dict, prov, meta: dict, stage: str) -> dict:
         return {"ok": False, "error": f"{type(e).__name__}: {e}"}
 
 
-def carry_in(stage: str, mid: str) -> list[str]:
+def stop_unit(unit: str, pid: int) -> None:
+    subprocess.run(["sudo", "-n", "systemctl", "kill", "-s", "KILL", unit], capture_output=True)
+    subprocess.run(["sudo", "-n", "kill", "-9", str(pid)], capture_output=True)
+
+
+def carry_in(stage: str, mid: str, carry_dirs: list[str] = ()) -> list[str]:
     """Files the tree had open for writing go to their real paths on B (B's
     differing copy is kept next to it as NAME.seethis-bak-ID)."""
     base = os.path.join(stage, "carry")
@@ -302,4 +384,15 @@ def carry_in(stage: str, mid: str) -> list[str]:
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             shutil.copy2(src, dst)
             out.append(dst)
+    # whole directories (meta["carry_dirs"], e.g. a browser profile): B's old copy is set aside, not merged
+    for d in carry_dirs:
+        d = d.rstrip("/")
+        src = os.path.join(stage, "carrydir") + d
+        if not os.path.isdir(src):
+            continue
+        if os.path.lexists(d):
+            os.replace(d, f"{d}.seethis-bak-{mid}")
+        os.makedirs(os.path.dirname(d), exist_ok=True)
+        shutil.move(src, d)
+        out.append(d + "/")
     return out
