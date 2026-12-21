@@ -218,9 +218,15 @@ def freeze_and_ship(link: Link, t: Target, info, carry: list[str], img: str, wd:
 
 def rollback(t: Target, info, img: str, wd: str) -> dict:
     alive = [p for p in info.pids if os.path.exists(f"/proc/{p}")] if info else []
-    if info and alive and len(alive) == len(info.pids) and os.environ.get("SEETHIS_ROLLBACK") != "restore":
-        # the stopped original is intact: thaw it. With TCP, first drop CRIU's nftables lock so its
-        # connections pass packets again (measured in tests/beam/e2e.py tcp-rollback).
+    # Default: thaw the stopped original. It always survives; its TCP connections may have to reconnect
+    # (after a --tcp-established dump, thaw + unlock cost 3 reconnects in 3 attempts on seethis-vm).
+    # meta["rollback"] = "restore" instead kills it and restores the image locally, which kept the
+    # connection (0 reconnects) but bets the program on an image that just failed elsewhere: if the
+    # local restore fails too (an fd in flight, a pid taken meanwhile), the program is gone. A failed
+    # move must never lose the program, so restore is opt-in, and used without asking only when the
+    # original is no longer there to thaw.
+    mode = os.environ.get("SEETHIS_ROLLBACK") or t.meta.get("rollback") or "thaw"
+    if info and alive and len(alive) == len(info.pids) and mode == "thaw":
         if info.tcp:
             rootop("unlock", {"pid": t.root_pid}, wd)
         for p in info.pids:
@@ -281,8 +287,8 @@ def serve(link: Link) -> int:
                             os.makedirs(d, exist_ok=True)
                         elif not os.path.isdir(d):
                             pass
-                    except OSError as e:
-                        problems.append(f"cannot create {d}: {e.strerror}")
+                    except OSError:
+                        pass  # created as root (owned by the user) right before criu restore
                 differ = staging.compare(msg["hashes"])
                 need = [p for p in differ if not staging.cas_has(msg["hashes"][p])]
                 for p in differ:
@@ -336,9 +342,10 @@ def restore_here(plan: dict, prov, meta: dict, stage: str) -> dict:
                 "files": [[staging.cas_path(plan["hashes"][p]), p] for p in plan.get("differ", [])],
                 "args": list(t.criu_restore_args) + list(extra.get("restore_args", [])),
                 "env": extra.get("env", {}), "netns": extra.get("netns"), "binds": extra.get("binds", []),
-                "hide": extra.get("hide", []), "ovl": f"/dev/shm/seethis-ovl-{mid}",
+                "hide": extra.get("hide", []), "ovl": f"/dev/shm/seethis-ovl-{mid}-{uuid.uuid4().hex[:6]}",  # per attempt: a retry must not meet the last one's dirs
                 # again right before criu restore, as root: prepare_restore may have wiped and rebuilt its own
                 # dirs (session: run/tmp, where Chrome's SingletonSocket is bound)
+                "adopt_tty": meta.get("adopt_tty"),
                 "mkdirs": plan.get("all_dirs", plan.get("dirs", [])), "uid": os.getuid(), "gid": os.getgid(), "devpts": plan.get("has_pty", False),
                 "unit": f"seethis-{t.kind}-{mid}"}
         r = rootop("restore", spec, stage)

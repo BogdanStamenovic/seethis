@@ -20,7 +20,8 @@ def holders() -> list[tuple[int, str]]:
         if proc.owner(pid) != proc.UID:
             continue
         a = proc.cmdline(pid)
-        if len(a) >= 5 and a[1] == "-I" and a[2].endswith("/term.py") and a[3] == "holder":
+        if len(a) >= 5 and a[1] == "-I" and a[2].endswith("/term.py") and a[3] == "holder" and "--adopt-fd" not in a:
+            # (an --adopt-fd holder only keeps the terminal of a program moved here; the program itself is a tree)
             out.append((pid, a[4]))
     return out
 

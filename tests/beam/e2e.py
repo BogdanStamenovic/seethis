@@ -25,13 +25,18 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
-A_NAME, B_NAME = "archserver", "arch"            # how each side reaches the other with ssh
+# B: E2E_B (ssh name of B, default the laptop `arch`), E2E_B_DIR (checkout on B), E2E_A (how B reaches A)
+B_NAME = os.environ.get("E2E_B", "arch")
+A_NAME = os.environ.get("E2E_A", "archserver")
 A_SEETHIS = f"{REPO}/bin/seethis"
-B_DIR = "$HOME/seethis-dev/beam-core"
+B_DIR = os.environ.get("E2E_B_DIR", "$HOME/seethis-dev/beam-core")
 B_SEETHIS = f"{B_DIR}/bin/seethis"
 PORTS = "47100-47199"
 WD = "/dev/shm/bc-e2e"
 RESULTS: list[dict] = []
+ROLLBACK = os.environ.get("E2E_TCP_ROLLBACK", "")   # "restore" checks the connection-keeping opt-in
+A_HOST = os.uname().nodename
+B_HOST = subprocess.run(["ssh", B_NAME, "uname -n"], capture_output=True, text=True, timeout=30).stdout.strip()
 
 
 def sh(cmd: str, host: str = "A", check: bool = False, env: dict | None = None, timeout: int = 120) -> subprocess.CompletedProcess:
@@ -110,7 +115,7 @@ def sc_counter(tunnel: bool = False) -> bool:
     time.sleep(1.5)
     r2 = send("B", "counter.py", env) if r1.get("ok") else {"ok": False}
     time.sleep(1.0)
-    chk = check_counter(f"{WD}/out.txt", ["archserver", "bogdan", "archserver"], "A")
+    chk = check_counter(f"{WD}/out.txt", [A_HOST, B_HOST, A_HOST], "A")
     pid_a = pid_of(pat, "A")
     ok = bool(r1.get("ok") and r2.get("ok") and pid_a and all(v for k, v in chk.items() if k not in ("lines", "host_runs"))
               and (not tunnel or (r1.get("link") == "ssh" and r2.get("link") == "ssh")))
@@ -133,11 +138,11 @@ def sc_term() -> bool:
              'send:echo "V=$V x=$x PWD=$PWD HOST=$(una', r"expect:HOST=..una"]
     ok1 = sh(drive_a + " " + " ".join(shlex.quote(s) for s in steps)).returncode == 0
     r1 = send("A", name)
-    st_b = ["expect:HOST=..una", 'send:me -n)"\\r', f"expect:V=t{tag} x=42 PWD={WD} HOST=bogdan",
+    st_b = ["expect:HOST=..una", 'send:me -n)"\\r', f"expect:V=t{tag} x=42 PWD={WD} HOST={B_HOST}",
             'send:echo "back $V HOST=$(una', r"expect:back.*HOST=..una"]
     ok2 = r1.get("ok") and sh(drive_b + " " + " ".join(shlex.quote(s) for s in st_b), "B").returncode == 0
     r2 = send("B", name) if ok2 else {"ok": False}
-    st_a = ['send:me -n)"\\r', f"expect:back t{tag} HOST=archserver"]
+    st_a = ['send:me -n)"\\r', f"expect:back t{tag} HOST={A_HOST}"]
     ok3 = r2.get("ok") and sh(drive_a + " " + " ".join(shlex.quote(s) for s in st_a)).returncode == 0
     ok = bool(ok1 and ok2 and ok3)
     RESULTS.append({"scenario": "term", "ok": ok, "setup": ok1, "finished_on_B": bool(ok2), "finished_back_on_A": bool(ok3)})
@@ -162,7 +167,7 @@ def sc_rollback(tcp: bool = False) -> bool:
     sh(f"cp {HERE}/{script} {WD}/ && cd {WD} && setsid -f /usr/bin/python3 {WD}/{script} {args} </dev/null >/dev/null 2>&1", check=True)
     time.sleep(1.5)
     pid0 = pid_of(pat, "A")
-    r = send("A", script, {"SEETHIS_FAULT": "restore"})
+    r = send("A", script, {"SEETHIS_FAULT": "restore", **({"SEETHIS_ROLLBACK": ROLLBACK} if tcp and ROLLBACK else {})})
     time.sleep(1.5)
     pid1 = pid_of(pat, "A")
     st = proc_state(pid1) if pid1 else "?"
@@ -179,7 +184,8 @@ def sc_rollback(tcp: bool = False) -> bool:
         res["reconnects"] = sum(1 for x in rows if x[1] == "reconnect")
         res["echo_after"] = rows[-1][1] if rows else None
         res["ok"] = bool(res["send_failed_as_planned"] and pid1 and res["running"] and res["not_on_B"] and contiguous
-                         and res["reconnects"] == 0 and res["echo_after"] == "echo-ok" and leftovers == "0")
+                         and res["echo_after"] == "echo-ok" and leftovers == "0"
+                         and (res["reconnects"] == 0 if ROLLBACK == "restore" else True))
     else:
         res["ok"] = bool(res["send_failed_as_planned"] and res["same_pid"] and res["running"] and res["not_on_B"]
                          and contiguous and leftovers == "0")
@@ -189,7 +195,41 @@ def sc_rollback(tcp: bool = False) -> bool:
     return res["ok"]
 
 
-SCEN = {"counter": sc_counter, "term": sc_term, "rollback": sc_rollback,
+def sc_ttyjob() -> bool:
+    """A program started in an ordinary terminal (a tmux pane running bash, as a shell job) moves to B,
+    gets a new terminal there under a term holder, takes input there, and moves back."""
+    pat = f"^/usr/bin/python3 {WD}/ttycount.py"
+    kill_everywhere(pat)
+    for h in ("A", "B"):
+        sh(f"rm -rf {WD} && mkdir -p {WD}", h)
+    sh(f"cp {HERE}/ttycount.py {WD}/ && tmux kill-session -t bc-e2e-tty 2>/dev/null; "
+       f"tmux new-session -d -s bc-e2e-tty -x 120 -y 30 -c {WD} 'bash --norc --noprofile' && sleep 0.5 && "
+       f"tmux send-keys -t bc-e2e-tty '/usr/bin/python3 {WD}/ttycount.py {WD}/out.txt' Enter", check=True)
+    time.sleep(1.5)
+    pid = pid_of(pat, "A")
+    sock = f"/run/user/1000/seethis-term/ttycount-{pid}.sock"
+    r1 = send("A", "ttycount")
+    ok_b = r1.get("ok") and sh(f"/usr/bin/python3 {B_DIR}/src/seethis/term.py drive {sock} 'expect:tick' "
+                               "'send:typed-on-B\\r' 'expect:got typed-on-B'", "B").returncode == 0
+    r2 = send("B", "ttycount") if ok_b else {"ok": False}
+    time.sleep(1.0)
+    ok_a = r2.get("ok") and sh(f"/usr/bin/python3 {REPO}/src/seethis/term.py drive {sock} 'expect:tick' "
+                               "'send:typed-on-A\\r' 'expect:got typed-on-A'").returncode == 0
+    rows = [l.split() for l in sh(f"cat {WD}/out.txt").stdout.splitlines() if l[:1].isdigit()]
+    ns = [int(r[0]) for r in rows]
+    got = [l for l in sh(f"cat {WD}/out.txt").stdout.splitlines() if l.startswith("got ")]
+    res = {"scenario": "ttyjob", "moved_to_B": bool(r1.get("ok")), "input_on_B": bool(ok_b), "moved_back": bool(r2.get("ok")),
+           "input_on_A": bool(ok_a), "contiguous": ns == list(range(1, len(ns) + 1)), "one_token": len({r[2] for r in rows}) == 1,
+           "got": got, "b_holder_left": sh(f"pgrep -f '^/usr/bin/python3 -I .*term.py holder {sock}'", "B").stdout.strip()}
+    res["ok"] = bool(ok_a and ok_b and res["contiguous"] and res["one_token"] and not res["b_holder_left"])
+    RESULTS.append(res)
+    print(json.dumps(res), flush=True)
+    kill_everywhere(pat)
+    sh("tmux kill-session -t bc-e2e-tty 2>/dev/null")
+    return res["ok"]
+
+
+SCEN = {"ttyjob": sc_ttyjob, "counter": sc_counter, "term": sc_term, "rollback": sc_rollback,
         "tcp-rollback": lambda: sc_rollback(tcp=True), "tunnel": lambda: sc_counter(tunnel=True)}
 
 if __name__ == "__main__":

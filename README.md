@@ -2,7 +2,40 @@
 
 seethis freezes a running application with its live state and brings it back somewhere else: on another of your devices, or on the same machine later. That includes open network connections and, for CUDA programs, everything on the GPU.
 
-Status: **hibernate works; moving between devices is still a spike.** `seethis park`, `hibernate`, `resume` and `status` are real commands (below). There is no beam command yet; the launcher runs the experiments for moving between devices.
+Status: **`seethis send HOST` moves terminals and CLI programs between two Linux machines today** (measured below); GUI sessions, Chrome and games are built on the same mover by their own providers (see their sections and docs/BEAM.md). Hibernate (`park`, `hibernate`, `resume`, `status`) works.
+
+## Send a running program to another machine
+
+```
+seethis send HOST [QUERY]     pick what to send (fzf with a preview; typing filters), move it, it keeps running on HOST
+seethis list [--all]          what can move from here, and for what cannot, why
+seethis term [NAME]           start a shell that can be moved; `seethis term attach NAME` on either machine
+seethis gc [--status]         trim the RAM store of pre-staged libraries (also runs after every move)
+```
+
+HOST is an IP, hostname, ssh alias or `ssh://host:port`. ssh is the pairing: control runs over `ssh HOST seethis receive` (key auth, passwordless sudo and seethis needed there; an unknown host key is accepted and remembered, and seethis says so). The data goes over a direct TCP connection encrypted with a fresh per-move ChaCha20-Poly1305 key and compressed with zstd, or through the ssh connection itself when a direct connection cannot be made. Scripts and tests: `--pick ID`, `--yes`, `--dry-run`, `--json`.
+
+What can move:
+
+| kind | what | on the other machine |
+|---|---|---|
+| `term` | a shell started with `seethis term`, with whatever runs in it | `seethis term attach NAME`: old screen, half-typed line, env, cwd |
+| `tree` | a program started from any terminal (a shell job), or a detached process tree | keeps running; a terminal program gets a new terminal there (`seethis term attach NAME`, printed after the move) |
+| `session`, `chrome-carry`, games | GUI programs in a movable session, Chrome | see the session/Chrome/games sections |
+
+How a move goes: the files the program maps (executable, libraries) are hashed on both machines, and only the ones that differ are sent, before the freeze. Then CRIU freezes the program, the image and the files it has open for writing travel, and the other machine restores it in a private mount namespace with this machine's copies of the differing libraries bound in, so neither machine's packages have to match. Only when the other side reports it running is the original killed. If anything fails after the freeze, the original (still frozen, untouched) is thawed and the move is retried with a fresh freeze, up to 3 times; nothing is lost in a failed move.
+
+Measured on archserver (Arch, kernel 7.3.4) and a laptop (Arch, 7.3.8) on the same LAN, by `tests/beam/e2e.py`, every check by program (a counter's lines contiguous and its running sum and random token unchanged, the half-typed shell line finished on the other side):
+
+| what | direction | dump | transfer (on the wire) | restore | freeze -> running |
+|---|---|---|---|---|---|
+| python counter (in-memory state, writing a file) | archserver -> laptop | 0.02-0.12 s | 0.07-0.10 s (0.7 MB) | 0.04 s | 0.29-0.72 s |
+| same | laptop -> archserver | 0.02 s | 0.13 s (0.7 MB) | 0.04-0.21 s | 0.34-0.63 s |
+| bash under `seethis term`, line half typed | archserver -> laptop | 0.02-0.07 s | 0.10-0.16 s (1.2 MB) | 0.04-0.05 s | 0.31-0.39 s |
+| same | laptop -> archserver | 0.03 s | 0.22 s (1.3 MB) | 0.22 s | 0.69 s |
+| counter, data through ssh instead of TCP | archserver -> laptop | 0.02 s | 0.07 s | 0.04 s | 0.29 s |
+
+The first move of a program also pre-stages its differing libraries (glibc family etc., 7 MB raw, 2.5 MB on the wire, 0.5 s, outside the freeze); later moves find them in the other machine's store and send nothing. A deliberately failed restore (`SEETHIS_FAULT=restore`) left the program running on archserver with the same pid and no gap in its output, also with a live TCP connection inside it (connection kept, no reconnect), and nothing behind on the laptop.
 
 ## Hibernate: get a process off the GPU and back, losing nothing
 
@@ -137,6 +170,19 @@ seethis spike device HOST     spike 3 (to another machine over Tailscale)
 The spikes need passwordless `sudo`. For `spike device`, HOST must be reachable by `ssh HOST`, run seethis installed at the same path (same user, `ownbox install seethis`), and have passwordless sudo.
 
 ## Limitations
+
+Send:
+
+- **A program that talks to the desktop, the GPU or another program outside its tree does not move** as a plain tree: an X/Wayland/D-Bus/PulseAudio connection, an open `/dev/dri` or `/dev/nvidia*`, a unix socket to a process outside the tree (the systemd journal of a service included), a nested PID namespace (Chrome's sandbox). `seethis list --all` says which applies. GUI programs move inside a seethis session instead.
+- **TCP connections to other machines are closed on the other side** and must reconnect (unless the program runs in a session that carries its network). Listening sockets bound to 0.0.0.0 or 127.0.0.1 move; one bound to this machine's own address does not.
+- **The same PIDs must be free on the other machine**: CRIU restores every process and thread with its PID. If one is taken, the move is refused before the freeze, with the PID named.
+- Files the program has open for writing are copied at the freeze to the same path on the other machine (an existing different file there is kept as `NAME.seethis-bak-ID`). Files it does not hold open (a project tree, a database it reopens) are not synced.
+- Same user id, same CPU architecture, compatible kernels (7.3.4 <-> 7.3.8 worked). Both machines need seethis, criu, and passwordless sudo.
+- The shell on the old machine prints "Killed" for a job that moved: the program lives on the other machine now.
+- The picker shows only process trees started near where you run it (under your cwd or on your terminal); others need a QUERY or `--all`, so one keystroke cannot move someone else's database.
+- Restored programs keep the other machine's differing libraries pinned in a RAM store (`/dev/shm/seethis-cas`, capped at 1 GiB, least recently used evicted, `seethis gc`).
+
+Hibernate:
 
 Hibernate:
 

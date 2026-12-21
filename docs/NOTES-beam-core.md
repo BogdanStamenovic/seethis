@@ -55,3 +55,37 @@ Code: `src/seethis/beam/`, `src/seethis/term.py`. Test: `tests/beam/e2e.py`.
 ## Measured
 
 See the table at the end (filled from `tests/beam/e2e.py` runs).
+11. Laptop went offline at ~04:24 mid e2e (term laptop -> archserver in flight). Cause unknown from
+    archserver; manager-27 suspects GNOME idle suspend. Tests continued against games-a7's QEMU VM
+    `seethis-vm` (own kernel and PIDs, host fs read-only via virtiofs, so staging never ships files there).
+12. Terminal programs: a shell job restored with criu as session leader got SIGHUP when criu exited
+    (restore "successful", program gone). The holder now leads the session and runs criu as its child.
+    Then the holder's exec dropped the pty master: os.openpty fds are close-on-exec and the master landed
+    on fd 3, skipping the dup2. Fixed with set_inheritable.
+13. Rollback of a tree with TCP: thaw + nft unlock broke the connection (3 reconnects in 3 attempts);
+    kill + local restore kept it (0). I first made restore the default for TCP trees; manager-27 pushed
+    back and was right: restore bets the program on an image that just failed elsewhere, and if it fails
+    locally too the program is lost, which breaks the "a failed move never loses anything" rule. A
+    reconnect is recoverable. Default is thaw; meta["rollback"]="restore" is the opt-in. A trial restore
+    into a throwaway namespace is not cheap (CRIU restores the original pids and can target a new pid ns
+    only if the dump came from one), so it was not built.
+14. A self-made pkill -f pattern matched my own shell's command line and killed it. Anchor on ^/usr/bin/...
+
+## Measured (tests/beam/e2e.py)
+
+Laptop (LAN, direct TCP), before it went offline: counter A->B 0.30-0.72 s freeze->running, B->A
+0.34-0.63 s; term 0.31-0.39 s / 0.69 s; ssh-tunnel counter 0.29 s; image 0.7 MB (counter), 1.25 MB
+(term) on the wire; first-move pre-stage 5 libs, 2.5 MB wire, 0.5 s; later moves 0 (store hit).
+
+seethis-vm (QEMU on archserver, data through ssh because the guest's TCP port is not reachable), 7/7:
+
+| scenario | A->B freeze->running | B->A | checks |
+|---|---|---|---|
+| ttyjob (shell job in a tmux pane) | 0.39 s | 0.48 s | input typed on B and back on A both reached it; lines contiguous; one token; B's holder gone |
+| counter | 0.18 s | 0.25 s | 54 lines contiguous, sum ok, one token, hosts A,B,A |
+| term (half-typed line) | 0.35 s | 0.41 s | line finished on B and on A with env/cwd |
+| rollback (fault on B) | - | - | thaw, same pid, running, no gap, nothing left on B |
+| tcp-rollback | - | - | kill + local restore x3, same pid, 0 reconnects, echo ok |
+| tunnel | 0.19 s | 0.22 s | as counter |
+
+Dump 0.02-0.09 s, restore 0.02-0.07 s throughout; the rest is transfer and ssh.
