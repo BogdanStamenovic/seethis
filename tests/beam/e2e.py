@@ -96,8 +96,10 @@ def check_counter(path: str, hosts_expected: list[str], host: str) -> dict:
 
 
 def kill_everywhere(pattern: str) -> None:
+    # wait until gone: SIGKILL is async, and a leftover made the next scenario's QUERY match two trees
+    q = shlex.quote(pattern)
     for h in ("A", "B"):
-        sh(f"pkill -9 -f {shlex.quote(pattern)}", h)
+        sh(f"pkill -9 -f {q}; for i in $(seq 50); do pgrep -f {q} >/dev/null || break; sleep 0.1; done", h)
 
 
 # ------------------------------------------------------------------ scenarios
