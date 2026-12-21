@@ -926,7 +926,33 @@ def exec_in(ref: str | None, argv: list[str], env: dict | None = None, cwd: str 
     r = ctl_call(os.path.join(m["run_dir"], "ctl"), {"op": "exec", "argv": argv, "env": env or {}, "cwd": cwd})
     if "error" in r:
         raise RuntimeError(r["error"])
-    return r["pid"]
+    return host_pid(m, r["pid"])
+
+
+def host_pid(m: dict, pid: int) -> int:
+    """The supervisor reports pids as it sees them. After a restore the session lives in its own pid
+    namespace, so that is e.g. 17, and /proc/17 here is an unrelated process: a caller waiting for it to
+    exit waits forever (gctl waited out its 10 s timeout on every helper). Map it to this machine's pid
+    via NSpid, among processes in the session's pid namespace. Unchanged when there is no such namespace."""
+    try:
+        ns = os.readlink(f"/proc/{m['pid']}/ns/pid")
+        if ns == os.readlink("/proc/self/ns/pid"):
+            return pid
+    except OSError:
+        return pid
+    for _ in range(50):  # the child may not have exec'd yet; it appears within milliseconds
+        for d in os.listdir("/proc"):
+            if not d.isdigit():
+                continue
+            try:
+                with open(f"/proc/{d}/status") as f:
+                    nspid = next((l.split()[1:] for l in f if l.startswith("NSpid:")), None)
+                if nspid and len(nspid) > 1 and int(nspid[-1]) == pid and os.readlink(f"/proc/{d}/ns/pid") == ns:
+                    return int(d)
+            except (OSError, ValueError):
+                continue
+        time.sleep(0.01)
+    raise RuntimeError(f"pid {pid} of session {m['id']} not found in its pid namespace")
 
 
 def stop(ref: str | None) -> None:

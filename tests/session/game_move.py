@@ -30,6 +30,20 @@ def probe(host, sid):
             "xtest": r["xtest"], "rfb": r["rfb"], "log": r.get("session_log_tail", "")[-400:]}
 
 
+def gctl_drive(host, sid):
+    """The games suite's own path: gctl drive -> `seethis exec` -> gx.py XTest. Timed, because gctl waits for
+    the helper pid that `seethis exec` returns to exit; a wrong pid made every drive take its 10 s timeout."""
+    def x():
+        out, _ = on(host, f"cd /tmp && python3 {GCTL} state aliens {sid}")
+        try:
+            return json.loads(out.strip().splitlines()[-1]).get("player_x")
+        except (ValueError, IndexError):
+            return None
+    x0 = x(); t0 = time.time()
+    on(host, f"cd /tmp && python3 {GCTL} drive aliens {sid} right")
+    return {"player_x": [x0, x()], "drive_s": round(time.time() - t0, 2)}
+
+
 def send(src, dst, sid):
     out, err = on(src, f"cd {ROOT} && SEETHIS_REMOTE={ROOT}/bin/seethis bin/seethis send {dst} --pick session:{sid} "
                        f"--yes --json --no-view")
@@ -43,16 +57,19 @@ out, _ = on("", f"cd /tmp && python3 {GCTL} start aliens")
 sid = json.loads(out.strip().splitlines()[-1])["sid"]
 on("", f"python3 {GCTL} drive aliens {sid} play")
 res = {"sid": sid, "A": probe("", sid)}
+res["A"]["gctl"] = gctl_drive("", sid)
 o = send("", B, sid)
 res["send_a2b"] = {k: o.get(k) for k in ("ok", "freeze_to_running_s", "error")}
 if o.get("ok"):
     time.sleep(2)
     res["B"] = probe(B, sid)
+    res["B"]["gctl"] = gctl_drive(B, sid)
     o2 = send(B, ANAME, sid)
     res["send_b2a"] = {k: o2.get(k) for k in ("ok", "freeze_to_running_s", "error")}
     if o2.get("ok"):
         time.sleep(2)
         res["A_again"] = probe("", sid)
+        res["A_again"]["gctl"] = gctl_drive("", sid)
 print(json.dumps(res, indent=1))
 for host in ("", B):
     on(host, f"python3 {GCTL} stop {sid}")
@@ -63,7 +80,11 @@ def moved(p, k):
     return None not in x and x[1] != x[0]
 
 
-summary = {where: {k: moved(res.get(where, {}), k) for k in ("xtest", "rfb")} for where in ("A", "B", "A_again")}
+summary = {where: {k: moved(res.get(where, {}), k) for k in ("xtest", "rfb", "gctl")} for where in ("A", "B", "A_again")}
+for where in ("A", "B", "A_again"):
+    d = (res.get(where, {}).get("gctl") or {}).get("drive_s")
+    summary[where]["gctl_under_3s"] = d is not None and d < 3
+    print(f"{where}: gctl drive took {d} s")
 print("input moves the player:", json.dumps(summary))
 ok = all(v for s in summary.values() for v in s.values())
 print("PASS" if ok else "FAIL")
