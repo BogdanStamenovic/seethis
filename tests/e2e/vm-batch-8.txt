@@ -1,0 +1,2 @@
+# Batch 8 (main 5126f77: core 477c26e + session 8e50fda/18c31c4): session-9d's headless-B round trip
+/home/bodas/data/seethis-wt/session :: python3 tests/session/send_roundtrip.py seethis-vm /home/bodas/data/seethis-wt/session archserver
