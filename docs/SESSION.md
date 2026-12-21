@@ -95,6 +95,22 @@ reconnected (connect count +1) and HTTP works again.
 | 1 | archserver -> laptop | 14/14 | 0.073 s | 6.5 MB (zstd) | 0.30 s | 1.10 s |
 | 1 | laptop -> archserver | 16/16 + cleanup | 0.089 s | 6.5 MB | 0.98 s | 1.43 s |
 
+Against `seethis-vm` (a QEMU/KVM guest on archserver with its own kernel, `tests/e2e/vm.sh`), on
+main with every restore in a fresh pid namespace, in-session TCP kept, VNC on a unix socket and the
+private mount namespace:
+
+| run | direction | checks | dump | image on the wire | freeze -> running |
+|---|---|---|---|---|---|
+| 1 | archserver -> VM -> archserver | all PASS | 0.08 / 0.17 s | 6.5 / 6.6 MB | 0.95 / 0.80 s |
+| 2 | archserver -> VM -> archserver | all PASS | 0.17 / 0.14 s | 6.5 / 6.6 MB | 1.79 / 0.75 s |
+| 3 | VM -> archserver -> VM | all PASS | 0.36 / 0.09 s | 6.5 / 6.5 MB | 1.67 / 0.85 s |
+
+The VM shares the host's files (virtiofs), so pre-staging moves almost nothing there; the laptop
+runs above are the ones that exercise differing libraries. Its virtiofs mount served stale copies
+of this checkout until the guest's page cache was dropped; the round-trip test now drops it first.
+A first VM run failed only on the screenshot check: the counter label grew from "n=32" to
+"n=360" and widened into compared rows. The label has a fixed width now.
+
 Earlier runs on the way (same app, without the network part):
 
 | what | dump | image | restore | freeze -> app answering |

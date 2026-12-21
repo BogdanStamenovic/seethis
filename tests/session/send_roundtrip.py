@@ -24,14 +24,17 @@ def check(cond, what):
 
 def probe_local(ip, port, gui=False, typ=None):
     a = ["python3", os.path.join(HERE, "probe.py"), ip, str(port)] + ([m["vnc"]] if gui else []) + ([typ] if typ else [])
-    return json.loads(subprocess.run(a, capture_output=True, text=True, check=True).stdout)
+    return json.loads(subprocess.run(a, capture_output=True, text=True, check=True,
+                                     env=dict(os.environ, PROBE_PNG="/tmp/claude-1000/bs-probe-a.png")).stdout)
 
 
 def probe_b(ip, port, gui=False, typ=None):
-    a = f"python3 {BDIR}/tests/session/probe.py {ip} {port}" + (f" {m['vnc']}" if gui else "") + (f" '{typ}'" if typ else "")
+    a = f"PROBE_PNG=/tmp/bs-probe-b.png python3 {BDIR}/tests/session/probe.py {ip} {port}" + (f" {m['vnc']}" if gui else "") + (f" '{typ}'" if typ else "")
     return json.loads(subprocess.run(["ssh", B, a], capture_output=True, text=True, check=True).stdout)
 
 
+# a virtiofs guest (seethis-vm) can serve stale copies of this checkout: drop its caches first
+subprocess.run(["ssh", B, "sync; echo 3 | sudo -n tee /proc/sys/vm/drop_caches >/dev/null"], capture_output=True)
 os.chdir(os.path.expanduser("~"))
 m = S.start(["python3", os.path.join(HERE, "tkstate.py")], gui=True, name="roundtrip", geometry="800x600")
 sid, ip = m["id"], m["ns_ip"]
