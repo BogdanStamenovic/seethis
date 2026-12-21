@@ -213,8 +213,8 @@ moving a key holder from archserver to a box without PKU must then fail at resto
   Tab history is restored by Chrome's session restore; sessionStorage too.
 - **chrome-carry into a session** converts cookies to v10 (fixed key). Anyone who can read the profile can
   read those cookies, which is also true of `--password-store=basic` in general.
-- **Cross-machine e2e runs are incomplete**: one manual `seethis send` session move and one carry to the VM
-  passed; the runner's a2v/v2a for chrome-session-local and chrome-carry has not completed a clean run (see 15, 16).
-  v2a (VM -> archserver) has not run at all. YouTube has only been moved locally.
-- Not yet run against the laptop (offline). The carry from a headed Chrome on a real GNOME/Wayland display
-  with a GPU is untested; the A side there is the same code path (DevTools + SIGTERM/Browser.close).
+- **Cross-machine, tested on the VM rig only** (games-a7's batches 3-12): session move archserver->VM PASS
+  in every batch; VM->archserver 3/3 after core's late-file fix (batch 12; batch 10 failed on a model file
+  Chrome opened after the move was planned). chrome-carry archserver->VM PASS; VM->archserver not yet (the
+  guest's test Chrome exits before DevTools comes up, cause pending). Not run against the laptop: it was
+  offline all night. A carry from a headed Chrome on a real GNOME/Wayland display with a GPU is untested.
