@@ -98,10 +98,19 @@ def send(src: Host, dst: Host, pick: str, extra_env: str = "") -> dict:
     r = src.sh(cmd, check=False, timeout=900)
     wall = time.time() - t0
     out = r.stdout
-    try:
-        res = json.loads(out[out.index("{"):])
-    except ValueError:
-        res = {"ok": False, "error": (out + r.stderr).strip()[-500:]}
+    # the result is the first JSON object on stdout; anything printed after it (a viewer hint on a headless
+    # B, 2026-12-21) must not turn a committed move into "send failed" with half a sentence as the error
+    res = None
+    for i in (k for k, c in enumerate(out) if c == "{" and (k == 0 or out[k - 1] == "\n")):
+        try:
+            res, end = json.JSONDecoder().raw_decode(out, i)
+            if out[end:].strip():
+                res["stdout_after_json"] = out[end:].strip()[-300:]
+            break
+        except ValueError:
+            continue
+    if res is None:
+        res = {"ok": False, "error": "no JSON result on stdout; tail: " + (out + r.stderr).strip()[-500:]}
     res["wall_s"] = round(wall, 2)
     res["rc"] = r.returncode
     res["cmd"] = cmd
