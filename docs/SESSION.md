@@ -136,6 +136,40 @@ default sink monitor (amplitude 12000, so a clean pass-through is about 8500).
 
 Not measured across machines yet (the laptop went offline before this was built).
 
+## The viewer follows the session
+
+A GUI session that arrives on a machine opens a window there by itself; nothing has to be typed.
+
+1. A, `pre_dump`: viewers on the session's socket are closed (a client connected over the unix socket
+   would block the dump), and `meta["view"]` records whether B should open one (`seethis send
+   --no-view` or `SEETHIS_NO_VIEW=1` turns it off).
+2. B, `post_restore`: `viewer.desktop_env(user)` finds where the user can see a window: an active
+   logind session of type wayland/x11 (its gnome-shell or any process of it carrying a display), else
+   a use-computer virtual desktop (headless gnome-shell). The viewer starts there, detached, as the
+   user, with that session's `WAYLAND_DISPLAY`/`DISPLAY`/`XDG_RUNTIME_DIR`/`DBUS_SESSION_BUS_ADDRESS`.
+   No graphical session: B prints the `ssh -L` way to view it instead.
+3. The window is a 40-line gtk-vnc viewer (`viewer.GTK_VIEWER`, native Wayland), titled
+   `NAME (seethis ID)`, sized to the session display; `allow-resize` makes resizing the window resize
+   the session display (Xvnc's ExtendedDesktopSize). It quits when the session leaves. TigerVNC's
+   vncviewer (`-RemoteResize`) is the fallback where gtk-vnc is missing and X is available.
+
+`tests/session/view_follow.py seethis-vm archserver agent`, on archserver with the use-computer
+virtual desktop as its graphical session (three runs, the last two clean):
+
+| check | result |
+|---|---|
+| arrival (restore done) -> viewer window mapped | 0.98 s, 0.54 s, 0.63 s |
+| `seethis send` started on A -> window mapped | 5.1 s, 11.5 s (VM loaded), 2.8 s |
+| window size, title | 1024x700 = the session display; `follow (seethis ID)` |
+| the desktop shows the app | the app's own token read by OCR from a desktop screenshot |
+| maximize the window | session display 1024x700 -> 1920x1011, app unchanged |
+| send it away | the viewer on archserver closed; the headless VM printed how to view it |
+| `--no-view` | no window |
+
+Not yet tested on a real login (the laptop's GNOME); the virtual desktop is a gnome-shell too, but
+focus behaviour for a window from a background process may differ (mutter can open it behind the
+focused window without an activation token).
+
 ## Limitations
 
 - **No sandbox for Chrome, no GPU.** Rendering is llvmpipe (software GL). Games that need a real
@@ -217,3 +251,12 @@ Not measured across machines yet (the laptop went offline before this was built)
     (`move_local_pidns.py`, PASS). manager-27 adopted it; beam-core implements it.
 15. games-a7: Mesa's disk shader cache is mapped shared and writable and diverged during a move
     (hash mismatch on B). `MESA_SHADER_CACHE_DISABLE=true` in the session env.
+16. Viewer follows the session (manager-27). gtk-vnc's python binding opens a window on Wayland
+    directly and reads a unix socket fd, so B needs no X server; vncviewer needs X. Two test-harness
+    failures on the way: the headless gnome-shell starts in the Activities overview, where windows
+    are thumbnails (OCR missed the token, super+Up maximized nothing); the test presses Escape first.
+    And tkstate.py's counter label had stopped being drawn (a sed edit put `lab.pack()` inside a
+    comment); fixed and the round trip rerun (PASS).
+17. A move whose B side was killed right after restoring (seethis-vm powered off by another test)
+    showed a beam-core bug: `frozen` stays set after B's ok, so a failure to send the final "done"
+    rolls back an image whose program is already running on B. Reported to core-98.

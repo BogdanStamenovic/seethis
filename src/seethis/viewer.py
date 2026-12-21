@@ -133,74 +133,159 @@ def screenshot_png(addr: str, path: str, port: int = 5900) -> tuple[int, int]:
         c.close()
 
 
-def _viewer_argv(meta: dict) -> list[str]:
+# ---------------------------------------------------------------- the viewer window
+
+GTK_VIEWER = r"""
+import os, socket, sys, time
+import gi
+gi.require_version("Gtk", "3.0"); gi.require_version("GtkVnc", "2.0")
+from gi.repository import Gtk, GtkVnc, GLib
+GLib.set_prgname("seethis-view"); GLib.set_application_name("seethis")
+sock_path, title, status = sys.argv[1], sys.argv[2], (sys.argv[3] if len(sys.argv) > 3 else "")
+s = socket.socket(socket.AF_UNIX); s.connect(sock_path)
+win = Gtk.Window(title=title); d = GtkVnc.Display()
+d.set_scaling(False)
+try:
+    d.set_allow_resize(True)  # resizing the window resizes the session's display (SetDesktopSize)
+except AttributeError:
+    pass
+state = {"mapped": False, "init": False, "done": False}
+def report():
+    if state["mapped"] and state["init"] and not state["done"] and status:
+        state["done"] = True
+        with open(status, "w") as f:
+            f.write(f"{time.time():.3f} {d.get_width()}x{d.get_height()}\n")
+def on_init(*_):
+    win.resize(d.get_width(), d.get_height()); state["init"] = True; report()
+def on_map(*_):
+    state["mapped"] = True; report()
+d.connect("vnc-initialized", on_init)
+d.connect("vnc-disconnected", lambda *_: Gtk.main_quit())  # the session moved away or ended
+win.connect("map-event", on_map); win.connect("destroy", Gtk.main_quit)
+win.add(d); d.open_fd(s.fileno()); win.show_all(); Gtk.main()
+"""
+
+
+def _have_gtk_vnc() -> bool:
+    r = subprocess.run(["/usr/bin/python3", "-c", "import gi; gi.require_version('GtkVnc', '2.0'); "
+                        "gi.require_version('Gtk', '3.0'); from gi.repository import GtkVnc, Gtk"],
+                       capture_output=True)
+    return r.returncode == 0
+
+
+def viewer_argv(meta: dict, env: dict, status: str = "") -> list[str]:
+    """The viewer command for this desktop. gtk-vnc (GTK3, native Wayland and X11, reads the unix
+    socket) first; TigerVNC's vncviewer needs an X server, so only where DISPLAY is set."""
+    title = f"{meta['name']} (seethis {meta['id']})"
+    if _have_gtk_vnc():
+        return ["/usr/bin/python3", "-c", GTK_VIEWER, meta["vnc"], title] + ([status] if status else [])
     exe = shutil.which("vncviewer")
-    if not exe:
-        raise RuntimeError("vncviewer not found (install tigervnc)")
-    return [exe, "-Shared", meta["vnc"]]
+    if exe and env.get("DISPLAY"):
+        return [exe, "-Shared", "-RemoteResize=1", f"-DesktopName={title}", meta["vnc"]]
+    raise RuntimeError("no VNC viewer for this desktop: install gtk-vnc (python gi) or tigervnc with X")
 
 
 def view(meta: dict) -> int:
-    """Open a viewer from the current desktop environment (blocks until it is closed)."""
-    if not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
-        env = desktop_env(meta.get("user") or os.environ.get("USER", ""))
-        if not env:
-            print(f"seethis: no display here; the session's VNC socket is {meta['vnc']} "
-                  f"(from another machine: ssh -L 5900:{meta['vnc']} THIS_HOST, then localhost:5900)",
-                  file=sys.stderr)
+    """Open a viewer from the current terminal's desktop, or the user's graphical session."""
+    env = {k: v for k, v in os.environ.items()}
+    if not env.get("DISPLAY") and not env.get("WAYLAND_DISPLAY"):
+        found = desktop_env(meta.get("user") or os.environ.get("USER", ""))
+        if not found:
+            print(hint(meta), file=sys.stderr)
             return 1
-        os.environ.update(env)
-    return subprocess.call(_viewer_argv(meta))
+        env.update(found["env"])
+    return subprocess.call(viewer_argv(meta, env), env=env)
+
+
+def hint(meta: dict) -> str:
+    return (f"seethis: no graphical session here. To see session {meta['id']}: from a machine with a "
+            f"display, `ssh -L 5900:{meta['vnc']} {socket.gethostname()}` and a VNC client on "
+            f"localhost:5900, or `seethis send` it to that machine.")
+
+
+def _environ(pid: str) -> dict:
+    return dict(kv.split("=", 1) for kv in open(f"/proc/{pid}/environ", "rb").read().decode(
+        errors="replace").split("\0") if "=" in kv)
+
+
+def _logind_graphical(user: str) -> list[str]:
+    """Session ids of USER's active graphical logins (Type wayland or x11), seat sessions first."""
+    r = subprocess.run(["loginctl", "list-sessions", "--no-legend"], capture_output=True, text=True)
+    out = []
+    for line in r.stdout.splitlines():
+        w = line.split()
+        if len(w) >= 3 and w[2] == user:
+            p = subprocess.run(["loginctl", "show-session", w[0], "-p", "Type", "-p", "Active", "-p", "Seat"],
+                               capture_output=True, text=True).stdout
+            kv = dict(x.split("=", 1) for x in p.split() if "=" in x)
+            if kv.get("Type") in ("wayland", "x11") and kv.get("Active") == "yes":
+                out.append((0 if kv.get("Seat") else 1, w[0]))
+    return [sid for _, sid in sorted(out)]
 
 
 def desktop_env(user: str) -> dict | None:
-    """DISPLAY/XAUTHORITY/WAYLAND_DISPLAY/XDG_RUNTIME_DIR of USER's running graphical session,
-    read from gnome-shell (or any process that has DISPLAY) in /proc. Needs root or that user."""
+    """Where USER can see a window on this machine, and the environment to reach it:
+    1. their active graphical login (logind session of type wayland/x11; env of its gnome-shell or
+       any process of that session that has a display);
+    2. else a use-computer virtual desktop (headless gnome-shell, Wayland only).
+    Returns {"kind", "env"} or None. Needs root or that user."""
     import pwd
     try:
         uid = pwd.getpwnam(user).pw_uid
     except KeyError:
         return None
-    best = None
+    keys = ("DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")
+    procs = []
     for p in os.listdir("/proc"):
         if not p.isdigit():
             continue
         try:
             if os.stat(f"/proc/{p}").st_uid != uid:
                 continue
-            comm = open(f"/proc/{p}/comm").read().strip()
-            env = dict(kv.split("=", 1) for kv in open(f"/proc/{p}/environ", "rb").read().decode(
-                errors="replace").split("\0") if "=" in kv)
+            procs.append((p, open(f"/proc/{p}/comm").read().strip(),
+                          open(f"/proc/{p}/cmdline", "rb").read().split(b"\0"), _environ(p)))
         except (OSError, ValueError):
             continue
-        if "DISPLAY" in env and (comm == "gnome-shell" or best is None):
-            best = {k: env[k] for k in ("DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR",
-                                        "DBUS_SESSION_BUS_ADDRESS") if k in env}
-            if comm == "gnome-shell":
-                break
-    return best
+    for sid in _logind_graphical(user):
+        cands = [(c != "gnome-shell", p, e) for p, c, _, e in procs
+                 if e.get("XDG_SESSION_ID") == sid and (e.get("WAYLAND_DISPLAY") or e.get("DISPLAY"))]
+        if cands:
+            _, p, e = sorted(cands)[0]
+            return {"kind": f"login session {sid}", "env": {k: e[k] for k in keys if k in e}}
+    for p, c, argv, e in procs:
+        if c == "gnome-shell" and b"--headless" in argv and b"--wayland-display" in argv:
+            wd = argv[argv.index(b"--wayland-display") + 1].decode()
+            env = {k: e[k] for k in keys if k in e}
+            env["WAYLAND_DISPLAY"] = wd
+            env.pop("DISPLAY", None)
+            return {"kind": f"virtual desktop {wd}", "env": env}
+    return None
 
 
-def open_on_desktop(meta: dict) -> int | None:
-    """After a restore on B: show the session on B's desktop, if B has one. Returns the viewer pid."""
-    env = desktop_env(meta["user"])
-    if not env:
-        return None
+def open_on_desktop(meta: dict, status: str = "") -> dict:
+    """After a restore on B: show the session on B's desktop, detached and owned by the user.
+    Returns {"pid", "kind"} or {"hint"} when B has no graphical session."""
+    found = desktop_env(meta["user"])
+    if not found:
+        return {"hint": hint(meta)}
     import pwd
     pw = pwd.getpwnam(meta["user"])
-    argv = _viewer_argv(meta)
+    env = {"PATH": "/usr/bin:/bin", "HOME": pw.pw_dir, "USER": meta["user"], "LOGNAME": meta["user"],
+           **found["env"]}
+    if env.get("WAYLAND_DISPLAY"):
+        env["GDK_BACKEND"] = "wayland"
+    argv = viewer_argv(meta, env, status)
     if os.geteuid() == 0:
         argv = ["setpriv", f"--reuid={pw.pw_uid}", f"--regid={pw.pw_gid}", "--init-groups", *argv]
-    full = {"PATH": "/usr/bin:/bin", "HOME": pw.pw_dir, "USER": meta["user"], **env}
-    p = subprocess.Popen(argv, env=full, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+    p = subprocess.Popen(argv, env=env, cwd=pw.pw_dir, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL, start_new_session=True)
-    return p.pid
+    return {"pid": p.pid, "kind": found["kind"]}
 
 
 def close_viewers(vnc: str) -> list[int]:
-    """Terminate this user's vncviewers that show the session at socket path VNC. They would only
-    show an error after the move (B opens its own), and a client connected over the unix socket
-    at dump time is an external peer that CRIU refuses."""
+    """Terminate viewers showing the session at socket path VNC (ours or vncviewer). They would only
+    show an error after the move (B opens its own), and a client connected over the unix socket at
+    dump time is an external peer that CRIU refuses."""
     me, out = os.getuid(), []
     for p in os.listdir("/proc"):
         if not p.isdigit():
@@ -211,7 +296,7 @@ def close_viewers(vnc: str) -> list[int]:
             argv = open(f"/proc/{p}/cmdline", "rb").read().split(b"\0")
         except OSError:
             continue
-        if argv and os.path.basename(argv[0]) == b"vncviewer" and vnc.encode() in argv[1:]:
+        if vnc.encode() in argv[1:] and (os.path.basename(argv[0]) == b"vncviewer" or b"GtkVnc" in b" ".join(argv)):
             try:
                 os.kill(int(p), 15)
                 out.append(int(p))
