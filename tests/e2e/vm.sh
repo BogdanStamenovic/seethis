@@ -70,13 +70,13 @@ prepare() {
   # - `ssh archserver` from the guest goes to the host (10.0.2.2:2200); /etc/hosts maps archserver to the
   #   guest's own loopback otherwise
   # RIG WORKAROUND, not a fix: a fresh guest hands out low pids that archserver already uses, and CRIU
-  # restores identical pids, so guest -> archserver moves collide. Start the guest's pids at 3,000,000.
-  # The real fix (sessions in their own pid namespace) belongs to the session runtime.
+  # restored identical pids, so guest -> archserver moves collided. VM_PID_OFFSET=3000000 starts the guest's
+  # pids there. Off by default since beam-core 76018d8 restores every tree into a fresh pid ns.
   # the /home/bodas overlay shows the dir as 0755 where the host has 0700; CRIU checks a cwd's mode on
   # restore ("File home/bodas has bad mode 040700 (expect 040755)"), so match the host
   vssh "sudo -n chown $(stat -c %u:%g $HOME) $HOME && sudo -n chmod $(stat -c %a $HOME) $HOME"
   vssh 'sudo -n sysctl -qw kernel.pid_max=4194304
-    [ $(cat /proc/sys/kernel/ns_last_pid) -lt 3000000 ] && echo 3000000 | sudo -n tee /proc/sys/kernel/ns_last_pid >/dev/null
+    [ "${VM_PID_OFFSET:-0}" != 0 ] && [ $(cat /proc/sys/kernel/ns_last_pid) -lt ${VM_PID_OFFSET:-0} ] && echo ${VM_PID_OFFSET:-0} | sudo -n tee /proc/sys/kernel/ns_last_pid >/dev/null
     sudo -n mkdir -p /run/seethis && sudo -n chmod 755 /run/seethis
     grep -q "^Host archserver$" ~/.ssh/config || printf "\n# guest-only (overlay)\nHost archserver\n    HostName 10.0.2.2\n    Port 2200\n    IdentityFile ~/.cache/seethis-vm/id_vm\n    StrictHostKeyChecking no\n    UserKnownHostsFile /dev/null\n    LogLevel ERROR\n" >> ~/.ssh/config
     # NO systemd in the guest, on purpose: the root is the host fs, so a --systemd boot starts the HOST'"'"'s

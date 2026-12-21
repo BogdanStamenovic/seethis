@@ -68,8 +68,29 @@ class CaseError(Exception):
     pass
 
 
+REAL_PROFILES = ("/.config/google-chrome", "/.config/chromium", "/.config/BraveSoftware", "/.mozilla/")
+
+
+def guard(src: Host, pick: str) -> None:
+    """Never let a test move a real browser profile (Bogdan's own Chrome runs on archserver): look the picked
+    target up on the source and refuse if anything in it points at a real profile dir."""
+    r = src.sh(f"{src.seethis} list --all --json", check=False, timeout=120)
+    try:
+        targets = json.loads(r.stdout)
+    except ValueError:
+        raise CaseError(f"guard: cannot read `seethis list --json` on {src.name}; refusing to send blind")
+    t = next((t for t in targets if t.get("id") == pick), None)
+    if t is None:
+        raise CaseError(f"guard: target {pick} is not listed on {src.name}; refusing (tests pick by explicit id only)")
+    blob = json.dumps(t)
+    hit = [p for p in REAL_PROFILES if p in blob]
+    if hit:
+        raise CaseError(f"guard: target {pick} references a real browser profile ({hit}); refusing")
+
+
 def send(src: Host, dst: Host, pick: str, extra_env: str = "") -> dict:
     # the source runs the real CLI; B runs the destination's dev checkout (SEETHIS_REMOTE)
+    guard(src, pick)
     remote = f"{dst.repo}/bin/seethis"
     cmd = (f"SEETHIS_REMOTE='{remote}' SEETHIS_NS_PREFIX=bg {extra_env} "
            f"{src.seethis} send {dst.peer_name} --pick {shlex.quote(pick)} --yes --json")
@@ -354,9 +375,9 @@ def caveats() -> str:
     if any(d in ("a2v", "v2a") for d in ARGS.dirs.split(",")):
         out.append("seethis-vm is a virtme-ng guest on archserver (tests/e2e/vm.sh): own kernel instance and PID space, "
                    "private /run and /dev/shm, but it sees the host's files, so every library is identical and the "
-                   "pre-staging of differing files (\"pre-staged\" column) is NOT exercised; its pids start at 3,000,000 "
-                   "so they do not collide with archserver's (a rig workaround; sessions get their own pid ns as the "
-                   "real fix). Data goes through the ssh tunnel (slirp), not direct TCP.")
+                   "pre-staging of differing files (\"pre-staged\" column) is NOT exercised. Its pids are NOT offset "
+                   "(VM_PID_OFFSET unset): a fresh guest's low pids are taken on archserver, so the VM -> archserver "
+                   "rows exercise restore into a fresh pid ns. Data goes through the ssh tunnel (slirp), not direct TCP.")
     return "".join(f"- {c}\n" for c in out) + ("\n" if out else "")
 
 
