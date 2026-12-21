@@ -331,10 +331,12 @@ class RollbackCase:
     """A move that fails on purpose (SEETHIS_FAULT, one attempt): the send must report failure, the original
     must be running again on the SOURCE with its state, and the destination must hold nothing of it."""
 
-    def __init__(self, inner, fault):
-        self.inner, self.fault = inner, fault
-        self.name = f"rollback-{fault}-{inner.name}"
-        self.send_env = f"SEETHIS_FAULT={fault} SEETHIS_ATTEMPTS=1"
+    def __init__(self, inner, fault, how=""):
+        # how: "" = the provider's default rollback (sessions thaw A's frozen tree); "restore" =
+        # SEETHIS_ROLLBACK=restore, A kills its frozen tree and restores it from the image (core 825e73f)
+        self.inner, self.fault, self.how = inner, fault, how
+        self.name = f"rollback-{fault}-{inner.name}" + (f"-by-{how}" if how else "")
+        self.send_env = f"SEETHIS_FAULT={fault} SEETHIS_ATTEMPTS=1" + (f" SEETHIS_ROLLBACK={how}" if how else "")
         self.expect_fail = True
 
     def start(self, h):
@@ -346,7 +348,16 @@ class RollbackCase:
     def after(self, h, ctx, pre):          # h is the SOURCE here
         if isinstance(self.inner, CliTreeCase):
             return self.inner.after(h, ctx, pre, moved=False)
-        return self.inner.after(h, ctx, pre)
+        ok, detail = self.inner.after(h, ctx, pre)
+        sid = str(ctx.get("pick", "")).split("session:", 1)[-1] if str(ctx.get("pick", "")).startswith("session:") else ""
+        if sid:
+            # after a rollback the record must name a LIVE pid (a restore gives the tree new pids)
+            r = h.sh(f"p=$(python3 -c \"import json;print(json.load(open('/run/seethis/sessions/{sid}/meta.json'))['pid'])\"); "
+                     f"test -e /proc/$p && echo live $p || echo dead $p", check=False)
+            live = r.stdout.startswith("live")
+            detail += f"; meta pid {r.stdout.strip().split()[-1] if r.stdout.strip() else '?'} {'live' if live else 'DEAD'}"
+            ok = ok and live
+        return ok, detail
 
     def leftovers(self, dst, ctx):
         if "sid" in ctx:
@@ -361,7 +372,7 @@ class RollbackCase:
 
 BUILTIN = [CliTreeCase(), TermCase(), GameCase("aliens"), GameCase("bsu"), GameCase("nethack"),
            RollbackCase(CliTreeCase(), "restore"), RollbackCase(GameCase("aliens"), "restore"),
-           RollbackCase(GameCase("aliens"), "transfer")]
+           RollbackCase(GameCase("aliens"), "transfer"), RollbackCase(GameCase("aliens"), "restore", "restore")]
 
 
 def load_cases():
