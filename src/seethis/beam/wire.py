@@ -40,6 +40,7 @@ class Link:
         self.rx_tag = b"B->A" if role == "A" else b"A->B"
         self.tx_n = self.rx_n = 0
         self.bytes_out = self.bytes_in = 0
+        self.end_attempted = False
 
     # ---- frames
     def send(self, typ: bytes, payload: bytes = b"") -> None:
@@ -112,6 +113,9 @@ class Link:
             for src, arc in entries:
                 tf.add(src, arcname=arc, recursive=True, filter=flt)
         w.close()
+        # from here the receiver may have the whole stream: a sender that loses the link now cannot know
+        # whether the peer acted on it (the mover's handover then asks out of band)
+        self.end_attempted = True
         self.send(b"E", json.dumps({"raw": w.raw, "wire": w.wire}).encode())
         ack = self.recv_json(b"A")
         return {"raw": w.raw, "wire": w.wire, "seconds": round(time.time() - t0, 3), "ack": ack}

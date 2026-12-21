@@ -106,7 +106,7 @@ def restore(spec: dict) -> dict:
         os.setns(fd, os.CLONE_NEWNET)
         os.close(fd)
     pidfile = img + "/restored.pid"
-    cmd = ["criu", "restore", "-d", "-D", img, "-o", log, "--pidfile", pidfile, *spec.get("args", [])]
+    cmd = ["criu", "restore", "-d", "-D", img, "-o", log, "--pidfile", pidfile, *_no_plugins(), *spec.get("args", [])]
     # systemd-run only where systemd is init (its own documented check); a VM/container without it restores plainly
     if spec.get("unit") and shutil.which("systemd-run") and os.path.isdir("/run/systemd/system"):
         cmd = ["systemd-run", "--scope", "--quiet", "--collect", "-u", spec["unit"], *cmd]
@@ -298,11 +298,22 @@ def restore_onto_new_pty(cmd: list[str], env: dict, sock: str, uid: int, gid: in
     return rc, err
 
 
+# criu's GPU plugins (cuda, amdgpu in /usr/lib/criu) are never needed: a tree using the GPU is a blocker at
+# inspect. They are not harmless either: the cuda plugin failed a dump on archserver when a child exited
+# mid-dump (cuCheckpointProcessGetRestoreThreadId ... CUDA_ERROR_OPERATING_SYSTEM). An empty libdir loads none.
+NO_PLUGINS = "/run/seethis-criu-noplugins"
+
+
+def _no_plugins() -> list[str]:
+    os.makedirs(NO_PLUGINS, exist_ok=True)
+    return ["-L", NO_PLUGINS]
+
+
 def dump(spec: dict) -> dict:
     img, log = spec["img"], spec["img"] + "/dump.log"
     os.makedirs(img, exist_ok=True)
     cmd = ["criu", "dump", "-t", str(spec.get("ns_root") or spec["pid"]), "-D", img, "-o", log, "--leave-stopped",
-           *spec.get("args", [])]
+           *_no_plugins(), *spec.get("args", [])]
     if "--skip-in-flight" not in cmd:
         cmd.append("--skip-in-flight")  # a half-accepted connection on a listening socket otherwise fails the dump
     # One nsenter for all namespaces: it opens every ns file before entering any. Chained nsenters broke:
@@ -333,7 +344,7 @@ def local_restore(spec: dict) -> dict:
     """Rollback on A: same machine, so no staging or mount ns needed."""
     img, log = spec["img"], spec["img"] + "/rollback.log"
     pidfile = img + "/rollback.pid"
-    cmd = ["criu", "restore", "-d", "-D", img, "-o", log, "--pidfile", pidfile, *spec.get("args", [])]
+    cmd = ["criu", "restore", "-d", "-D", img, "-o", log, "--pidfile", pidfile, *_no_plugins(), *spec.get("args", [])]
     if spec.get("netns"):
         cmd = ["nsenter", f"--net={spec['netns']}", *cmd]
     env = dict(os.environ, PATH=CRIU_PATH)
