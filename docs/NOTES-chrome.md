@@ -21,11 +21,14 @@ Done and verified:
 - Post-move check and watchdog: verify, then a YouTube player repair (reload + seek) if needed; the
   watchdog no longer enters a session that has ended.
 
+- Laptop round (2026-12-21 ~10:05-11:00 UTC, main ac4df86 + c142557, laptop on Wi-Fi): every row PASS, see
+  "Laptop round" below for the numbers and where the frozen seconds go.
+- Hook split: the tab check after the commit ran in every laptop move: 3 or 4 tabs ok, none repaired.
+
 Open:
 - Hook split (main d0b7854): Chrome's tab check now runs on B after the commit, logging to
   ~/.local/state/seethis/late/<move>.log; it should cut ~2.1 s of frozen time per Chrome move. The e2e rows wait
   for that log (`chrome_ctl.py settle`, ce7dd3a). Neither has run through a real move yet.
-- Laptop round: never run, `arch` was offline all night. Commands: "Laptop round" below.
 - `seethis chrome --audio`: wired, never tested across a move.
 - s-f92a9d in ~/.local/state/seethis/chrome: an unlisted profile from 06:43, probably mine, left alone.
 - Raw logs of the night: /mnt/offload/bch-logs-1221 (copies of /dev/shm/bch-*).
@@ -202,7 +205,36 @@ cookies equal, every playing video at >= its frozen time and advancing.
     (QEMU/KVM, own kernel, same files). The VM showed stale host files ~03:55-04:12; my VM runs use a copy
     rsynced into the guest (`E2E_VM_REPO`).
 
-## Laptop round (ready to run when `arch` is back)
+## Laptop round (run 2026-12-21, all PASS)
+
+Laptop: PKU present (`grep -c pku` = 12), on Wi-Fi (wlp0s20f3, -67 dBm, tx MCS 3-4); archserver on wired LAN.
+
+| case | direction | result | freeze -> running (s) | dump | transfer | B restore | image wire (MB) | detail |
+|---|---|---|---|---|---|---|---|---|
+| chrome-session-local | a2l | PASS | 14.57 | 0.41 | 11.71 | 2.15 | 67.4 | video 3.0->47.44->50.01, form, page/2, cookies, late check 3 ok |
+| chrome-session-local | l2a | PASS | 14.06 | 0.68 | 11.64 | 1.04 | 73.7 | video 3.31->57.49->59.63, form, page/2, cookies, late check 3 ok |
+| chrome-session-local (instrumented rerun) | a2l | PASS | 16.32 | 0.56 | 13.37 | 1.99 | 74.9 | late check 3 ok |
+| chrome-session-local (instrumented rerun) | l2a | PASS | 8.72 | 0.80 | 6.08 | 1.26 | 78.9 | late check 3 ok |
+| chrome-session (YouTube) | a2l2a | PASS | hop 1 10.70, hop 2 26.15 | 1.23 | 23.41 | 0.84 | 166.1 (hop 2) | both hops: video, YouTube, form, page/2, cookies, late check 4 ok |
+| chrome-carry | a2l | PASS | - (wall 3.62) | | | | | login alice, on B: session, video 5.91->9.26->11.98, form, page/2 |
+| chrome-carry | l2a | PASS | - (wall 2.46) | | | | | login alice, on B: session, video 5.67->7.73->9.95, form, page/2 |
+| chrome-carry (games-a7's run) | a2l2a | PASS | | | | | | needed c142557 (repick on B before hop 2) |
+
+**Where the frozen seconds go: the Wi-Fi link.** The instrumented rerun (row field `transfer_parts`, timers in
+wire.py send_dir/recv_dir) split a2l's 13.37 s transfer into A: write blocked on the socket 11.54, compress 1.21,
+tar 0.30, encrypt 0.03, ack 0.29; B: waiting on reads 10.84, decompress 1.26, extract 0.99, decrypt 0.27. l2a: A
+write 2.57, compress 2.65 (laptop CPU), B read 5.10. Our CPU stages sum to <= 3 s; the rest is waiting on the link.
+The link is bimodal: 9 back-to-back 60-80 MB transfers archserver->laptop (ssh, plain TCP, and wire.send_dir
+alone) ran at 20-24 MB/s six times and 6.8-7.7 MB/s three times; wire.send_dir alone did 23.2, 6.8, 23.9 MB/s, so
+the pipeline keeps up with the fast mode. Both instrumented-era a2l moves (and r1's 36 s pre-stage) hit the slow
+mode, ~6 MB/s; laptop->archserver measured 7.1 MB/s by ssh, 13 MB/s in one move. Freeze time is then about
+image_wire / link rate + ~2-3 s, so 67-79 MB moves land at 6-16 s depending on the mode, and the 166 MB YouTube
+hop at 26 s. Possible gain in code (core-98's call): compress in a thread overlapping the socket write, up to
+~2.6 s on the laptop's side when the link is fast.
+
+Commands used, from /home/bodas/data/seethis-wt/chrome on archserver, each inside
+`flock /tmp/seethis-laptop-round.lock`; run.py rsyncs to arch:~/seethis-dev/beam-chrome, builds its .venv from
+requirements-beam.txt, and never touches the ownbox install. One Chrome at a time (RAM).
 
 From /home/bodas/data/seethis-wt/chrome on archserver; run.py rsyncs to arch:~/seethis-dev/beam-chrome, builds
 its .venv from requirements-beam.txt, and never touches the ownbox install. One Chrome at a time (RAM).
