@@ -167,7 +167,7 @@ def send_criu(link: Link, t: Target, prov, dry_run: bool = False, host: str = ""
                 st["attempts"].append({"ok": False, "error": str(e)[:500]})
                 retryable = getattr(e, "retryable", False) and attempt < attempts
                 log(f"attempt {attempt} failed after the freeze: {str(e)[:300]}")
-                rb = rollback(t, info, img, wd)
+                rb = rollback(t, info, img, wd, prov)
                 st["rollback"] = rb
                 frozen = False
                 if rb.get("ok") and rb.get("pid") and rb["pid"] != t.root_pid:
@@ -255,7 +255,7 @@ def send_criu(link: Link, t: Target, prov, dry_run: bool = False, host: str = ""
                 e = MoveError(f"UNRESOLVED: {e}; {r['how']}")
         elif frozen:
             log(f"move failed after the freeze ({str(e)[:300]}); putting it back here")
-            rb = rollback(t, info, os.path.join(wd, "img"), wd)
+            rb = rollback(t, info, os.path.join(wd, "img"), wd, prov)
             st["rollback"] = rb
             log(f"rollback: {'ok, running again here (' + rb.get('how', '') + ')' if rb.get('ok') else 'FAILED: ' + str(rb.get('error'))}")
         try:
@@ -434,7 +434,7 @@ def freeze_and_ship(link: Link, t: Target, info, carry: list[str], img: str, wd:
     return res
 
 
-def rollback(t: Target, info, img: str, wd: str) -> dict:
+def rollback(t: Target, info, img: str, wd: str, prov=None) -> dict:
     alive = [p for p in info.pids if os.path.exists(f"/proc/{p}")] if info else []
     # A failed move must never lose the program. Default: thaw the stopped original; it always survives,
     # its TCP connections keep working once rootops.unlock drops CRIU's DROP rules and takes the sockets
@@ -461,8 +461,17 @@ def rollback(t: Target, info, img: str, wd: str) -> dict:
             break
         time.sleep(0.02)
     args = [a for a in t.criu_dump_args if a in ROLLBACK_OK]
-    r = rootop("local_restore", {"img": img, "args": args, "netns": t.meta.get("netns_path")}, wd)
+    mounts = {}
+    if hasattr(prov, "restore_mounts"):
+        try:
+            mounts = prov.restore_mounts(t.meta) or {}
+        except Exception as e:
+            log(f"{t.kind} restore_mounts: {e}")
+    r = rootop("local_restore", {"img": img, "args": args, "netns": t.meta.get("netns_path"),
+                                 "binds": mounts.get("binds", []), "hide": mounts.get("hide", [])}, wd)
     r["how"] = "kill + local criu restore"
+    # new host pids now: the provider's abort hook, which runs after every rollback, re-reads them
+    # (session: _relocate, beam-session d315d0f)
     # no unlock here: criu restore removes the dump's DROP rules itself (measured: 2 after the dump, 0
     # after a restore on the same machine). The rules leak only where nothing is restored: A after a
     # successful move, or after a thaw; finish_on_a / a_apply / the thaw path unlock those.

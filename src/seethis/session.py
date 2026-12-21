@@ -1114,6 +1114,10 @@ class SessionProvider:
             raise RuntimeError(f"session prepare_restore: {r.stderr.strip()}")
         return {"netns": f"/run/netns/{meta['netns']}", **mount_spec(meta)}
 
+    def restore_mounts(self, meta: dict) -> dict:
+        """A, for a rollback that restores locally: the same mounts B's restore gets."""
+        return mount_spec(meta)
+
     def post_restore(self, meta: dict, pid: int) -> None:
         r = subprocess.run(priv_cmd("_restored", json.dumps(meta), str(pid)), capture_output=True, text=True)
         if r.returncode != 0:
