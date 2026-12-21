@@ -460,7 +460,7 @@ def sync_laptop():
     subprocess.run(["rsync", "-a", "--delete", "--exclude", ".venv", "--exclude", "spike/.venv", "--exclude", "spike/*/bin",
                     "--exclude", "spike/*/work*", "--exclude", "tests/e2e/RESULTS.*", REPO + "/", f"arch:seethis-dev/{BRANCH}/"], check=True)
     L.sh(f"cd {L.repo} && ( [ -x .venv/bin/python ] || uv venv -q -p /usr/bin/python3.14 .venv ) && "
-         f"uv pip install -q -p .venv/bin/python cryptography && bash tests/e2e/games/fetch.sh >/dev/null")
+         f"uv pip install -q -p .venv/bin/python -r requirements-beam.txt && bash tests/e2e/games/fetch.sh >/dev/null")
     A.sh(f"bash {A.repo}/tests/e2e/games/fetch.sh >/dev/null")
 
 
