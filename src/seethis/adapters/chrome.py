@@ -84,7 +84,7 @@ def session_env(profile: str) -> dict:
             "GSETTINGS_BACKEND": "memory",
             # the ibus input-method client puts an inotify watch on ~/.config/ibus/bus; that path need not
             # exist on B and criu cannot restore a watch on a missing path. The simple IM has no watch.
-            "GTK_IM_MODULE": "gtk-im-context-simple", "XMODIFIERS": "@im=none", "QT_IM_MODULE": "simple"}
+            "GTK_IM_MODULE": "gtk-im-context-simple", "XMODIFIERS": "@im=none", "QT_IM_MODULE": "compose"}
 
 
 def start_session(urls: list[str], name: str | None = None, extra: list[str] | None = None) -> dict:

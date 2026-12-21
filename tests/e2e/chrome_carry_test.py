@@ -92,7 +92,7 @@ def main():
         env, kpids = keyring_up(root)
         procs += kpids
         x = subprocess.Popen(["Xvnc", f":{DISP}", "-geometry", "1280x800", "-depth", "24", "-SecurityTypes", "None",
-                              "-localhost", "-rfbport", "-1", "-nolisten", "tcp"], stdout=subprocess.DEVNULL,
+                              "-rfbport", "-1", "-rfbunixpath", os.path.join(root, "vnc"), "-nolisten", "tcp"], stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL, env=env)
         procs.append(x.pid)
         time.sleep(1.5)
@@ -101,7 +101,7 @@ def main():
         ch = subprocess.Popen([chrome.chrome_binary(), f"--user-data-dir={prof}", "--password-store=gnome-libsecret",
                                "--no-first-run", "--no-default-browser-check", f"--remote-debugging-port={PORT_A}",
                                "--ozone-platform=x11", "--autoplay-policy=no-user-gesture-required", SITE + "/video"],
-                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=cenv, start_new_session=True)
+                              stdout=open(os.path.join(root, "chromeA.log"), "w"), stderr=subprocess.STDOUT, env=cenv, start_new_session=True)
         procs.append(ch.pid)
         assert cdp.wait_up(PORT_A, 30), "chrome A did not come up"
         P = PORT_A
