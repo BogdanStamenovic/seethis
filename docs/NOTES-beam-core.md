@@ -213,3 +213,27 @@ Earlier VM run (7/7, before the pid ns change) had the same shape: 0.18-0.48 s.
   - latefiles moving out of the VM: 7 late files carried, the program kept counting.
   - Chrome session moving out of the VM: 3/3 with protection keys on; batch 10's model.tflite failure did not recur.
   - session-9d's tmpfile_move A->B->A: the /tmp files were inside the session on B, and nothing landed in B's host /tmp (b3c7326).
+
+## 29. Speed: game session moves 0.8-1.1 s (04:16) -> 2.6-5.1 s (batches 9-12)
+
+- Logs (existing fields) put the game gap on B between receiving the image and replying "restored", outside criu: ~3.2 s with the VM as B, ~1.1 s with archserver.
+  - Chrome also pays 2.1-2.2 s in the commit round trip: B runs post_commit (the app's tab check) before replying "committed".
+- 8b13c7b:
+  - added per-phase timers (phases_a, remote.phases_b);
+  - replaced `crit decode` of pstree.img on every restore (0.235 s on archserver) with a 40-line reader (0.08 ms, matches crit);
+  - shim counter: freeze->running 0.418 -> 0.342 s.
+- Measured and not the cause:
+  - pkey probe (6 ms / 4 procs, 24 ms / 22 procs);
+  - session prepare_restore (0.10 s);
+  - one sudo session.py call (0.06 s).
+- OPEN:
+  - one VM batch with the timers (aliens a2v/v2a x3), to place the rest of the game gap;
+  - for Chrome: split post_commit into a fast part before the ack and the app check after it (session-9d, chrome-a0; waiting on manager-27's go).
+
+## State at the 08:02Z poweroff, 2026-12-21
+
+- Everything is pushed on beam-core.
+- Open items, mine:
+  - the speed work above;
+  - the laptop round (laptop unreachable all night);
+  - CLOCK_MONOTONIC_RAW jumps across machines (+1.5/-1.3 s), waiting on manager-27's decision whether RAW becomes informational.
