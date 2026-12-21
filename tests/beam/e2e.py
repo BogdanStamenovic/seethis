@@ -1,0 +1,211 @@
+"""beam-core end-to-end: real moves between archserver and the laptop, checked by program.
+
+Run on archserver:  .venv/bin/python tests/beam/e2e.py [--rounds N] [counter term rollback tcp-rollback tunnel]
+The laptop copy must be synced first (rsync to ~/seethis-dev/beam-core, see NOTES-beam-core.md).
+
+Scenarios:
+  counter       python with in-memory state writing a file: A -> B -> A; lines contiguous, sum
+                correct, one token, host changes A..B..A
+  term          seethis term bash with a half-typed line: A -> B (finish it there) -> A (and again)
+  rollback      B fails the restore on purpose (SEETHIS_FAULT=restore): A's copy keeps running,
+                same pid, not stopped, no gap beyond the freeze, nothing left on B
+  tcp-rollback  same, for a tree with an established loopback TCP connection (kill + local criu
+                restore path); the connection must still echo afterwards without reconnecting
+  tunnel        counter moved with direct TCP refused (SEETHIS_FORCE_TUNNEL=1): data over ssh
+Every send prints one JSON line with the timings; the summary is the last line.
+"""
+from __future__ import annotations
+
+import json
+import os
+import shlex
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(os.path.dirname(HERE))
+A_NAME, B_NAME = "archserver", "arch"            # how each side reaches the other with ssh
+A_SEETHIS = f"{REPO}/bin/seethis"
+B_DIR = "$HOME/seethis-dev/beam-core"
+B_SEETHIS = f"{B_DIR}/bin/seethis"
+PORTS = "47100-47199"
+WD = "/dev/shm/bc-e2e"
+RESULTS: list[dict] = []
+
+
+def sh(cmd: str, host: str = "A", check: bool = False, env: dict | None = None, timeout: int = 120) -> subprocess.CompletedProcess:
+    # export, not a VAR=x prefix: the command may start with `cd`, and a prefix would only reach cd
+    pre = "; ".join(f"export {k}={shlex.quote(v)}" for k, v in (env or {}).items())
+    full = f"{pre}; {cmd}" if pre else cmd
+    argv = ["bash", "-c", full] if host == "A" else ["ssh", B_NAME, full]
+    r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+    if check and r.returncode:
+        raise SystemExit(f"[{host}] {cmd}: rc {r.returncode}\n{r.stdout}\n{r.stderr}")
+    return r
+
+
+def send(src: str, query: str, extra_env: dict | None = None) -> dict:
+    """Move QUERY from src ("A" or "B") to the other side; returns the --json result."""
+    if src == "A":
+        cmd = f"{A_SEETHIS} send {B_NAME} {shlex.quote(query)} --yes --json"
+        env = {"SEETHIS_REMOTE": B_SEETHIS, "SEETHIS_BEAM_PORTS": PORTS}
+    else:
+        cmd = f"cd {B_DIR} && bin/seethis send {A_NAME} {shlex.quote(query)} --yes --json"
+        env = {"SEETHIS_REMOTE": A_SEETHIS, "SEETHIS_BEAM_PORTS": PORTS}
+    env.update(extra_env or {})
+    r = sh(cmd, src, env=env)
+    try:
+        out = json.loads(r.stdout)
+    except json.JSONDecodeError:
+        out = {"ok": False, "error": f"no json: rc {r.returncode} {r.stdout[-300:]} {r.stderr[-500:]}"}
+    out["direction"] = "A->B" if src == "A" else "B->A"
+    out["rc"] = r.returncode
+    keep = {k: out.get(k) for k in ("direction", "target", "ok", "link", "dump_s", "transfer_s", "image_raw", "image_wire",
+                                    "files_differ", "files_cached_on_b", "prestage_wire", "prestage_s", "freeze_to_running_s", "error", "rollback")}
+    rem = out.get("remote") or {}
+    keep["restore_s"] = rem.get("criu_s")
+    print(json.dumps(keep), flush=True)
+    return out
+
+
+def pid_of(pattern: str, host: str) -> int | None:
+    r = sh(f"pgrep -f {shlex.quote(pattern)}", host)
+    p = r.stdout.split()
+    return int(p[0]) if p else None
+
+
+def check_counter(path: str, hosts_expected: list[str], host: str) -> dict:
+    txt = sh(f"cat {path}", host, check=True).stdout
+    rows = [l.split() for l in txt.splitlines() if l.strip()]
+    ns = [int(r[0]) for r in rows]
+    ok_seq = ns == list(range(1, len(ns) + 1))
+    ok_sum = all(int(r[1]) == int(r[0]) * (int(r[0]) + 1) // 2 for r in rows)
+    toks = {r[2] for r in rows}
+    runs = []
+    for r in rows:
+        if not runs or runs[-1] != r[3]:
+            runs.append(r[3])
+    return {"lines": len(rows), "contiguous": ok_seq, "sum_ok": ok_sum, "one_token": len(toks) == 1,
+            "host_runs": runs, "hosts_ok": runs == hosts_expected}
+
+
+def kill_everywhere(pattern: str) -> None:
+    for h in ("A", "B"):
+        sh(f"pkill -9 -f {shlex.quote(pattern)}", h)
+
+
+# ------------------------------------------------------------------ scenarios
+
+def sc_counter(tunnel: bool = False) -> bool:
+    name = "tunnel" if tunnel else "counter"
+    pat = f"^/usr/bin/python3 {WD}/counter.py"
+    kill_everywhere(pat)
+    for h in ("A", "B"):
+        sh(f"rm -rf {WD} && mkdir -p {WD}", h)
+    sh(f"cp {HERE}/counter.py {WD}/ && cd {WD} && setsid -f /usr/bin/python3 {WD}/counter.py {WD}/out.txt </dev/null >/dev/null 2>&1", check=True)
+    time.sleep(1.5)
+    env = {"SEETHIS_FORCE_TUNNEL": "1"} if tunnel else {}
+    r1 = send("A", "counter.py", env)
+    time.sleep(1.5)
+    r2 = send("B", "counter.py", env) if r1.get("ok") else {"ok": False}
+    time.sleep(1.0)
+    chk = check_counter(f"{WD}/out.txt", ["archserver", "bogdan", "archserver"], "A")
+    pid_a = pid_of(pat, "A")
+    ok = bool(r1.get("ok") and r2.get("ok") and pid_a and all(v for k, v in chk.items() if k not in ("lines", "host_runs"))
+              and (not tunnel or (r1.get("link") == "ssh" and r2.get("link") == "ssh")))
+    RESULTS.append({"scenario": name, "ok": ok, **chk, "link": [r1.get("link"), r2.get("link")]})
+    print(json.dumps(RESULTS[-1]), flush=True)
+    kill_everywhere(pat)
+    return ok
+
+
+def sc_term() -> bool:
+    name = "bce2e"
+    sock = f"/run/user/1000/seethis-term/{name}.sock"
+    hp = f"term.py holder {sock}"
+    kill_everywhere(hp)
+    sh(f"mkdir -p {WD} && cd {WD} && {A_SEETHIS} term {name} -- bash --norc --noprofile -i </dev/null", check=True)
+    drive_a = f"/usr/bin/python3 {REPO}/src/seethis/term.py drive {sock}"
+    drive_b = f"/usr/bin/python3 {B_DIR}/src/seethis/term.py drive {sock}"
+    tag = str(int(time.time()) % 100000)
+    steps = ["send:export V=t" + tag + "; x=$((6*7)); echo set-ok\\r", "expect:set-ok",
+             'send:echo "V=$V x=$x PWD=$PWD HOST=$(una', r"expect:HOST=..una"]
+    ok1 = sh(drive_a + " " + " ".join(shlex.quote(s) for s in steps)).returncode == 0
+    r1 = send("A", name)
+    st_b = ["expect:HOST=..una", 'send:me -n)"\\r', f"expect:V=t{tag} x=42 PWD={WD} HOST=bogdan",
+            'send:echo "back $V HOST=$(una', r"expect:back.*HOST=..una"]
+    ok2 = r1.get("ok") and sh(drive_b + " " + " ".join(shlex.quote(s) for s in st_b), "B").returncode == 0
+    r2 = send("B", name) if ok2 else {"ok": False}
+    st_a = ['send:me -n)"\\r', f"expect:back t{tag} HOST=archserver"]
+    ok3 = r2.get("ok") and sh(drive_a + " " + " ".join(shlex.quote(s) for s in st_a)).returncode == 0
+    ok = bool(ok1 and ok2 and ok3)
+    RESULTS.append({"scenario": "term", "ok": ok, "setup": ok1, "finished_on_B": bool(ok2), "finished_back_on_A": bool(ok3)})
+    print(json.dumps(RESULTS[-1]), flush=True)
+    kill_everywhere(hp)
+    return ok
+
+
+def proc_state(pid: int, host: str = "A") -> str:
+    r = sh(f"awk '{{print $3}}' /proc/{pid}/stat", host)
+    return r.stdout.strip()
+
+
+def sc_rollback(tcp: bool = False) -> bool:
+    scen = "tcp-rollback" if tcp else "rollback"
+    script = "tcploop.py" if tcp else "counter.py"
+    pat = f"^/usr/bin/python3 {WD}/{script}"
+    kill_everywhere(pat)
+    for h in ("A", "B"):
+        sh(f"rm -rf {WD} && mkdir -p {WD}", h)
+    args = f"{WD}/out.txt 47150" if tcp else f"{WD}/out.txt"
+    sh(f"cp {HERE}/{script} {WD}/ && cd {WD} && setsid -f /usr/bin/python3 {WD}/{script} {args} </dev/null >/dev/null 2>&1", check=True)
+    time.sleep(1.5)
+    pid0 = pid_of(pat, "A")
+    r = send("A", script, {"SEETHIS_FAULT": "restore"})
+    time.sleep(1.5)
+    pid1 = pid_of(pat, "A")
+    st = proc_state(pid1) if pid1 else "?"
+    on_b = pid_of(pat, "B")
+    leftovers = sh("ls -d /dev/shm/seethis-in-* 2>/dev/null | wc -l", "B").stdout.strip()
+    rows = [l.split() for l in sh(f"cat {WD}/out.txt", "A").stdout.splitlines()]
+    ns = [int(x[0]) for x in rows]
+    contiguous = ns == list(range(1, len(ns) + 1))
+    res = {"scenario": scen, "send_failed_as_planned": r.get("ok") is False and r.get("rc") == 1,
+           "rollback": (r.get("rollback") or {}).get("how"), "same_pid": pid0 == pid1, "state": st,
+           "running": st in ("S", "R"), "not_on_B": on_b is None, "B_leftover_dirs": leftovers,
+           "contiguous": contiguous, "lines": len(ns)}
+    if tcp:
+        res["reconnects"] = sum(1 for x in rows if x[1] == "reconnect")
+        res["echo_after"] = rows[-1][1] if rows else None
+        res["ok"] = bool(res["send_failed_as_planned"] and pid1 and res["running"] and res["not_on_B"] and contiguous
+                         and res["reconnects"] == 0 and res["echo_after"] == "echo-ok" and leftovers == "0")
+    else:
+        res["ok"] = bool(res["send_failed_as_planned"] and res["same_pid"] and res["running"] and res["not_on_B"]
+                         and contiguous and leftovers == "0")
+    RESULTS.append(res)
+    print(json.dumps(res), flush=True)
+    kill_everywhere(pat)
+    return res["ok"]
+
+
+SCEN = {"counter": sc_counter, "term": sc_term, "rollback": sc_rollback,
+        "tcp-rollback": lambda: sc_rollback(tcp=True), "tunnel": lambda: sc_counter(tunnel=True)}
+
+if __name__ == "__main__":
+    args = sys.argv[1:]
+    rounds = 1
+    if "--rounds" in args:
+        i = args.index("--rounds")
+        rounds = int(args[i + 1])
+        del args[i:i + 2]
+    names = args or list(SCEN)
+    passed = total = 0
+    for _ in range(rounds):
+        for n in names:
+            total += 1
+            passed += bool(SCEN[n]())
+    for h in ("A", "B"):
+        sh(f"rm -rf {WD}", h)
+    print(json.dumps({"summary": f"{passed}/{total} passed", "results": RESULTS}))
+    sys.exit(0 if passed == total else 1)

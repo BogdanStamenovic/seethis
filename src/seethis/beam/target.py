@@ -114,3 +114,18 @@ class BaseProvider:
 
     def failed_restore(self, meta: dict) -> None:
         """On B, when the restore failed (before A rolls back)."""
+
+    # def verify_restore(self, meta: dict, pid: int) -> None:
+    #     On B after post_restore; raise if the app is not healthy. Core then kills B's copy, calls
+    #     failed_restore, and A thaws its frozen original and retries with a fresh dump (SEETHIS_ATTEMPTS, 3).
+    #     Not defined here on purpose: core calls it only when a provider defines it.
+
+    # meta keys core understands (all optional):
+    #   pids           [int]   the whole tree (tree/session discovery and the "claimed" set)
+    #   netns_path     str     criu dump runs inside this netns (nsenter --net); "own netns" is then expected
+    #   carry_dirs     [str]   directories shipped whole in the freeze payload, placed at the same path on B
+    #                          (B's old copy renamed to NAME.seethis-bak-ID)
+    #   carry_exclude  [glob]  basenames skipped inside carry_dirs ("Cache", "Code Cache", "GPUCache")
+    #   provider_dirs  [str]   dirs prepare_restore creates itself; core does not mkdir them on B
+    #   hint           str     printed after a successful send ("attach there with ...")
+    # pre_dump may write into t.meta: B receives the meta as of each freeze.
