@@ -15,6 +15,66 @@ It is built on [CRIU](https://criu.org): the program is frozen, its image travel
 | hibernate: CUDA state to RAM (`park`) or a whole process tree to disk (`hibernate`) | hibernating Vulkan/OpenGL GPU state |
 | a failed move leaves the program running where it was | measured laptop numbers for the session, Chrome and games kinds after 03:50 on 2026-12-21: see Limitations |
 
+## First five minutes
+
+Everything below was typed on archserver on 2026-12-21 and the output is pasted as it came; the second machine was seethis-vm because the laptop was asleep. For your laptop, put its ssh name (`arch`) where it says `seethis-vm`. Every move needs passwordless sudo on both machines (CRIU runs as root) and ssh key login to the other one.
+
+**1. Check the other machine** (nothing is frozen; each problem prints the command that fixes it):
+
+```
+$ seethis doctor seethis-vm
+  ok   seethis-vm: free memory - 2.1 GiB available
+  ok   seethis-vm: room for images (/dev/shm) - 1.2 GiB free
+  ok   seethis-vm: Xvnc (GUI sessions) - /usr/bin/Xvnc
+  ok   seethis-vm: gtk-vnc viewer (GUI sessions) - ok
+  ok   seethis-vm: seethis version - protocol 2, commit a1789fb
+  warn seethis-vm: data link - direct TCP blocked; data goes through ssh (works, slower)
+       run: allow TCP ephemeral ports into seethis-vm
+ready: seethis send seethis-vm should work
+```
+
+(the first lines, all `ok`, are cut here; the VM's firewall is what the `warn` is about.)
+
+**2. Start something movable.** A program already open on your desktop cannot be moved; start it inside a session. Any GUI program works the same way (`seethis chrome URL` for Chrome, a game, a Tk app):
+
+```
+$ seethis run --gui --name tk -- python3 tests/session/tkstate.py
+session 5cc63e (tk) pid 2329554, address 10.97.95.126, VNC /run/seethis/sessions/5cc63e/run/vnc (seethis view 5cc63e)
+
+$ seethis sessions
+5cc63e  tk               pid 2329554  10.97.95.126    no viewer    up 0m03s  python3 tests/session/tkstate.py
+
+$ seethis list
+  session:5cc63e         tk (seethis session)
+      GUI session 5cc63e: python3 tests/session/tkstate.py (4 procs, 119 MB)
+(54 other process trees of yours not shown: `seethis list --all`, or name one in `seethis send HOST QUERY`)
+```
+
+**3. See it.** `seethis view tk` opens its window on your desktop. archserver has no desktop login, so there it says so:
+
+```
+$ seethis view tk
+seethis: no graphical session here. To see session 5cc63e: from a machine with a display, `ssh -L 5900:/run/seethis/sessions/5cc63e/run/vnc archserver` and a VNC client on localhost:5900, or `seethis send` it to that machine.
+```
+
+**4. Send it.** `seethis send seethis-vm` with no name opens a picker (type to filter, Enter to pick) and asks `[Y/n]`; a name picks directly. `--dry-run` shows what would happen without freezing anything:
+
+```
+$ seethis send seethis-vm tk --dry-run
+seethis: new host seethis-vm: key accepted and remembered (fingerprint unavailable)
+seethis: note: seethis-vm runs seethis a1789fb, this machine ce3ebf2 (same protocol)
+seethis: direct TCP to 10.0.2.15:35309 failed (timed out); tunneling the data through ssh
+seethis: preflight: 4 processes, about 49 MB to move
+dry run: session:5cc63e -> seethis-vm (ssh link)
+  116 mapped files, 6 differ on B and would be pre-staged
+```
+
+_The send there and back, run for real by `tests/session/first_five.sh`, goes here after the next VM batch; until then, the move itself is measured in the table under Measured._
+
+On a machine with a desktop login (your laptop), the session's window opens there by itself when it arrives (0.36 s from restore to window on screen, measured on a virtual desktop). Closing that window does not stop the program: `seethis view tk` reopens it, `seethis stop tk` ends it.
+
+If a move goes wrong, nothing runs twice and the program is not lost: a failed move leaves it running where it was. If the connection died in the middle of the handover, the failed send prints `seethis resolve HOST ID`; if putting it back failed too, the image is kept and it prints `seethis restore-kept ID`. `seethis gc` lists both and cleans up leftovers.
+
 ## Send a running program to another machine
 
 ```
@@ -85,6 +145,24 @@ seethis send laptop                      # pick it (or your desktop Chrome, as c
 ## Measured
 
 Two second machines were used. **The laptop** (Arch, kernel 7.3.8, LAN) is the real case: different package builds, so pre-staging of differing libraries is exercised. It went offline around 03:50 on 2026-12-21 (probably idle suspend), so later runs used **seethis-vm**, a QEMU/KVM guest on archserver (`tests/e2e/vm.sh`): its own kernel instance, PIDs and network stack, but the host's files (so nothing is ever pre-staged) and data through the ssh tunnel. A VM result proves the restore, not the library handling. Every check below is by program, not by eye.
+
+### Latest: the VM rig, batches 9-12 (2026-12-21 06:42-07:10, main 349933e to a1789fb)
+
+Every row both directions unless marked, each check by program. Logs: `/mnt/offload/bg-e2e-logs/batch-1221-{0642,0649,0656,0707}/`. The laptop column stays empty until the laptop is reachable again.
+
+| what | freeze -> running, A->VM / VM->A | image raw / on the wire | checked | laptop |
+|---|---|---|---|---|
+| GUI session round trip (Tk app + network app, `send_roundtrip.py`) | 1.27 s / 0.98 s | 8.9 MB wire | app state, typed text, screenshot bytes, UDP sockets kept, TCP reconnected, stdout one JSON object, where the window went | pending: laptop asleep |
+| session holding files open in its /tmp (`tmpfile_move.py`) | 1.01 s / 0.75 s | | same program, all 6 held files readable after each move, nothing in B's host /tmp | pending: laptop asleep |
+| pygame `aliens` | 5.09 s / 2.61 s | 106 / 12.0 MB, 120 / 14.2 MB | score, frames, input moves the player, clocks continue | pending: laptop asleep |
+| Chromium B.S.U. (OpenGL, software) | 5.11 s / 2.98 s | 83 / 10.4 MB, 102 / 12.6 MB | frame identical within noise, changes after play | pending: laptop asleep |
+| Chrome in a session (video, form, page 2, cookies) | 6.7-8.3 s (one 13.1 s) / 8.0-12.0 s (one 20.3 s), 12 runs | 501-592 / 77-93 MB | all four, every run after the late-file fix (batch 12: 3/3 VM->A) | pending: laptop asleep |
+| chrome-carry (desktop Chrome, test profile) | A->VM only, wall 10.7 s | | login, tabs, video position, form; VM->A not run (its test Chrome does not start in the guest) | pending: laptop asleep |
+| failed move, rolled back by thaw and by local restore (aliens, injected) | - | - | game back on A with score and input, record names the live pid, nothing on the VM | pending: laptop asleep |
+| `seethis stop` after each of 6 moves | - | - | `seethis gc` finds nothing left on either machine | pending: laptop asleep |
+| handover cases (`tests/beam/handover.py`) | - | - | 19/19 (batch 9), 20/20 (batch 11), incl. connections kept and link cut after the commit | pending: laptop asleep |
+
+The game rows are slower than the 04:16 run below (0.82-1.07 s then, 2.6-5.1 s now) and the Chrome rows include the tab check after the restore; why the games slowed has not been looked into. The VM shares archserver's files, so A->VM can never show a missing-file bug; only VM->A and the laptop can.
 
 ### Terminals and CLI trees (`tests/beam/e2e.py`, `tests/e2e/run.py`)
 
@@ -173,22 +251,38 @@ The direction the network part is meant to go: connections to your own servers k
 
 Moving (`send`):
 
-- **GPU programs on your real display do not move.** A program holding X/Wayland, D-Bus, PulseAudio, `/dev/dri` or `/dev/nvidia*`, or a unix socket to a process outside its tree, cannot be frozen; `seethis list --all` says which applies. GUI programs move only when started in a session.
-- **Sessions render in software** (Mesa llvmpipe, no `/dev/dri`). Video at 640x360 and 2D games are fine; heavy WebGL or 3D games will be slow. CUDA programs are not moved to another machine at all (the laptop has no NVIDIA GPU; `hibernate` is for CUDA on the same box).
-- **Chrome in a session runs with `--no-sandbox`** (CRIU cannot dump the sandbox's nested PID namespace), a real security cost, and Chrome shows a warning bar. YouTube images are sometimes unrestorable (an fd in flight in a socket queue); the mover retries with a fresh freeze, each attempt freezing the browser again for 1-3 s.
-- **chrome-carry is not a freeze**: JavaScript heap state is lost and pages reload. Form fields, scroll, focus, caret and media position are re-applied only for a Chrome that has a DevTools port. Carrying into a session converts cookies to Chrome's fixed key (`v10`).
-- **TCP connections to other machines reconnect** after a move: B has a different public address. TCP inside a session (loopback, the session's own address) and UDP sockets survive.
-- **Payload sizes**: a terminal 0.7-1.3 MB, a Tk session 6.5 MB, a game 2.6-10.7 MB, Chrome in a session 91 MB per move. The first move to a machine with different packages also sends the differing libraries once: 2.5 MB for a CLI program, 82.5 MB for the Tk session, 237-251 MB for anything that maps Mesa when Mesa versions differ.
-- Files the program has open for writing are copied at the freeze to the same path (a different existing file there is kept as `NAME.seethis-bak-ID`). Files it does not hold open are not synced.
-- A GUI session's audio is opt-in (`--audio`), gaps 2.5-4.2 s after a move, and has only been measured on one machine.
-- A session's window manager (`seethis-wm`, in the session) is deliberately minimal: the main window fills the display, dialogs are centered, a window with a fixed size (most games) stays at its size, centered, with black around it. No window switching, no tiling of several main windows (the newest is on top). It needs python-xlib in seethis's venv; without it apps sit at their own size in the corner. Closing the viewer window detaches, the app keeps running: `seethis sessions` shows "no viewer", `seethis view ID` reopens it, `seethis stop ID` ends it.
-- Apps in a session get no portals, no accessibility bus and no D-Bus activation (each would put a host service into the tree); a file chooser falls back to GTK's own, and screen readers do not see session apps.
+What cannot move at all:
+
+- **Anything already open on your real desktop with a GPU** (X/Wayland, D-Bus, PulseAudio, `/dev/dri` or `/dev/nvidia*`, or a unix socket to a process outside its tree). It is refused before anything is frozen; `seethis list --all` says why. Close it and start it again under `seethis run --gui` (or `seethis chrome`), then it moves.
+- **CUDA and other GPU programs** do not move to another machine. A tree with a GPU device open or GPU memory mapped is refused. `seethis hibernate` handles CUDA on the same machine only, through NVIDIA's `cuda-checkpoint`.
+- Refused outright as well: other users' processes, a nested PID namespace (sandboxes: that is why session Chrome runs `--no-sandbox`), and a process listening on an address only this machine has.
+
+What changes in a move:
+
+- **Sessions render in software** (Mesa llvmpipe, no `/dev/dri`). 640x360 video and 2D games are fine; heavy WebGL and 3D games are slow.
+- **`seethis chrome` starts a new, empty profile** (`~/.local/state/seethis/chrome/s-*`), not your everyday Chrome: no logins, extensions or bookmarks until you add them there. It has no GPU (software rendering and video decode) and no sandbox, and Chrome shows the `--no-sandbox` warning bar.
+- **Carrying your normal desktop Chrome (chrome-carry) is not a freeze.** Chrome is closed on A and reopened on B with its profile: tabs, history, cookies and logins come back; in-memory page state (unsaved app state, JS variables) is lost. Form fields, scroll and video position are re-applied only if that Chrome was started with `--remote-debugging-port`, which an ordinary desktop Chrome is not. Your everyday profile is carried only when picked in the picker or by exact id, never by a search.
+- **The program is stopped for the whole move**: about 1 s for a GUI session, 2.6-5 s for a game, 7-12 s for Chrome in a session (dump, transfer, restore and the tab check), measured against the VM. Chrome images are 450-850 MB raw, 60-90 MB on the wire.
+- **Connections to other machines are closed and reconnect**: B has a different address. TCP inside a session (loopback, the session's own address) and UDP sockets survive. After a move a YouTube player sometimes errors; seethis reloads that tab and seeks back (1 repair in about 45 YouTube moves).
+- **Clocks**: monotonic time continues across a move (time namespace), but CLOCK_MONOTONIC_RAW jumped +1.5 s / -1.3 s between archserver and the VM. Wall time is the destination's.
+- **Files**: files the program has open travel in the freeze to the same path (a session's private /tmp included); a different existing file there is kept as `NAME.seethis-bak-ID`. Files it opened after the move was planned travel too, capped at 512 MiB per move (`SEETHIS_LATE_MAX_MB`); over that the move is refused and the program resumes on A. Files it does not hold open (a project tree, a database it reopens) are not synced.
+- **Payload sizes**: a terminal 0.7-1.3 MB, a GUI session 6.5-8.9 MB, a game 10-14 MB, Chrome 77-93 MB per move. The first move to a machine with different packages also sends the differing libraries once: 2.5 MB for a CLI program, 82.5 MB for the Tk session, 237-251 MB for anything that maps Mesa when Mesa versions differ. They stay in a RAM store on B (`/dev/shm/seethis-cas`, capped at 1 GiB, `seethis gc`).
+
+Sessions:
+
+- A session's window manager (`seethis-wm`) is deliberately minimal: the main window fills the display, dialogs are centered, a fixed-size window (most games) stays at its size, centered. No window switching. Closing the viewer detaches; the app keeps running (`seethis view ID` reopens, `seethis stop ID` ends it).
+- Apps in a session get no portals, no accessibility bus and no D-Bus activation: a file chooser falls back to GTK's own, and screen readers do not see session apps.
 - The window that opens on B was tested on a use-computer virtual desktop, not on a real GNOME login; there it may open behind the focused window.
-- Same user id, same CPU architecture, compatible kernels (7.3.4 <-> 7.3.8 worked).
-- **Most of the newest code is untested against a real second machine.** The laptop has been offline since about 03:50 on 2026-12-21; the PID-namespace restore, in-session TCP, the unix-socket VNC, Chrome, games and the following window were measured against seethis-vm only, which shares the host's files and so never exercises library pre-staging. The VM's file share also served stale copies of the code for a while (03:55-04:12); runs drop its page cache first now.
-- A move whose destination is switched off right after the commit loses the program: it was already running only there. A connection lost before the commit leaves it frozen on A until `seethis resolve` (or a thaw by hand) decides.
-- The picker shows only process trees started near where you run it (under your cwd or on your terminal); others need a QUERY or `--all`. Your everyday Chrome profile is only carried when picked by exact id or interactively, never by a search.
-- Restored programs keep the other machine's differing libraries pinned in a RAM store (`/dev/shm/seethis-cas`, capped at 1 GiB, least recently used evicted, `seethis gc`).
+- Audio is opt-in (`--audio`), comes back 2.5-4.2 s after a move, and has been measured on one machine only (`tests/session/audio_move.py`, silent, is ready for the laptop). Chrome plays to a null sink unless started with `seethis chrome --audio`, untested across a move.
+
+Machines and setup:
+
+- Both machines need passwordless sudo, criu (4.3.1 tested), ssh key login, the same user id, the same CPU architecture and the same seethis protocol (2). `seethis doctor HOST` checks these and prints the fix; an older seethis on B is refused before anything freezes (`ssh B ownbox update seethis --yes`).
+- No CPU-feature check beyond CRIU's FPU check: a program that chose AVX-512 (or similar) on A may crash after moving to a CPU without it.
+- `crit` is optional, but without it a double-forked daemon (Chrome's crashpad) comes back outside the tree, and that program cannot move a second time.
+- **Tested against a VM, not yet against a second real machine with tonight's code.** The laptop has been asleep since about 03:50 on 2026-12-21. seethis-vm runs its own kernel and network stack but shares archserver's files, so it never exercises library pre-staging and A->VM cannot catch a missing file.
+- A move whose destination is switched off right after the commit loses the program: it was already running only there. A connection lost before the commit leaves it frozen on A until `seethis resolve HOST ID` decides.
+- The picker shows only process trees started near where you run it (under your cwd or on your terminal); others need a QUERY or `--all`.
 
 Hibernate:
 
