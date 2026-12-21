@@ -63,6 +63,7 @@ def mapped(m, timeout=20):
 
 
 subprocess.run(["ssh", A, "sync; echo 3 | sudo -n tee /proc/sys/vm/drop_caches >/dev/null"], capture_output=True)
+subprocess.run(["use-computer", "vd", "start", DESK], capture_output=True, timeout=120)  # no-op if up
 found = V.desktop_env(os.environ["USER"])
 check(found is not None, f"this machine has a graphical session for the viewer ({found and found['kind']})")
 if not found:
