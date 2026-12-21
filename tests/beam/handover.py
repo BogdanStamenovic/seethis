@@ -28,6 +28,8 @@ CASES = {
     "none": "B",                              # control: an ordinary move
     "transfer": "A",                          # link dropped mid-image: B cannot have it
     "restore": "A",                           # B reports a failed restore
+    "restore-after-criu": "A",                # criu restored it, then B's checks failed: B must remove
+                                              # its copy (scope too) before saying so (batch 4 left it running)
     "a-drop-after-image": "A",                # image sent, A drops before B's answer: ask B, abort
     "b-drop-after-restore": "A",              # B restored, drops before replying: B stops it, A aborts
     "a-drop-after-restored": "A",             # A got "restored", drops before deciding: abort

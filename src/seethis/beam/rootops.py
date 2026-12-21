@@ -163,7 +163,12 @@ def restore(spec: dict) -> dict:
         os.close(fd)
     pidfile = img + "/restored.pid"
     adopted = adopt_orphan_sessions(img)
-    cmd = ["criu", "restore", "-d", "-D", img, "-o", log, "--pidfile", pidfile, *_no_plugins(), *spec.get("args", [])]
+    args = list(spec.get("args", []))
+    pk = pkeys_wanted(img)
+    pk_resume = pk and "--leave-stopped" not in args
+    if pk_resume:
+        args.append("--leave-stopped")  # nothing may run before its protection keys are back
+    cmd = ["criu", "restore", "-d", "-D", img, "-o", log, "--pidfile", pidfile, *_no_plugins(), *args]
     # systemd-run only where systemd is init (its own documented check); a VM/container without it restores plainly
     if spec.get("unit") and shutil.which("systemd-run") and os.path.isdir("/run/systemd/system"):
         cmd = ["systemd-run", "--scope", "--quiet", "--collect", "-u", spec["unit"], *cmd]
@@ -185,6 +190,8 @@ def restore(spec: dict) -> dict:
     # in a pid ns the pidfile holds the ns pid, which names another process on the host: never use it
     pid = host_pid if spec.get("pidns", True) else int(open(pidfile).read().strip())
     out = {"ok": True, "pid": pid, "criu_s": round(time.time() - t0, 3), "binds": nb, "overlays": no, "sessions_adopted": adopted}
+    if pk and pid:
+        out.update(pkeys_after_restore(img, pid, pk_resume))
     if host_pid:
         out["pidns"] = True
         out["ns_pid"] = int(open(pidfile).read().strip())
@@ -385,6 +392,231 @@ def _no_plugins() -> list[str]:
     return ["-L", NO_PLUGINS]
 
 
+# ---------------------------------------------------------------- memory protection keys
+# CRIU 4.3.1 (and upstream master, checked 2026-12-21) restores each thread's PKRU register but not the
+# per-mm pkey allocation: after a restore the kernel considers every key except 0 free, so
+# pkey_mprotect(..., key) returns EINVAL. V8 (Chrome, Node, Electron, VS Code) allocates a key at start
+# and CHECKs that call, so its processes die with SIGTRAP soon after a restore (found by chrome-a0).
+# We read the allocated set on A from the dumped, still stopped tree (allocate every free key, note
+# them, free them again: whatever was never handed out is allocated) and allocate exactly that set on
+# B before the tree runs. Both by injecting the syscalls with ptrace into the process's main thread.
+
+_PT_GETREGS, _PT_SETREGS, _PT_SINGLESTEP, _PT_DETACH, _PT_SEIZE, _PT_INTERRUPT = 12, 13, 9, 17, 0x4206, 0x4207
+_NR_PKEY_ALLOC, _NR_PKEY_FREE = 330, 331
+_NKEYS = 16
+
+
+def _libc():
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.ptrace.restype = ctypes.c_long
+    libc.ptrace.argtypes = [ctypes.c_long, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
+    return libc
+
+
+def _syscall_insn(pid: int) -> int:
+    """Address of a `syscall` instruction (0f 05) in an executable mapping, vdso first."""
+    maps = open(f"/proc/{pid}/maps").read().splitlines()
+    maps.sort(key=lambda l: "[vdso]" not in l)
+    with open(f"/proc/{pid}/mem", "rb", buffering=0) as mem:
+        for line in maps:
+            f = line.split()
+            if len(f) < 2 or "x" not in f[1]:
+                continue
+            lo, hi = (int(x, 16) for x in f[0].split("-"))
+            try:
+                mem.seek(lo)
+                buf = mem.read(min(hi - lo, 8 << 20))
+            except OSError:
+                continue
+            i = buf.find(b"\x0f\x05")
+            if i >= 0:
+                return lo + i
+    raise OSError(f"no syscall instruction found in {pid}")
+
+
+def inject(pid: int, calls: list[tuple]) -> list[int]:
+    """Run raw syscalls (nr, a1, a2, a3) in pid's main thread; returns their results (negative = -errno).
+    The task is seized and interrupted, its registers saved and put back exactly, then it is detached:
+    a stopped task stays stopped."""
+    import ctypes
+    libc = _libc()
+    regs_t = ctypes.c_ulonglong * 27  # struct user_regs_struct, x86_64
+    RAX, RDX, RSI, RDI, ORIG_RAX, RIP = 10, 12, 13, 14, 15, 16
+    if libc.ptrace(_PT_SEIZE, pid, None, None) != 0:
+        raise OSError(ctypes.get_errno(), f"ptrace seize {pid}")
+    out = []
+    try:
+        libc.ptrace(_PT_INTERRUPT, pid, None, None)
+        os.waitpid(pid, 0x40000000)  # __WALL
+        saved = regs_t()
+        if libc.ptrace(_PT_GETREGS, pid, None, ctypes.byref(saved)) != 0:
+            raise OSError(ctypes.get_errno(), f"getregs {pid}")
+        at = _syscall_insn(pid)
+        for nr, *args in calls:
+            r = regs_t(*saved)
+            r[RIP], r[RAX], r[ORIG_RAX] = at, nr, (1 << 64) - 1
+            for i, v in zip((RDI, RSI, RDX), args):
+                r[i] = v & ((1 << 64) - 1)
+            libc.ptrace(_PT_SETREGS, pid, None, ctypes.byref(r))
+            # On a task that was group-stopped (criu --leave-stopped, SIGSTOP) the first SINGLESTEP only
+            # reports the pending stop and runs nothing: rax still holds the syscall number. That once
+            # lost one pkey_alloc per probe, so key 15 looked "held" in every frozen process and every
+            # move failed (batch 4). Step until rip is past the instruction.
+            for _ in range(4):
+                libc.ptrace(_PT_SINGLESTEP, pid, None, None)
+                os.waitpid(pid, 0x40000000)
+                libc.ptrace(_PT_GETREGS, pid, None, ctypes.byref(r))
+                if r[RIP] == at + 2:
+                    break
+            else:
+                raise OSError(f"injected syscall {nr} did not run in {pid}")
+            v = r[RAX]
+            out.append(v - (1 << 64) if v >= 1 << 63 else v)
+        libc.ptrace(_PT_SETREGS, pid, None, ctypes.byref(saved))
+    finally:
+        libc.ptrace(_PT_DETACH, pid, None, None)
+    return out
+
+
+def pkeys_held(pid: int) -> list[int]:
+    """Keys allocated in pid's mm (key 0 excluded). [] if none, or the CPU/kernel has no PKU."""
+    got = inject(pid, [(_NR_PKEY_ALLOC, 0, 0, 0)] * (_NKEYS - 1))
+    free = [k for k in got if k > 0]
+    if free:
+        inject(pid, [(_NR_PKEY_FREE, k, 0, 0) for k in free])
+    if got and got[0] < 0 and got[0] != -28:  # not ENOSPC: no PKU here
+        return []
+    return [k for k in range(1, _NKEYS) if k not in free]
+
+
+def pkeys_used(pid: int) -> set[int]:
+    """Keys some mapping of pid carries right now (smaps ProtectionKey)."""
+    import re
+    try:
+        txt = open(f"/proc/{pid}/smaps").read()
+    except OSError:
+        return set()
+    return {int(x) for x in re.findall(r"^ProtectionKey:\s+(\d+)", txt, re.M)} - {0}
+
+
+def pkeys_take(pid: int, want: list[int]) -> list[int]:
+    """Make every key in want allocated in pid's mm; returns the ones still missing. Keys the restored
+    mm already holds count as given back: the kernel allocates x86's execute-only key by itself when a
+    mapping is PROT_EXEC without PROT_READ, and pkey_alloc can never hand that one out."""
+    already = set(pkeys_held(pid))
+    want = [k for k in want if k not in already]
+    if not want:
+        return []
+    got = inject(pid, [(_NR_PKEY_ALLOC, 0, 0, 0)] * (_NKEYS - 1))
+    extra = [k for k in got if k > 0 and k not in want]
+    if extra:
+        inject(pid, [(_NR_PKEY_FREE, k, 0, 0) for k in extra])
+    have = {k for k in got if k > 0}
+    return [k for k in want if k not in have]
+
+
+def pkeys_record(img: str, host_pids: list[int]) -> dict:
+    """On A after the dump (tree still stopped): {image pid: [keys]} into img/pkeys.json."""
+    rec, used, err = {}, {}, []
+    for p in host_pids:
+        try:
+            st = open(f"/proc/{p}/status").read()
+            nsp = next(l.split()[-1] for l in st.splitlines() if l.startswith("NSpid:"))
+            tg = next(l.split()[1] for l in st.splitlines() if l.startswith("Tgid:"))
+            if int(tg) != p:
+                continue
+            keys = pkeys_held(p)
+            if keys:
+                rec[nsp] = keys
+                u = sorted(pkeys_used(p))
+                if u:
+                    used[nsp] = u
+        except (OSError, StopIteration) as e:
+            err.append(f"{p}: {e}")
+    with open(os.path.join(img, "pkeys.json"), "w") as f:
+        json.dump({"pkeys": rec, "used": used, "errors": err}, f)
+    return {"processes_with_pkeys": len(rec), "errors": err}
+
+
+def pkeys_restore(img: str, host_of: dict) -> dict:
+    """On B after the restore, tree stopped: give each process its keys back. host_of: image pid -> host
+    pid. A missing pkeys.json (older A) is not an error. A key that cannot be given back fails the
+    restore only if a mapping carried it on A ("used"): otherwise it was allocated and never used, and
+    the program may never need it, so it is reported (pkeys_unrestored) instead."""
+    try:
+        d = json.load(open(os.path.join(img, "pkeys.json")))
+        rec, used = d["pkeys"], d.get("used")
+    except (OSError, ValueError, KeyError):
+        return {"pkeys": "no record"}
+    missing, unrestored = {}, {}
+    for ip, keys in rec.items():
+        hp = host_of.get(int(ip))
+        m = pkeys_take(hp, keys) if hp else keys
+        if not m:
+            continue
+        fatal = [k for k in m if used is None or k in used.get(ip, [])]
+        if fatal:
+            missing[ip] = fatal
+        if set(m) - set(fatal):
+            unrestored[ip] = sorted(set(m) - set(fatal))
+    out = {"pkeys_restored": len(rec) - len(missing), "pkeys_missing": missing}
+    if unrestored:
+        out["pkeys_unrestored"] = unrestored
+    return out
+
+
+def pkeys_wanted(img: str) -> bool:
+    try:
+        return bool(json.load(open(os.path.join(img, "pkeys.json")))["pkeys"])
+    except (OSError, ValueError, KeyError):
+        return False
+
+
+def pkeys_after_restore(img: str, root_host: int, resume: bool) -> dict:
+    """Restored tree is stopped: give back its keys, then SIGCONT it if the caller wanted it running."""
+    init, p = None, root_host
+    for _ in range(64):
+        st = open(f"/proc/{p}/status").read() if os.path.exists(f"/proc/{p}/status") else ""
+        nsp = next((l.split()[1:] for l in st.splitlines() if l.startswith("NSpid:")), [])
+        if nsp and nsp[-1] == "1" and len(nsp) > 1:
+            init = p
+            break
+        pp = next((int(l.split()[1]) for l in st.splitlines() if l.startswith("PPid:")), 0)
+        if pp <= 1:
+            break
+        p = pp
+    host_of = host_pids_under(init, root_host)
+    try:
+        r = pkeys_restore(img, host_of)
+    except OSError as e:
+        r = {"pkeys_error": str(e)}
+    if resume:
+        for hp in host_of.values():
+            try:
+                os.kill(hp, signal.SIGCONT)
+            except ProcessLookupError:
+                pass
+    return r
+
+
+def host_pids_under(init: int | None, root_host: int) -> dict:
+    """image (ns) pid -> host pid for the restored tree."""
+    out, todo = {}, [init or root_host]
+    while todo:
+        p = todo.pop()
+        try:
+            st = open(f"/proc/{p}/status").read()
+            kids = open(f"/proc/{p}/task/{p}/children").read().split()
+        except OSError:
+            continue
+        nsp = next((l.split()[1:] for l in st.splitlines() if l.startswith("NSpid:")), [])
+        if nsp and p != init:
+            out[int(nsp[-1])] = p
+        todo += [int(k) for k in kids]
+    return out
+
+
 def dump(spec: dict) -> dict:
     img, log = spec["img"], spec["img"] + "/dump.log"
     os.makedirs(img, exist_ok=True)
@@ -413,7 +645,15 @@ def dump(spec: dict) -> dict:
     os.chown(img, uid, -1)
     if r.returncode:
         return {"ok": False, "error": f"criu dump failed ({r.returncode}):\n{log_errors(log)}", "dump_s": round(t1 - t0, 3)}
-    return {"ok": True, "dump_s": round(t1 - t0, 3)}
+    out = {"ok": True, "dump_s": round(t1 - t0, 3)}
+    if spec.get("tree"):
+        # the tree is still stopped (--leave-stopped): read which protection keys each process holds
+        try:
+            out.update(pkeys_record(img, [int(p) for p in spec["tree"]]))
+        except OSError as e:
+            out["pkeys_error"] = str(e)
+        os.chown(os.path.join(img, "pkeys.json"), uid, -1) if os.path.exists(os.path.join(img, "pkeys.json")) else None
+    return out
 
 
 def local_restore(spec: dict) -> dict:
@@ -421,7 +661,12 @@ def local_restore(spec: dict) -> dict:
     img, log = spec["img"], spec["img"] + "/rollback.log"
     pidfile = img + "/rollback.pid"
     adopt_orphan_sessions(img)
-    cmd = ["criu", "restore", "-d", "-D", img, "-o", log, "--pidfile", pidfile, *_no_plugins(), *spec.get("args", [])]
+    args = list(spec.get("args", []))
+    pk = pkeys_wanted(img)
+    pk_resume = pk and "--leave-stopped" not in args
+    if pk_resume:
+        args.append("--leave-stopped")
+    cmd = ["criu", "restore", "-d", "-D", img, "-o", log, "--pidfile", pidfile, *_no_plugins(), *args]
     if spec.get("netns"):
         cmd = ["nsenter", f"--net={spec['netns']}", *cmd]
     env = dict(os.environ, PATH=CRIU_PATH)
@@ -434,11 +679,15 @@ def local_restore(spec: dict) -> dict:
                                              env, pidfile)
         if rc:
             return {"ok": False, "error": f"local criu restore failed: {err} {log_errors(log)}"}
-        return {"ok": True, "pid": host, "pidns": True}
-    r = subprocess.run(cmd, capture_output=True, text=True, env=env)
-    if r.returncode:
-        return {"ok": False, "error": f"local criu restore failed: {log_errors(log)}"}
-    return {"ok": True, "pid": int(open(pidfile).read().strip())}
+        out = {"ok": True, "pid": host, "pidns": True}
+    else:
+        r = subprocess.run(cmd, capture_output=True, text=True, env=env)
+        if r.returncode:
+            return {"ok": False, "error": f"local criu restore failed: {log_errors(log)}"}
+        out = {"ok": True, "pid": int(open(pidfile).read().strip())}
+    if pk and out["pid"]:
+        out.update(pkeys_after_restore(img, out["pid"], pk_resume))
+    return out
 
 
 def _hostport(a: str) -> tuple:
@@ -634,7 +883,11 @@ if __name__ == "__main__":
     verb, path = sys.argv[1], sys.argv[2]
     spec = json.load(open(path))
     try:
-        out = {"restore": restore, "dump": dump, "local_restore": local_restore, "unlock": unlock, "sweep": sweep}[verb](spec)
+        out = {"restore": restore, "dump": dump, "local_restore": local_restore, "unlock": unlock, "sweep": sweep,
+               # hib.py (hibernate/resume, no pid ns): the same key handling as a move
+               "pkeys_record": lambda sp: pkeys_record(sp["img"], [int(x) for x in sp["tree"]]),
+               "pkeys_after": lambda sp: dict(pkeys_after_restore(sp["img"], int(sp["pid"]), bool(sp.get("resume"))),
+                                              ok=True)}[verb](spec)
     except SystemExit as e:
         out = {"ok": False, "error": str(e)}
     except Exception as e:
