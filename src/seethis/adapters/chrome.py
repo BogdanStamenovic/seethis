@@ -87,13 +87,14 @@ def session_env(profile: str) -> dict:
             "GTK_IM_MODULE": "gtk-im-context-simple", "XMODIFIERS": "@im=none", "QT_IM_MODULE": "compose"}
 
 
-def start_session(urls: list[str], name: str | None = None, extra: list[str] | None = None) -> dict:
+def start_session(urls: list[str], name: str | None = None, extra: list[str] | None = None,
+                  audio: bool = False) -> dict:
     from seethis import session
     sid = secrets.token_hex(3)
     profile = os.path.join(STATE_ROOT, f"s-{sid}", "profile")
     os.makedirs(profile, exist_ok=True)
     m = session.start(session_argv(profile, urls or ["about:blank"], extra), gui=True,
-                      name=name or "chrome", env=session_env(profile))
+                      name=name or "chrome", env=session_env(profile), **({"audio": True} if audio else {}))
     return m
 
 
@@ -755,10 +756,11 @@ def cli(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(prog="seethis chrome", description="start Chrome inside a movable session")
     ap.add_argument("--name")
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--audio", action="store_true", help="sound through an in-session PulseAudio that moves along")
     ap.add_argument("urls", nargs="*")
     a, extra = ap.parse_known_args(argv)
     extra = [x for x in extra if x != "--"]
-    m = start_session(a.urls, a.name, extra)
+    m = start_session(a.urls, a.name, extra, audio=a.audio)
     if a.json:
         print(json.dumps(m))
     else:

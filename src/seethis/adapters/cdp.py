@@ -281,17 +281,22 @@ def screenshot(port: int, tid: str, out: str) -> int:
     return len(data)
 
 
-def snapshot(port: int, extra_js: str | None = None) -> dict:
-    """Everything the tests compare: per tab url, history, page state, storage, plus cookies."""
+def snapshot(port: int, extra_js: str | None = None, tries: int = 20) -> dict:
+    """Everything the tests compare: per tab url, history, page state, storage, plus cookies. A tab that does
+    not answer within ~tries x 0.25 s (plus socket timeouts) is recorded with "error" instead of blocking."""
     tabs = []
     for t in pages(port):
         e = {"id": t["id"], "url": t["url"], "title": t["title"]}
         if t["url"].startswith("http"):
-            e["history"] = history(port, t["id"])
-            e["page"] = capture_tab(port, t["id"], want_url=t["url"])
-            e["storage"] = storage(port, t["id"], want_url=t["url"])
-            if extra_js:
-                e["extra"] = evaluate(port, t["id"], extra_js, want_url=t["url"])
+            try:
+                e["history"] = history(port, t["id"])
+                e["page"] = evaluate(port, t["id"], CAPTURE_JS, want_url=t["url"], tries=tries, ws_timeout=10)
+                e["storage"] = evaluate(port, t["id"], "({ls: Object.assign({}, localStorage), ss: Object.assign({}, sessionStorage)})",
+                                        want_url=t["url"], tries=tries, ws_timeout=10)
+                if extra_js:
+                    e["extra"] = evaluate(port, t["id"], extra_js, want_url=t["url"], tries=tries, ws_timeout=10)
+            except Exception as ex:  # noqa: BLE001
+                e["error"] = str(ex)[:300]
         tabs.append(e)
     return {"t": time.time(), "tabs": tabs,
             "cookies": [{k: c[k] for k in ("name", "value", "domain", "path", "session", "httpOnly")}
