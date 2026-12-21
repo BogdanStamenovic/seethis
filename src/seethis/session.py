@@ -102,6 +102,10 @@ def run_dir(sid: str) -> str:
     return os.path.join(STATE, sid, "run")
 
 
+def vnc_path(m: dict) -> str:
+    return os.path.join(m["run_dir"], "vnc")
+
+
 def read_meta(sid: str) -> dict | None:
     try:
         with open(os.path.join(sess_dir(sid), "meta.json")) as f:
@@ -466,7 +470,7 @@ def priv_start(spec: dict) -> dict:
         "geometry": spec.get("geometry", "1280x800"), "dbus": spec.get("dbus", False),
         "audio": spec.get("audio", False), "pulse_root": find_pulse_root() if spec.get("audio") else None,
         "uid": uid, "gid": gid, "user": spec["user"], "home": spec["home"], "cwd": spec.get("cwd"),
-        "run_dir": rd, "vnc": f"{ns_ip}:{VNC_PORT}" if spec.get("gui") else None,
+        "run_dir": rd, "vnc": os.path.join(rd, "vnc") if spec.get("gui") else None,
         "started": time.time(), "host": socket.gethostname(), "env": spec.get("env", {}),
         "pid": None, "helper_pid": None,
     }
@@ -583,7 +587,9 @@ class Supervisor:
         dpy = m["display"]
         w, h = m["geometry"].split("x")
         args = ["Xvnc", f":{dpy}", "-geometry", f"{w}x{h}", "-depth", "24",
-                "-SecurityTypes", "None", "-interface", m["ns_ip"], "-rfbport", str(VNC_PORT),
+                # VNC only on a unix socket in the user's 0700 run dir (mode 0600): nobody but the
+                # user can connect, no password to keep, and the path is the same on B
+                "-SecurityTypes", "None", "-rfbport", "-1", "-rfbunixpath", vnc_path(m), "-rfbunixmode", "0600",
                 "-AlwaysShared", "-nolisten", "tcp", "-nolisten", "unix",
                 # no DRI3: Xvnc would hold /dev/dri/renderD128, which CRIU cannot dump
                 "-rendernode", "/nonexistent",
@@ -877,7 +883,7 @@ class SessionProvider:
         # a viewer on A would only show "connection closed" once the session is gone
         if t.meta.get("gui"):
             from seethis import viewer
-            viewer.close_viewers(t.meta["ns_ip"])
+            viewer.close_viewers(t.meta["vnc"])
         # hold A's plumbing while the move is in flight (helper waits for this marker)
         _priv_or_local("_mark", t.meta["id"], "set")
         # the directory skeleton of the run dir: apps bind unix sockets in there (Chrome's
@@ -1072,7 +1078,7 @@ def cli(argv: list[str]) -> int:
                 print(m["vnc"])
                 return 0
             if a.shot:
-                w, h = viewer.screenshot_png(m["ns_ip"], VNC_PORT, a.shot)
+                w, h = viewer.screenshot_png(m["vnc"], a.shot)
                 print(f"{a.shot}: {w}x{h}")
                 return 0
             return viewer.view(m)

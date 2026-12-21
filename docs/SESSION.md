@@ -94,7 +94,7 @@ Earlier runs on the way (same app, without the network part):
 | what | dump | image | restore | freeze -> app answering |
 |---|---|---|---|---|
 | local rehearsal, netns deleted and recreated from meta (2 runs) | 0.08-0.14 s | 37-39 MB raw | 0.04 s | 0.68-0.70 s |
-| archserver -> laptop, own stand-in mover (`move_remote.py`) | 0.55 s | 38.5 MB raw, 5.3 MB zstd | 0.13 s | 2.65 s (two clocks) |
+| archserver -> laptop, own stand-in mover (removed since; `seethis send` replaced it) | 0.55 s | 38.5 MB raw, 5.3 MB zstd | 0.13 s | 2.65 s (two clocks) |
 | archserver -> laptop, `seethis send` | 0.31 s | 40.8 MB raw, 5.2 MB wire | 0.05 s criu | 1.34 s |
 | laptop -> archserver, `seethis send` | 0.07 s | 5.3 MB wire | | 1.08 s |
 
