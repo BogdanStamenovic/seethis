@@ -75,22 +75,22 @@ def session_argv(profile: str, urls: list[str], extra: list[str] | None = None) 
 
 
 def JIT_FLAGS() -> list[str]:  # noqa: N802
-    """V8 must not use memory protection keys in a movable session. V8 allocates a PKU key (pkey_alloc) and
-    later calls pkey_mprotect(..., key) whenever it needs new protected pages; CRIU 4.3.1 restores the
-    memory but not the process's key allocation, so after a restore that call fails with EINVAL and V8's
-    CHECK kills the renderer (SIGTRAP). The browser does not notice: the tab just hangs. It hits the first
-    JS hot enough to be compiled (a 1e5-iteration loop, YouTube's player, a capture script); 100 iterations
-    are fine. Found 2026-12-21 with gdb + strace -Z on a restored renderer (Chrome 157, Ryzen 5 5600 = PKU).
-    Fixes measured on the same canary: --no-memory-protection-keys (JIT and wasm stay on; a 1e8 loop 0.14 s)
-    and --jitless (1.25 s, no wasm). Cost of the default: V8's PKU write protection of JIT memory is off.
-    SEETHIS_CHROME_JIT=jitless for the interpreter-only fallback, =1 for plain Chrome (a session that will
-    not move)."""
+    """V8 in a movable session. V8 allocates a memory protection key (pkey_alloc) and later calls
+    pkey_mprotect(..., key); criu restores the memory but not the key allocation, so after a plain restore
+    that call fails with EINVAL and V8's CHECK kills the renderer (SIGTRAP; the tab just hangs). Found
+    2026-12-21 with gdb + strace -Z on a restored renderer (Chrome 157, Ryzen 5 5600 = PKU).
+    seethis' rootops now records the keys at the dump and re-allocates them in every restored process
+    (beam-core, 2026-12-21): 20/20 send-style cycles with PKU on passed (13-15 processes' keys restored per
+    cycle, 0 crash dumps, hot-loop and wasm canaries OK), so Chrome runs unmodified by default.
+    Fallbacks if a machine cannot give keys back (the restore then fails and A keeps its copy):
+    SEETHIS_CHROME_JIT=nopku -> --no-memory-protection-keys (JIT + wasm, no PKU hardening of JIT memory;
+    20/20 too), =jitless -> interpreter only (hot JS ~9x slower, no wasm)."""
     mode = os.environ.get("SEETHIS_CHROME_JIT", "")
-    if mode == "1":
-        return []
     if mode == "jitless":
         return ["--js-flags=--jitless"]
-    return ["--js-flags=--no-memory-protection-keys"]
+    if mode == "nopku":
+        return ["--js-flags=--no-memory-protection-keys"]
+    return []
 
 
 def session_env(profile: str) -> dict:

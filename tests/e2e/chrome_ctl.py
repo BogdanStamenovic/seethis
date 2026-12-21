@@ -38,6 +38,10 @@ def main(a):
                           os.path.join(d, "site.log"), media], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         time.sleep(1); print("started"); return
     if a[0] == "start":
+        # --jit=MODE (e2e: E2E_CHROME_JIT on the controller) -> SEETHIS_CHROME_JIT for this session's Chrome
+        for x in [x for x in a if x.startswith("--jit=")]:
+            os.environ["SEETHIS_CHROME_JIT"] = x.split("=", 1)[1]
+            a.remove(x)
         site, yt = a[1], (a[2] if len(a) > 2 else "")
         m = chrome.start_session([site + "/video"], name="bch-e2e", extra=["--autoplay-policy=no-user-gesture-required"])
         nsp = f"/run/netns/{m['netns']}"

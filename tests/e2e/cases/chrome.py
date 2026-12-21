@@ -24,7 +24,8 @@ class ChromeSession:
         import subprocess
         subprocess.run(["python3", os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "chrome_ctl.py"), "site"],
                        check=True, capture_output=True)
-        ctx = json.loads(h.py("tests/e2e/chrome_ctl.py", "start", SITE, self.yt, timeout=300).strip().splitlines()[-1])
+        jit = [f"--jit={os.environ['E2E_CHROME_JIT']}"] if os.environ.get("E2E_CHROME_JIT") is not None else []
+        ctx = json.loads(h.py("tests/e2e/chrome_ctl.py", "start", *jit, SITE, self.yt, timeout=300).strip().splitlines()[-1])
         ctx["pick"] = f"session:{ctx['sid']}"
         return ctx
 

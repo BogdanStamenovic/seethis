@@ -1,0 +1,4 @@
+# Batch 7: core-98's handover cases (beam-core 477c26e+: one JSON on stdout, nothing after commit fails a move),
+# then chrome-session-local on main 87c4634 (WITH 477c26e), with every send's full output in /mnt/offload/bg-e2e-logs/sends
+/home/bodas/data/seethis-wt/core :: .venv/bin/python tests/beam/handover.py > /tmp/claude-1000/bc-batch7.txt 2>&1
+/home/bodas/data/seethis-wt/games :: python3 tests/e2e/run.py --cases chrome-session-local --dirs a2v,v2a --no-write

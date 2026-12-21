@@ -30,14 +30,36 @@ def save(st):
     json.dump(st, open(STATE, "w"))
 
 
+def free_display(lo=DISP, hi=DISP + 40):
+    """A display number with no live X server. Xvnc refuses one whose /tmp/.X<N>-lock exists, and our
+    cleanup SIGKILLs Xvnc, which leaves the lock: drop locks whose owner is dead (and only those)."""
+    for d in range(lo, hi):
+        lock = f"/tmp/.X{d}-lock"
+        try:
+            owner = int(open(lock).read().strip())
+        except (OSError, ValueError):
+            if not os.path.exists(f"/tmp/.X11-unix/X{d}"):
+                return d
+            continue
+        if not os.path.exists(f"/proc/{owner}"):
+            for f in (lock, f"/tmp/.X11-unix/X{d}"):
+                try:
+                    os.unlink(f)
+                except OSError:
+                    pass
+            return d
+    raise SystemExit(f"chrome_carry_ctl: no free X display in :{lo}-:{hi - 1}")
+
+
 def start(site):
     st = load()
+    disp = free_display()
     root = f"/dev/shm/bch-carryA-{os.getpid()}"
     os.makedirs(root)
     st["roots"].append(root)
     env, kp = keyring_up(root)
     st["procs"] += kp
-    x = subprocess.Popen(["Xvnc", f":{DISP}", "-geometry", "1280x800", "-depth", "24", "-SecurityTypes", "None",
+    x = subprocess.Popen(["Xvnc", f":{disp}", "-geometry", "1280x800", "-depth", "24", "-SecurityTypes", "None",
                           "-rfbport", "-1", "-rfbunixpath", os.path.join(root, "vnc"), "-nolisten", "tcp"],
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     st["procs"].append(x.pid)
@@ -47,11 +69,18 @@ def start(site):
                            "--no-first-run", "--no-default-browser-check", f"--remote-debugging-port={PORT_A}",
                            "--ozone-platform=x11", "--autoplay-policy=no-user-gesture-required", site + "/video"],
                           stdout=open(os.path.join(root, "chromeA.log"), "w"), stderr=subprocess.STDOUT,
-                          env=dict(env, DISPLAY=f":{DISP}"), start_new_session=True)
+                          env=dict(env, DISPLAY=f":{disp}"), start_new_session=True)
     st["procs"].append(ch.pid)
     save(st)
     P = PORT_A
-    assert cdp.wait_up(P, 30), "chrome A did not come up"
+    if not cdp.wait_up(P, 60):  # 60: a cold start in the 2.4 GB VM is slow
+        try:
+            tail = open(os.path.join(root, "chromeA.log"), errors="replace").read().strip().splitlines()[-6:]
+        except OSError:
+            tail = []
+        alive = ch.poll() is None
+        raise AssertionError(f"chrome A did not open DevTools in 60 s ({'still running' if alive else f'exited {ch.returncode}'});"
+                             f" its log: {' / '.join(x[:160] for x in tail) or '(empty)'}")
     first = cdp.pages(P)[0]["id"]
     t = cdp.open_tab(P, site + "/login?user=alice"); time.sleep(0.8)
     for n in (1, 2, 3):
@@ -117,11 +146,19 @@ def clean():
         session.stop(f["sid"])
     elif f:
         st["procs"].append(f["pid"])
-    for p in st["procs"]:
-        try:
-            os.kill(p, 9)
-        except OSError:
-            pass
+    # TERM first: Xvnc removes its /tmp/.X<N>-lock only on a clean exit (a KILL left it behind and the next
+    # start on that display failed, seen in the VM batch), then KILL whatever is left
+    for sig in (15, 9):
+        for p in st["procs"]:
+            try:
+                os.kill(p, sig)
+            except OSError:
+                pass
+        if sig == 15:
+            for _ in range(20):
+                if not any(os.path.exists(f"/proc/{p}") for p in st["procs"]):
+                    break
+                time.sleep(0.1)
     for r in st["roots"]:
         shutil.rmtree(r, ignore_errors=True)
     for d in os.listdir(chrome.STATE_ROOT) if os.path.isdir(chrome.STATE_ROOT) else []:
@@ -134,6 +171,31 @@ def clean():
     print("clean")
 
 
+def preflight():
+    """What start needs on this host, said plainly instead of as a traceback."""
+    miss = [t for t in ("Xvnc", "dbus-daemon", "gnome-keyring-daemon", "secret-tool") if not shutil.which(t)]
+    if miss:
+        raise SystemExit(f"chrome_carry_ctl: missing on {os.uname().nodename}: {', '.join(miss)}")
+    import socket
+    s = socket.socket()
+    try:
+        if s.connect_ex(("127.0.0.1", PORT_A)) == 0:
+            raise SystemExit(f"chrome_carry_ctl: port {PORT_A} is taken on {os.uname().nodename}")
+    finally:
+        s.close()
+
+
 if __name__ == "__main__":
     cmd = sys.argv[1]
-    {"start": lambda: start(sys.argv[2]), "find": lambda: print(json.dumps(find())), "snap": snap, "clean": clean}[cmd]()
+    try:
+        if cmd == "start":
+            preflight()
+        {"start": lambda: start(sys.argv[2]), "find": lambda: print(json.dumps(find())), "snap": snap, "clean": clean}[cmd]()
+    except SystemExit:
+        raise
+    except Exception as e:  # one line the runner's table keeps whole: the error first, then where
+        import traceback
+        tb = traceback.extract_tb(e.__traceback__)[-3:]
+        print(f"chrome_carry_ctl {cmd} on {os.uname().nodename}: {type(e).__name__}: {e} @ "
+              + " <- ".join(f"{os.path.basename(f.filename)}:{f.lineno}" for f in reversed(tb)), file=sys.stderr)
+        sys.exit(1)

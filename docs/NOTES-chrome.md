@@ -97,6 +97,14 @@ preventScroll, caret, then scroll last).
 "PASS" = chrome_check: every tab answers, fields, focus + caret, scroll, history, storage, in-memory JS token,
 cookies equal, every playing video at >= its frozen time and advancing.
 
+### PKU (send-style cycles, fresh session each, hot-loop + wasm canaries in every cycle)
+
+| Chrome | 3 tabs | + YouTube | numbers |
+|---|---|---|---|
+| plain, criu without key re-allocation | 0/4 | | renderer SIGTRAP on first JIT |
+| `--no-memory-protection-keys` | 10/10 | 10/10 | 0 crash dumps; dump 0.55-1.08 s, restore 0.75-2.56 s |
+| plain (PKU on), rootops re-allocates keys | 10/10 | 10/10 | 0 crash dumps; 13-15 processes' keys restored per cycle; dump 0.56-0.95 s, restore 0.76-1.07 s |
+
 ## Dead ends and findings, in the order hit
 
 1. `ip netns exec` creates a new mount namespace: a tree launched that way failed to dump on an unrelated
@@ -155,8 +163,11 @@ cookies equal, every playing video at >= its frozen time and advancing.
     layout, CET shadow stacks (off), V8 code-space double mapping (one private 512 MB rwxp range),
     `--no-sparkplug`, `--no-short-builtin-calls`. My first PKU check was wrong: smaps showed no page with a
     key, because the key was allocated but not yet applied to the pages I looked at.
-    **Fix: `--js-flags=--no-memory-protection-keys`** (JIT and WebAssembly stay on; a 1e8 loop 0.14 s).
-    `--jitless` also fixes it (1.25 s, no wasm) and stays available as `SEETHIS_CHROME_JIT=jitless`.
+    First fix: `--js-flags=--no-memory-protection-keys` (JIT and WebAssembly stay on; a 1e8 loop 0.14 s;
+    `--jitless` also works, 1.25 s and no wasm). **Final fix, generic, by core-98 in rootops:** record each
+    process's keys after the dump (ptrace-injected pkey_alloc until ENOSPC), re-allocate them in every
+    restored process before it runs. With that, Chrome runs unmodified (PKU on) by default; the flags stay
+    as `SEETHIS_CHROME_JIT=nopku` / `=jitless`.
 19. Crashpad was adopted by the pid-ns init after a restore, so a moved session could not move again
     ("connected to a process outside the tree"). core-98 fixed it in rootops (crit rewrites pstree.img).
 20. YouTube's player sometimes gives up after the restore resets its media connections ("Something went
@@ -168,6 +179,20 @@ cookies equal, every playing video at >= its frozen time and advancing.
     (QEMU/KVM, own kernel, same files). The VM showed stale host files ~03:55-04:12; my VM runs use a copy
     rsynced into the guest (`E2E_VM_REPO`).
 
+## Laptop round (ready to run when `arch` is back)
+
+From /home/bodas/data/seethis-wt/chrome on archserver; run.py rsyncs to arch:~/seethis-dev/beam-chrome, builds
+its .venv from requirements-beam.txt, and never touches the ownbox install. One Chrome at a time (RAM).
+
+| # | command | what it shows |
+|---|---|---|
+| 1 | `python3 tests/e2e/run.py --cases chrome-session-local,chrome-carry --dirs a2l,l2a --no-write` | session move and carry, both ways, stock Chrome (PKU on) |
+| 2 | `E2E_CHROME_JIT=nopku python3 tests/e2e/run.py --cases chrome-session-local --dirs a2l,l2a --no-sync --no-write` | fallback flag, only if 1 fails on the laptop (Intel CPU: PKU present?) |
+| 3 | `python3 tests/e2e/run.py --cases chrome-session --dirs a2l2a --no-sync --no-write` | there and back with YouTube |
+
+First check on the laptop: `grep -c pku /proc/cpuinfo` (0 means no PKU, and V8 never allocates a key there;
+moving a key holder from archserver to a box without PKU must then fail at restore and leave A running).
+
 ## Limitations
 
 - **Audio**: a session Chrome plays to a null sink unless started with `seethis chrome --audio` (session-9d's
@@ -178,8 +203,8 @@ cookies equal, every playing video at >= its frozen time and advancing.
   WebGL pages will be slow.
 - **Established connections** to the outside are closed on restore (`--tcp-close` / `ss -K`); pages reconnect.
   YouTube's player re-fetches; a WebSocket app sees a reconnect.
-- **No PKU hardening of V8's JIT** in a session Chrome (see 18): `--no-memory-protection-keys` turns off the
-  write protection of JIT memory by protection keys. JIT and WebAssembly work.
+- **Protection keys need root ptrace on both machines** (rootops re-allocates them). Where that fails the
+  restore fails and A keeps its copy; `SEETHIS_CHROME_JIT=nopku` avoids PKU altogether.
 - **YouTube** images are sometimes unrestorable (see 6). The mover retries with a fresh dump; each attempt
   freezes the browser again for ~1-3 s.
 - **chrome-carry is not a freeze**: JS heap state (in-memory variables, unsaved app state that is not in a form

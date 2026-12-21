@@ -121,3 +121,14 @@ laptop does that. pids are offset (see 14). Data goes over the ssh tunnel when d
    session's pid ns, so gctl waited 10 s on an unrelated host /proc/N before each read and the player was
    reset meanwhile (fixed in 0ad8bad). gctl now waits only while the pid is its own helper and fails loudly
    on timeout, so this kind of harness stall cannot hide as a game bug again.
+27. Batch 5 (06:20-06:30, main + beam-core b729fc0): aliens 5/5 PASS (input moves the player after every
+   cross-machine hop; fps 40; clocks continue). core-98 handover 13/13 + e2e 3/3. chrome-a0: session-local
+   fails with "send failed: on SID: from a machine with a display, `ssh -L 5900:...`" (the no-display viewer
+   hint treated as a failure?), in both PKU modes; carry a2v PASS, v2a harness error again.
+   A run with --cases (no --no-write) overwrites RESULTS.md with only those rows: kept the batch 3 table plus
+   an update note instead.
+28. My slip (06:34): to chain batch 8 after batch 7 I waited with `pgrep -f "a\|b"`; pgrep is ERE, `\|` is a
+   literal bar, so the wait ended at once and batch 8 started on the VM batch 7 was using. Killed it with
+   SIGKILL (so its exit trap could not power the VM off under batch 7) within ~1 min; it left one session
+   (a4c41b, running, not frozen) on archserver, stopped. Batch 7's core job kept running. vm.sh batch will
+   refuse to start while another batch holds the VM.

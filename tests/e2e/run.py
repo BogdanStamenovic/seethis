@@ -98,10 +98,51 @@ def send(src: Host, dst: Host, pick: str, extra_env: str = "") -> dict:
     r = src.sh(cmd, check=False, timeout=900)
     wall = time.time() - t0
     out = r.stdout
+    # every send's full output, for when the result line is not enough (batch 6: no JSON at all, cause unseen)
+    logd = os.environ.get("E2E_SEND_LOGS", "/mnt/offload/bg-e2e-logs/sends")
     try:
-        res = json.loads(out[out.index("{"):])
-    except ValueError:
-        res = {"ok": False, "error": (out + r.stderr).strip()[-500:]}
+        os.makedirs(logd, exist_ok=True)
+        stem = f"{logd}/{time.strftime('%H%M%S')}-{src.name}-to-{dst.name}-{pick.replace(':', '_')}"
+        with open(stem + ".txt", "w") as f:
+            f.write(f"$ {cmd}\nrc={r.returncode} wall={wall:.2f}s\n--- stdout\n{out}\n--- stderr\n{r.stderr}\n")
+    except OSError:
+        stem = None
+    # the result is the first JSON object on stdout; anything printed after it (a viewer hint on a headless
+    # B, 2026-12-21) must not turn a committed move into "send failed" with half a sentence as the error
+    res = None
+    for i in (k for k, c in enumerate(out) if c == "{" and (k == 0 or out[k - 1] == "\n")):
+        try:
+            res, end = json.JSONDecoder().raw_decode(out, i)
+            if out[end:].strip():
+                res["stdout_after_json"] = out[end:].strip()[-300:]
+            break
+        except ValueError:
+            continue
+    if res is None:
+        res = {"ok": False, "error": f"no JSON result on stdout (rc={r.returncode}, full output {stem}.txt); "
+                                     f"stderr tail: " + r.stderr.strip()[-400:]}
+    if pick.startswith("session:") and res.get("ok"):
+        # what a committed session move left on A: its helper, its netns, its run dir (must all be 0;
+        # batch 7 left all three after a KeyError after the commit). Only this session's id is counted.
+        sid = pick.split(":", 1)[1]
+        lr = src.sh(f"echo $(pgrep -fc 'session.py _helper {sid}$') $(ip netns list | grep -c '^st-{sid}\\b') "
+                    f"$(test -e /run/seethis/sessions/{sid} && echo 1 || echo 0)", check=False)
+        try:
+            h, n, d = (int(x) for x in lr.stdout.split()[:3])
+            res["left_on_a"] = {"helpers": h, "netns": n, "dirs": d}
+        except ValueError:
+            res["left_on_a"] = {"error": (lr.stdout + lr.stderr).strip()[-200:]}
+    if pick.startswith("session:") and res.get("ok"):
+        # core's own leftover finder on both sides (manager-27): `seethis gc --dry-run --json`, field "sessions"
+        sid = pick.split(":", 1)[1]
+        res["gc_sessions"] = {}
+        for h in (src, dst):
+            g = h.sh(f"{h.repo}/bin/seethis gc --dry-run --json", check=False, timeout=120)
+            try:
+                sess = json.loads(g.stdout[g.stdout.index("{"):]).get("sessions")
+            except ValueError:
+                sess = {"error": (g.stdout + g.stderr).strip()[-200:]}
+            res["gc_sessions"][h.name] = sess
     res["wall_s"] = round(wall, 2)
     res["rc"] = r.returncode
     res["cmd"] = cmd
@@ -375,7 +416,11 @@ def run_one(case, dname):
             return row
         moved = True
         ok, detail = case.after(dst, ctx, pre)
-        row["ok"], row["detail"] = ok, detail
+        lo = res.get("left_on_a") or {}
+        clean = not lo or all(lo.get(k) == 0 for k in ("helpers", "netns", "dirs"))
+        gc_ours, gc_text = gc_findings(res, ctx["pick"].split(":", 1)[-1])
+        clean = clean and not gc_ours
+        row["ok"], row["detail"] = ok and clean, detail + leftovers_on_a(res) + gc_text + ("" if clean else " FAILED: leftovers")
     except CaseError as e:
         row["detail"] = f"harness error: {str(e)[:400]}"
     except Exception as e:  # a crashed case must not take the suite down
@@ -387,6 +432,16 @@ def run_one(case, dname):
                     case.stop(h, ctx)
                 except Exception:
                     pass
+            if str(ctx.get("pick", "")).startswith("session:"):
+                # stopping must leave nothing either: batch 9's stop on B left helper/netns/dir behind because
+                # meta.json named the pre-restore pid; gc lists such a session as stale_pid
+                sid = ctx["pick"].split(":", 1)[1]
+                time.sleep(2)
+                for h in (src, dst):
+                    g = h.sh(f"{h.repo}/bin/seethis gc --dry-run --json", check=False, timeout=120)
+                    if sid in g.stdout:
+                        row["ok"] = False
+                        row["detail"] += f"; FAILED: after stop, gc on {h.name} still lists {sid}"
     return row
 
 
@@ -432,6 +487,32 @@ def run_round(case, hops):
     return row
 
 
+def gc_findings(res: dict, sid: str) -> tuple[bool, str]:
+    """(ours, text): ours is True when gc lists anything naming this session; other entries are shown as foreign"""
+    gs = res.get("gc_sessions")
+    if gs is None:
+        return False, ""
+    ours, parts = False, []
+    for host, sess in gs.items():
+        if not sess or (isinstance(sess, dict) and not any(sess.get(k) for k in sess if k != "ok")):
+            parts.append(f"{host} clean")
+            continue
+        blob = json.dumps(sess)
+        mine = sid in blob
+        ours = ours or mine or "error" in (sess if isinstance(sess, dict) else {})
+        parts.append(f"{host} {'OURS ' if mine else 'foreign '}{blob[:160]}")
+    return ours, "; gc sessions: " + ", ".join(parts)
+
+
+def leftovers_on_a(res: dict) -> str:
+    lo = res.get("left_on_a")
+    if not lo:
+        return ""
+    if "error" in lo:
+        return f"; leftovers on A: unknown ({lo['error']})"
+    return f"; left on A: helpers {lo['helpers']}, netns {lo['netns']}, dirs {lo['dirs']}"
+
+
 def table(rows):
     hdr = ("| case | direction | result | freeze -> running (s) | dump (s) | transfer (s) | pre-staged (MB wire) "
            "| image (MB raw / wire) | send wall (s) | detail |")
@@ -460,7 +541,7 @@ def sync_laptop():
     subprocess.run(["rsync", "-a", "--delete", "--exclude", ".venv", "--exclude", "spike/.venv", "--exclude", "spike/*/bin",
                     "--exclude", "spike/*/work*", "--exclude", "tests/e2e/RESULTS.*", REPO + "/", f"arch:seethis-dev/{BRANCH}/"], check=True)
     L.sh(f"cd {L.repo} && ( [ -x .venv/bin/python ] || uv venv -q -p /usr/bin/python3.14 .venv ) && "
-         f"uv pip install -q -p .venv/bin/python cryptography && bash tests/e2e/games/fetch.sh >/dev/null")
+         f"uv pip install -q -p .venv/bin/python -r requirements-beam.txt && bash tests/e2e/games/fetch.sh >/dev/null")
     A.sh(f"bash {A.repo}/tests/e2e/games/fetch.sh >/dev/null")
 
 

@@ -159,6 +159,10 @@ batch)
   # sits idle between runs). FILE: one job per line, "DIR :: COMMAND"; '#' lines are comments. Jobs run in
   # order, 40 min cap each, logs in /mnt/offload/bg-e2e-logs; the VM goes down at the end even on failure.
   F=${2:?usage: vm.sh batch FILE}; L=/mnt/offload/bg-e2e-logs/batch-$(date +%m%d-%H%M); mkdir -p $L
+  # one batch at a time: a second one would share the VM and power it off under the first (06:34)
+  exec 9>/dev/shm/bg-vm-batch.lock
+  flock -n 9 || { echo "vm.sh: another batch holds the VM (/dev/shm/bg-vm-batch.lock); not starting"; exit 1; }
+  tmux has-session -t $SESS 2>/dev/null && { echo "vm.sh: seethis-vm is already up outside a batch; not starting"; exit 1; }
   "$0" up || exit 1
   trap '"$0" down --force' EXIT
   # the job list is read up front: anything in a job or in `vm.sh sync` that uses ssh would otherwise read
