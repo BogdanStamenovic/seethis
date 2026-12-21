@@ -1,0 +1,3 @@
+# Batch 12: late files, VM -> archserver only (core 75d77f5+); Chrome session-local v2a on main once 75d77f5 is merged
+/home/bodas/data/seethis-wt/core :: bash /home/bodas/data/seethis-wt/games/tests/e2e/jobs/latefiles_v2a.sh
+/home/bodas/data/seethis-wt/games :: python3 tests/e2e/run.py --cases chrome-session-local --dirs v2a,v2a,v2a --no-write
