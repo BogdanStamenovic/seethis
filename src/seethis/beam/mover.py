@@ -789,7 +789,7 @@ def restore_here(plan: dict, prov, meta: dict, stage: str) -> dict:
         live = bool(meta.get("verify_live") or getattr(prov, "restore_live", False))
         # provider first: it may create (root-owned) dirs that carried files land in
         extra = prov.prepare_restore(meta) or {}
-        carried = carry_in(stage, mid, meta.get("carry_dirs", []))
+        carried = carry_in(stage, mid, meta.get("carry_dirs", []), extra.get("binds", []))
         spec = {"img": os.path.join(stage, "img"), "stage": stage,
                 "files": [[staging.cas_path(plan["hashes"][p]), p] for p in plan.get("differ", [])],
                 # stopped until A commits: an aborted move then never ran here (no double side effects)
@@ -799,7 +799,8 @@ def restore_here(plan: dict, prov, meta: dict, stage: str) -> dict:
                 # again right before criu restore, as root: prepare_restore may have wiped and rebuilt its own
                 # dirs (session: run/tmp, where Chrome's SingletonSocket is bound)
                 "adopt_tty": meta.get("adopt_tty"), "pidns": plan.get("pidns", True),
-                "mkdirs": plan.get("all_dirs", plan.get("dirs", [])), "uid": os.getuid(), "gid": os.getgid(), "devpts": plan.get("has_pty", False),
+                # through the provider's binds: a session's /tmp/sub is made in its run dir, not B's /tmp
+                "mkdirs": [host_path(d, extra.get("binds", [])) for d in plan.get("all_dirs", plan.get("dirs", []))], "uid": os.getuid(), "gid": os.getgid(), "devpts": plan.get("has_pty", False),
                 # unique per attempt: the scope of a failed attempt must never block the next one
                 "unit": f"seethis-{t.kind}-{mid}-{uuid.uuid4().hex[:6]}"}
         started = True
@@ -900,16 +901,28 @@ def stop_unit(unit: str | None, pid: int | None) -> bool:
     return True
 
 
-def carry_in(stage: str, mid: str, carry_dirs: list[str] = ()) -> list[str]:
+def host_path(p: str, binds: list) -> str:
+    """Where a path the tree sees lives on this host. The restore mount ns binds src over dst (a session's
+    /tmp is its run dir's tmp), so a carried /tmp/x belongs in that run dir, not in the host's /tmp
+    (session-9d, 2026-12-21). Longest dst first: a bind inside another bind wins."""
+    for src, dst in sorted(binds, key=lambda b: -len(b[1])):
+        dst = dst.rstrip("/")
+        if p == dst or p.startswith(dst + "/"):
+            return src.rstrip("/") + p[len(dst):]
+    return p
+
+
+def carry_in(stage: str, mid: str, carry_dirs: list[str] = (), binds: list = ()) -> list[str]:
     """Files the tree had open for writing go to their real paths on B (B's
     differing copy is kept next to it as NAME.seethis-bak-ID)."""
     base = os.path.join(stage, "carry")
     out = []
     # whole directories first (meta["carry_dirs"], e.g. a browser profile): B's old copy is set aside, not
     # merged. Then single files, so an open file inside an excluded subdir (a cache index) lands in the dir.
-    for d in carry_dirs:
-        d = d.rstrip("/")
-        src = os.path.join(stage, "carrydir") + d
+    for d0 in carry_dirs:
+        d0 = d0.rstrip("/")
+        src = os.path.join(stage, "carrydir") + d0
+        d = host_path(d0, binds)
         if not os.path.isdir(src):
             continue
         bak = f"{d}.seethis-bak-{mid}"
@@ -925,7 +938,7 @@ def carry_in(stage: str, mid: str, carry_dirs: list[str] = ()) -> list[str]:
     for d, _, files in os.walk(base):
         for f in files:
             src = os.path.join(d, f)
-            dst = src[len(base):]
+            dst = host_path(src[len(base):], binds)
             # (never over an existing bak: that is B's original, set aside by an earlier attempt of this move)
             if os.path.exists(dst) and staging.sha256(dst) == staging.sha256(src):
                 # same content: leave B's file alone. copy2 would truncate it in place first, under any B
