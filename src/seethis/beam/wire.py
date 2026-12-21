@@ -96,13 +96,21 @@ class Link:
             pass
 
     # ---- directory streams
-    def send_dir(self, entries: list[tuple[str, str]], level: int = 3) -> dict:
-        """entries: (local path, name in the archive). Returns stats incl. the peer's ack."""
+    def send_dir(self, entries: list[tuple[str, str]], level: int = 3, exclude: set[str] | None = None) -> dict:
+        """entries: (local path, name in the archive). exclude: glob patterns matched against each
+        member's basename (e.g. "Cache"), whole subtrees skipped. Returns stats incl. the peer's ack."""
         t0 = time.time()
         w = _FrameWriter(self, level)
+        flt = None
+        if exclude:
+            import fnmatch
+
+            def flt(ti):
+                base = os.path.basename(ti.name)
+                return None if any(fnmatch.fnmatch(base, pat) for pat in exclude) else ti
         with tarfile.open(fileobj=w, mode="w|", format=tarfile.PAX_FORMAT) as tf:
             for src, arc in entries:
-                tf.add(src, arcname=arc, recursive=True)
+                tf.add(src, arcname=arc, recursive=True, filter=flt)
         w.close()
         self.send(b"E", json.dumps({"raw": w.raw, "wire": w.wire}).encode())
         ack = self.recv_json(b"A")
