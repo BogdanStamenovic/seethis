@@ -10,7 +10,7 @@ real internet), its own IPC namespace, and for GUI apps its own X server inside 
 
 | command | what |
 |---|---|
-| `seethis run [--gui] [--name N] [--geometry WxH] [--dbus] [--env K=V] [--view] -- CMD...` | start CMD in a new session; prints its id, address, VNC address |
+| `seethis run [--gui] [--audio] [--name N] [--geometry WxH] [--dbus] [--env K=V] [--view] -- CMD...` | start CMD in a new session; prints its id, address, VNC address |
 | `seethis sessions [--json]` | live sessions on this machine |
 | `seethis view [ID] [--print] [--shot PNG]` | open vncviewer on a GUI session; `--print` the VNC address; `--shot` a screenshot over VNC |
 | `seethis exec ID -- CMD...` | start another process *inside* a running session (forked by its supervisor) |
@@ -18,11 +18,12 @@ real internet), its own IPC namespace, and for GUI apps its own X server inside 
 | `seethis stop [ID]` | stop the session (SIGTERM, then SIGKILL, to the whole tree) |
 
 ID is the session id, its name, or its root pid; it may be omitted when exactly one session
-runs. Python API for adapters: `seethis.session.start(cmd, gui=, name=, env=, geometry=, dbus=)`
+runs. Python API for adapters: `seethis.session.start(cmd, gui=, audio=, name=, env=, geometry=, dbus=)`
 returns the record (`id`, `ns_ip`, `display`, `pid`, `run_dir`, `vnc`), `exec_in(ref, argv)`,
 `stop(ref)`, `logs(ref)`. `seethis.viewer.RFB` is a stdlib VNC client (screenshot, keys, clicks).
 
-Needs passwordless `sudo -n` (netns, iptables, starting the tree), TigerVNC (`Xvnc`,
+`--audio` needs a PulseAudio daemon: `scripts/fetch-pulseaudio.sh` puts one into `bin/pa/root`
+(user space; as an Arch package it conflicts with pipewire-pulse). Needs passwordless `sudo -n` (netns, iptables, starting the tree), TigerVNC (`Xvnc`,
 `vncviewer`) for `--gui`, and iproute2/iptables/util-linux.
 
 ## How it works
@@ -48,6 +49,7 @@ host netns                           | session netns  st-ID (10.97.x.y/30)
 | Xvnc in the tree, `-nolisten unix`, abstract socket only | abstract unix sockets are per netns, so display numbers never collide, and there is no file in /tmp/.X11-unix to clash on B |
 | `-rendernode /nonexistent` + Mesa env | Xvnc otherwise opens /dev/dri/renderD128 twice (DRI3, and GLX via libEGL_nvidia); a GPU fd cannot be dumped. Apps get llvmpipe: `LIBGL_ALWAYS_SOFTWARE=1`, `__GLX_VENDOR_LIBRARY_NAME=mesa`, `__EGL_VENDOR_LIBRARY_FILENAMES=50_mesa.json`, Vulkan pinned to lavapipe or nothing |
 | no host D-Bus, private `XDG_RUNTIME_DIR` and `TMPDIR` | logind inhibitors, the session bus, PipeWire and Wayland sockets are all outside the tree; an app holding one cannot be dumped. `--dbus` runs a private dbus-daemon in the tree on an abstract address |
+| `--audio`: PulseAudio inside the tree, tunnel sink over TCP to the host side of the veth | the apps' audio streams (their protocol state, SHM) live in the tree and move with it. The only link out is the tunnel's TCP, which the host helper proxies into the user's PipeWire socket; it is closed on restore and `module-tunnel-sink-new` reconnects (every 500 ms) to B's helper, `module-switch-on-connect` puts the streams back on it |
 | output to the supervisor's memory ring, no log file | an open log file would have to exist on B with the same size; nothing is open on disk in the tree |
 | control socket `RUN_DIR/ctl`, one request per connection | a client connected at dump time would be an external unix peer, which CRIU refuses |
 | VNC viewer outside the tree | the viewer is cut at the dump (A's viewer is closed by `pre_dump`), B opens its own on its desktop (`post_restore` finds gnome-shell's DISPLAY/XAUTHORITY) |
@@ -100,15 +102,28 @@ Pre-staging (before the freeze): of 115 mapped files, 38 differ between the mach
 family, Mesa, fonts, tk): 248 MB raw, 82.5 MB on the wire, 3.2 s the first time; B caches them by
 hash, so later moves send none (`prestage_wire` 18 bytes).
 
+### Audio (`tests/session/move_local_audio.py`, local CRIU cycle, netns deleted and recreated)
+
+`tone.py` plays a 440 Hz sine through `pacat`; `hostlevel.py` reads the RMS of the host's
+default sink monitor (amplitude 12000, so a clean pass-through is about 8500).
+
+| run | stream after restore | host level before / frozen / after | sound back after restore |
+|---|---|---|---|
+| 1 | same pid and token, frames 95920 -> 335720 | 7328 / 0 / 7060 | 2.54 s |
+| 2 | same pid and token, frames 191840 -> 383680 | ~7300 / 0 / 7602 | 4.17 s |
+
+Not measured across machines yet (the laptop went offline before this was built).
+
 ## Limitations
 
 - **No sandbox for Chrome, no GPU.** Rendering is llvmpipe (software GL). Games that need a real
   GPU run slowly or not at all. A session with a GPU fd open is listed as not movable.
 - **TCP to the outside is closed on every move**, and so is TCP over the session's own `lo`
   (CRIU's `--tcp-close` cannot pick connections). Apps must reconnect. UDP sockets survive.
-- **Audio: none.** Apps get a null sink (`PULSE_SERVER=unix:/nonexistent`,
-  `SDL_AUDIODRIVER=dummy`, `ALSOFT_DRIVERS=null`). An audio path that survives a move was not
-  attempted yet.
+- **Audio is opt-in (`--audio`) and gaps for 2.5-4.2 s after a restore** (tunnel reconnect plus
+  buffering); only PulseAudio-protocol clients are covered (PipeWire-native and raw ALSA clients
+  get nothing). Without `--audio` apps get a null sink (`PULSE_SERVER=unix:/nonexistent`,
+  `SDL_AUDIODRIVER=dummy`, `ALSOFT_DRIVERS=null`). Cross-machine audio is not measured yet.
 - **VNC has no password.** It listens only on the session address, which is routable only from
   the host itself (new forwarded connections into 10.97/16 are not accepted), but any local user
   of the host can connect. From another machine: `ssh -L 5900:NS_IP:5900 HOST`.
@@ -151,3 +166,14 @@ hash, so later moves send none (`prestage_wire` 18 bytes).
    prefix instead of the recorded one and leaked the netns. Names now come from the record.
 9. B's plan step tried to mkdir the session dir as the user under root-owned `/run/seethis`:
    targets now declare `provider_dirs`, which the mover skips.
+10. chrome-a0: a Chrome restore failed because prepare_restore wiped the session dir, removing the
+    directory of Chrome's SingletonSocket under TMPDIR. pre_dump now records the run dir's
+    directory skeleton in the target meta; B recreates it and never deletes run/. core-98 also
+    moved B's carry and plan-dir creation after prepare_restore.
+11. The laptop went offline (04:0x, LAN and Tailscale) during the laptop-origin round trip. Its
+    first leg had landed: the session typed into on the laptop runs on archserver with its state,
+    DNS and HTTP working. The way back was rolled back by the mover.
+12. Audio: pulseaudio from the Arch package in user space failed first on its own module
+    libraries (`libprotocol-native.so` lives in the modules dir: added to LD_LIBRARY_PATH).
+    `set-default-sink` in the startup script fails because the tunnel sink appears only once
+    connected; `module-switch-on-connect` handles that, so the line was dropped.
