@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import shutil
 import subprocess
 import sys
@@ -125,7 +126,8 @@ def restore(spec: dict) -> dict:
         r = subprocess.run(cmd, capture_output=True, text=True, env=env)
     if r.returncode:
         return {"ok": False, "error": f"criu restore failed ({r.returncode}): {r.stderr.strip()[-300:]}\n{log_errors(log)}"}
-    pid = host_pid or int(open(pidfile).read().strip())
+    # in a pid ns the pidfile holds the ns pid, which names another process on the host: never use it
+    pid = host_pid if spec.get("pidns", True) else int(open(pidfile).read().strip())
     out = {"ok": True, "pid": pid, "criu_s": round(time.time() - t0, 3), "binds": nb, "overlays": no}
     if host_pid:
         out["pidns"] = True
@@ -210,24 +212,35 @@ def restore_in_new_pidns(cmd: list[str], env: dict, pidfile: str, adopt_tty: str
         return rc or 95, err, None
     ns_pid = int(open(pidfile).read().strip())
     host = None
-    for _ in range(50):  # the restored root is reparented to the init once criu exits
+    def hread(path: str) -> str:
         try:
-            with open(f"{init}/task/{init}/children", opener=lambda p, f: os.open(p, f, dir_fd=hostproc)) as fh:
-                kids = [int(x) for x in fh.read().split()]
+            with open(path, opener=lambda p, f: os.open(p, f, dir_fd=hostproc)) as fh:
+                return fh.read()
         except OSError:
-            kids = []
-        for k in kids:
-            try:
-                with open(f"{k}/status", opener=lambda p, f: os.open(p, f, dir_fd=hostproc)) as fh:
-                    st = fh.read()
-            except OSError:
+            return ""
+
+    # Search every descendant of the ns init, not only its children: a shell job is restored under the
+    # pty holder (init -> holder -> program). Missing that once returned the ns pid, a different process
+    # on the host, and the handover then stopped/continued that stranger (ttyjob, VM batch 2).
+    for _ in range(100):
+        todo, seen = [init], set()
+        while todo and not host:
+            p = todo.pop()
+            if p in seen:
                 continue
-            nsp = next((l.split()[1:] for l in st.splitlines() if l.startswith("NSpid:")), [])
-            if nsp and int(nsp[-1]) == ns_pid:
-                host = k
+            seen.add(p)
+            todo += [int(x) for x in hread(f"{p}/task/{p}/children").split()]
+            if p != init:
+                nsp = next((l.split()[1:] for l in hread(f"{p}/status").splitlines() if l.startswith("NSpid:")), [])
+                if len(nsp) >= 2 and int(nsp[-1]) == ns_pid:
+                    host = p
         if host:
             break
         time.sleep(0.02)
+    if not host:
+        os.close(hostproc)
+        os.kill(init, signal.SIGKILL)  # ends the whole pid ns: a copy we cannot name must not stay behind
+        return 93, f"restored, but its root (ns pid {ns_pid}) was not found under the pid ns init {init}", None
     os.close(hostproc)
     return 0, "", host
 
@@ -252,6 +265,13 @@ def restore_onto_new_pty(cmd: list[str], env: dict, sock: str, uid: int, gid: in
             os.setsid()
             master, slave = os.openpty()
             fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+            # Subreaper, so the job reparents to us (same session) when criu exits, not to the pid ns init
+            # (outside the session). Otherwise its process group is orphaned while it is stopped (restored
+            # --leave-stopped until A commits), and the kernel kills it with SIGHUP (POSIX orphaned
+            # process group rule; criu warns "Stopped and detached shell job will get SIGHUP from OS").
+            # The flag survives the exec into the holder below.
+            import ctypes
+            ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0)  # PR_SET_CHILD_SUBREAPER
             p = subprocess.run([*cmd, "--shell-job"] if "--shell-job" not in cmd else cmd,
                                stdin=slave, stdout=slave, stderr=subprocess.PIPE, env=env, text=True)
             os.write(wfd, f"{p.returncode}\n{p.stderr[-300:]}".encode())

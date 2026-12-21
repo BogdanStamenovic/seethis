@@ -96,7 +96,25 @@ def tree(root: int) -> list[int]:
     return out
 
 
-def _signal(root: int, sig: int) -> None:
+def _under(pid: int, init: int | None) -> bool:
+    """pid descends from the move's pid ns init (no init recorded: the old non-pid-ns restore, trust it)."""
+    if not init:
+        return True
+    p = pid
+    for _ in range(64):
+        if p == init:
+            return True
+        if p <= 1:
+            return False
+        p = proc.ppid(p)
+    return False
+
+
+def _signal(root: int, sig: int, init: int | None = None) -> None:
+    if not _under(root, init):
+        # never signal a stranger: a wrong pid once named an unrelated process on B (ttyjob, VM batch 2)
+        log(f"not signalling {root}: it is not under this move's pid ns init {init}")
+        return
     pids = tree(root)
     for p in (pids if sig != signal.SIGCONT else reversed(pids)):
         try:
@@ -126,8 +144,8 @@ def b_restored(mid: str, rec: dict) -> bool:
         return True
 
 
-def pause(root: int) -> None:
-    _signal(root, signal.SIGSTOP)
+def pause(root: int, init: int | None = None) -> None:
+    _signal(root, signal.SIGSTOP, init)
 
 
 def b_link_lost(mid: str, why: str = "") -> str:
@@ -136,7 +154,7 @@ def b_link_lost(mid: str, why: str = "") -> str:
     with locked(mid):
         rec = read(mid)
         if rec and rec.get("state") == "awaiting":
-            _signal(rec["pid"], signal.SIGSTOP)
+            _signal(rec["pid"], signal.SIGSTOP, rec.get("init"))
             rec["state"] = "pending"
             write(mid, rec)
             log(f"{why or 'link to A lost before its decision'}: copy {rec['pid']} kept stopped; "
@@ -156,7 +174,7 @@ def b_resolve(mid: str, decision: str) -> dict:
         st = rec.get("state")
         if st in ("awaiting", "pending"):
             if decision == "commit":
-                _signal(rec["pid"], signal.SIGCONT)  # the copy is stopped while undecided
+                _signal(rec["pid"], signal.SIGCONT, rec.get("init"))  # the copy is stopped while undecided
                 rec["state"] = "committed"
             else:
                 kill_copy(rec)
