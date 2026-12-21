@@ -304,7 +304,7 @@ def session_post_commit(meta: dict, pid: int) -> dict:
     time.sleep(2)
     rep = _in_netns(nsp, "verify", st, timeout=120)
     try:
-        arg = json.dumps({"netns": nsp, "log": os.path.join(meta["run_dir"], "chrome-watch.log"), **st})
+        arg = json.dumps({"netns": nsp, "log": os.path.join(meta["run_dir"], "chrome-watch.log"), "pid": pid, **st})
         subprocess.Popen([sys.executable, "-I", HERE, "_watch", arg], stdin=subprocess.DEVNULL,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     except Exception:  # noqa: BLE001
@@ -317,9 +317,14 @@ def _watch(arg: dict) -> None:
     with open(arg["log"], "a") as f:
         for at in (10, 20):
             time.sleep(max(0, at - (time.time() - t0)))
+            # anything entered into the session's netns keeps it "in use" for the helper's reaper and for gc:
+            # never enter one whose tree has ended (stopped by the user or a test, session-9d 2026-12-21)
+            if arg.get("pid") and not os.path.exists(f"/proc/{arg['pid']}"):
+                f.write(json.dumps({"t": time.time(), "after_s": at, "skipped": "session ended"}) + "\n")
+                return
             try:
                 rep = _in_netns(arg["netns"], "verify", {"state": arg["state"], "frozen_at": arg.get("frozen_at"), "media": True},
-                                timeout=120)
+                                timeout=45)
             except Exception as e:  # noqa: BLE001
                 rep = {"error": str(e)[:200]}
             f.write(json.dumps({"t": time.time(), "after_s": at, **rep}) + "\n")
