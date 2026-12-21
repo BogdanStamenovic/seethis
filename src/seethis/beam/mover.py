@@ -281,8 +281,8 @@ def serve(link: Link) -> int:
                             os.makedirs(d, exist_ok=True)
                         elif not os.path.isdir(d):
                             pass
-                    except OSError as e:
-                        problems.append(f"cannot create {d}: {e.strerror}")
+                    except OSError:
+                        pass  # created as root (owned by the user) right before criu restore
                 differ = staging.compare(msg["hashes"])
                 need = [p for p in differ if not staging.cas_has(msg["hashes"][p])]
                 for p in differ:
