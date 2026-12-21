@@ -424,8 +424,13 @@ def carry_in(stage: str, mid: str, carry_dirs: list[str] = ()) -> list[str]:
         src = os.path.join(stage, "carrydir") + d
         if not os.path.isdir(src):
             continue
-        if os.path.lexists(d):
-            os.replace(d, f"{d}.seethis-bak-{mid}")
+        bak = f"{d}.seethis-bak-{mid}"
+        if os.path.lexists(bak) and os.path.lexists(d):
+            # an earlier attempt of this move already set B's copy aside as bak; what is at d now is our own
+            # carried copy from that failed attempt (chrome-a0: retries died with Directory not empty)
+            shutil.rmtree(d) if os.path.isdir(d) and not os.path.islink(d) else os.unlink(d)
+        elif os.path.lexists(d):
+            os.replace(d, bak)
         os.makedirs(os.path.dirname(d), exist_ok=True)
         shutil.move(src, d)
         out.append(d + "/")
@@ -433,7 +438,9 @@ def carry_in(stage: str, mid: str, carry_dirs: list[str] = ()) -> list[str]:
         for f in files:
             src = os.path.join(d, f)
             dst = src[len(base):]
-            if os.path.exists(dst) and staging.sha256(dst) != staging.sha256(src):
+            # (never over an existing bak: that is B's original, set aside by an earlier attempt of this move)
+            if os.path.exists(dst) and not os.path.lexists(f"{dst}.seethis-bak-{mid}") \
+                    and staging.sha256(dst) != staging.sha256(src):
                 os.replace(dst, f"{dst}.seethis-bak-{mid}")
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             shutil.copy2(src, dst)
