@@ -36,6 +36,7 @@ check() {
 }
 case "${1:-}" in
   park|hibernate|resume|status|forget|--json) exec python3 "$ROOT/src/seethis/hib.py" "$@" ;;
+  run|view|sessions|exec|stop|logs) exec python3 "$ROOT/src/seethis/session.py" "$@" ;;
   send|receive|list|term|gc)
     PY=$ROOT/.venv/bin/python; [ -x "$PY" ] || { echo "seethis: $ROOT/.venv is missing (run: ownbox update seethis)" >&2; exit 1; }
     PYTHONPATH=$ROOT/src exec "$PY" -m seethis.beam.cli "$@" ;;
