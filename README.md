@@ -342,6 +342,7 @@ Sessions:
 - Apps in a session get no portals, no accessibility bus and no D-Bus activation: a file chooser falls back to GTK's own, and screen readers do not see session apps.
 - The window that opens on B was tested on a use-computer virtual desktop, not on a real GNOME login; there it may open behind the focused window.
 - Audio is opt-in (`--audio`) and comes back 2-4.2 s after a move (2.0-2.3 s archserver <-> laptop, 2 runs; only into a null sink, never a real speaker).
+- A program reading `CLOCK_MONOTONIC_RAW` sees it step after a move to another machine (2.39 s archserver <-> laptop, 2026-12-21). The time namespace does offset RAW (checked: `unshare --time --monotonic 1000` moves both MONOTONIC and RAW by 1000 s), but the offset is computed from MONOTONIC, which NTP slews and RAW does not, so RAW lands off by the difference in how far the two clocks have drifted apart on each machine (MONOTONIC - RAW: +1.59 s on archserver after 5 days up, -0.80 s on the laptop after 1.9 days). That difference grows with uptime. MONOTONIC and BOOTTIME continue without a step.
 - A GUI session started on a machine that has `/dev/udmabuf` (a laptop with a local login gives the user access to it) restores only on a machine that has that node too: it is masked with /dev/null in the session, and the restore binds over it again. Chrome plays to a null sink unless started with `seethis chrome --audio`, untested across a move.
 
 Machines and setup:
