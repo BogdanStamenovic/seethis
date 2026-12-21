@@ -74,7 +74,7 @@ prepare() {
   # The real fix (sessions in their own pid namespace) belongs to the session runtime.
   # the /home/bodas overlay shows the dir as 0755 where the host has 0700; CRIU checks a cwd's mode on
   # restore ("File home/bodas has bad mode 040700 (expect 040755)"), so match the host
-  vssh "sudo -n chmod $(stat -c %a $HOME) $HOME"
+  vssh "sudo -n chown $(stat -c %u:%g $HOME) $HOME && sudo -n chmod $(stat -c %a $HOME) $HOME"
   vssh 'sudo -n sysctl -qw kernel.pid_max=4194304
     [ $(cat /proc/sys/kernel/ns_last_pid) -lt 3000000 ] && echo 3000000 | sudo -n tee /proc/sys/kernel/ns_last_pid >/dev/null
     sudo -n mkdir -p /run/seethis && sudo -n chmod 755 /run/seethis
