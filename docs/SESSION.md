@@ -1,0 +1,153 @@
+# seethis sessions: movable process trees with their own display and network
+
+A session is one process tree started with `seethis run`, built so that CRIU can dump it on one
+machine and restore it on another with nothing left behind: its own network namespace (with
+real internet), its own IPC namespace, and for GUI apps its own X server inside the tree.
+`seethis send HOST` moves it (beam-core); this document covers the session runtime
+(`src/seethis/session.py`, `src/seethis/viewer.py`).
+
+## Commands
+
+| command | what |
+|---|---|
+| `seethis run [--gui] [--name N] [--geometry WxH] [--dbus] [--env K=V] [--view] -- CMD...` | start CMD in a new session; prints its id, address, VNC address |
+| `seethis sessions [--json]` | live sessions on this machine |
+| `seethis view [ID] [--print] [--shot PNG]` | open vncviewer on a GUI session; `--print` the VNC address; `--shot` a screenshot over VNC |
+| `seethis exec ID -- CMD...` | start another process *inside* a running session (forked by its supervisor) |
+| `seethis logs [ID]` | the last 256 KiB of stdout/stderr of the session's processes |
+| `seethis stop [ID]` | stop the session (SIGTERM, then SIGKILL, to the whole tree) |
+
+ID is the session id, its name, or its root pid; it may be omitted when exactly one session
+runs. Python API for adapters: `seethis.session.start(cmd, gui=, name=, env=, geometry=, dbus=)`
+returns the record (`id`, `ns_ip`, `display`, `pid`, `run_dir`, `vnc`), `exec_in(ref, argv)`,
+`stop(ref)`, `logs(ref)`. `seethis.viewer.RFB` is a stdlib VNC client (screenshot, keys, clicks).
+
+Needs passwordless `sudo -n` (netns, iptables, starting the tree), TigerVNC (`Xvnc`,
+`vncviewer`) for `--gui`, and iproute2/iptables/util-linux.
+
+## How it works
+
+```
+host netns                           | session netns  st-ID (10.97.x.y/30)
+ veth stID 10.97.x.(y-1) <-----------+--> eth0 10.97.x.y, default route via the host side
+ iptables: SEETHIS chain in FORWARD,  |   lo, 127.0.0.53:53 <- DNS helper socket (host process)
+   MASQUERADE for 10.97/16           |
+ DNS helper (root, not in the tree)  |   supervisor (python, child subreaper, user)
+   forwards to /etc/resolv.conf      |    +- Xvnc :D  (abstract X socket, VNC on 10.97.x.y:5900)
+                                     |    +- CMD (DISPLAY=:D, own IPC ns, software GL)
+                                     |    +- anything `seethis exec` adds
+```
+
+| piece | why it is that way |
+|---|---|
+| child subreaper supervisor at the root | double-forking helpers (Chrome's crashpad) reparent into the tree instead of escaping it |
+| own netns, per-session /30 kept on B | UDP/QUIC sockets bound to the session address restore on B; the address does not collide with either machine's LAN |
+| NAT on the host, recreated on B | real internet from inside; established TCP to the outside is closed on restore (`--tcp-close`), apps reconnect |
+| DNS helper bound *inside* the netns at 127.0.0.53 | `/etc/resolv.conf` says 127.0.0.53 (systemd-resolved), unreachable from a fresh netns. The helper is a host process whose socket lives in the netns, so it is not in the dump; B starts its own |
+| own IPC ns (`unshare --ipc`) | MIT-SHM segments between Xvnc and its clients are dumpable only inside an IPC ns of the tree |
+| Xvnc in the tree, `-nolisten unix`, abstract socket only | abstract unix sockets are per netns, so display numbers never collide, and there is no file in /tmp/.X11-unix to clash on B |
+| `-rendernode /nonexistent` + Mesa env | Xvnc otherwise opens /dev/dri/renderD128 twice (DRI3, and GLX via libEGL_nvidia); a GPU fd cannot be dumped. Apps get llvmpipe: `LIBGL_ALWAYS_SOFTWARE=1`, `__GLX_VENDOR_LIBRARY_NAME=mesa`, `__EGL_VENDOR_LIBRARY_FILENAMES=50_mesa.json`, Vulkan pinned to lavapipe or nothing |
+| no host D-Bus, private `XDG_RUNTIME_DIR` and `TMPDIR` | logind inhibitors, the session bus, PipeWire and Wayland sockets are all outside the tree; an app holding one cannot be dumped. `--dbus` runs a private dbus-daemon in the tree on an abstract address |
+| output to the supervisor's memory ring, no log file | an open log file would have to exist on B with the same size; nothing is open on disk in the tree |
+| control socket `RUN_DIR/ctl`, one request per connection | a client connected at dump time would be an external unix peer, which CRIU refuses |
+| VNC viewer outside the tree | the viewer is cut at the dump (A's viewer is closed by `pre_dump`), B opens its own on its desktop (`post_restore` finds gnome-shell's DISPLAY/XAUTHORITY) |
+| `nsenter`, never `ip netns exec`, to start the tree | `ip netns exec` creates a mount namespace, and CRIU then fails on unrelated host mounts |
+
+Records live in `/run/seethis/sessions/ID/meta.json` (tmpfs: sessions do not survive a reboot
+anyway). The helper removes the netns, veth and record once no process has lived in the netns for
+10 s, except while a move is in flight (`moving` marker, at most 10 min, so a failed move can
+restore locally into the same plumbing).
+
+### Provider contract (for `seethis send`)
+
+`SessionProvider` in `session.py`: `discover()` lists live sessions (not movable if a GPU fd is
+open in the tree, with the fd named). Target meta carries `pids` (the whole tree), `netns_path`
+(the mover runs criu dump inside it, so the netns is not dumped, and restores into B's), and
+`provider_dirs` (made by `prepare_restore` as root; the mover must not mkdir them).
+Dump args: `--tcp-established --file-locks --ghost-limit 64M --skip-in-flight`; restore args:
+`--tcp-close --file-locks`. `prepare_restore` on B recreates the same netns name, address, NAT,
+DNS helper and run dir and returns `{"netns": ..., "hide": ["/dev/dri"]}`; `post_restore`
+records the pid and opens a viewer; `post_send` on A removes A's plumbing at once; `abort` and
+`failed_restore` undo the in-flight state.
+
+## Measured (2026-12-21, archserver <-> laptop `arch` over the LAN)
+
+Test: `tests/session/send_roundtrip.py`. One GUI session runs `tkstate.py` (a tk window: a
+random token, a random bar chart, a counter ticking every 100 ms, a text entry typed into over
+VNC) and `netapp.py` added with `seethis exec` (a UDP socket bound at start, a *connected* UDP
+socket sending DNS queries to 1.1.1.1 every 0.5 s, a keep-alive HTTP connection to example.com).
+It goes A -> B -> A through `seethis send`; on each machine a program checks: the token, bar
+values, pid and typed text are equal; the counter kept going; a screenshot taken over VNC is
+byte-identical below the ticking label (1.76 MB compared); typing still works; the net app's
+sockets have the same local addresses and the connected UDP socket keeps getting answers; TCP
+reconnected (connect count +1) and HTTP works again.
+
+| run | direction | checks | dump | image on the wire | transfer | freeze -> running |
+|---|---|---|---|---|---|---|
+| 1 | archserver -> laptop | 14/14 | 0.073 s | 6.5 MB (zstd) | 0.30 s | 1.10 s |
+| 1 | laptop -> archserver | 16/16 + cleanup | 0.089 s | 6.5 MB | 0.98 s | 1.43 s |
+
+Earlier runs on the way (same app, without the network part):
+
+| what | dump | image | restore | freeze -> app answering |
+|---|---|---|---|---|
+| local rehearsal, netns deleted and recreated from meta (2 runs) | 0.08-0.14 s | 37-39 MB raw | 0.04 s | 0.68-0.70 s |
+| archserver -> laptop, own stand-in mover (`move_remote.py`) | 0.55 s | 38.5 MB raw, 5.3 MB zstd | 0.13 s | 2.65 s (two clocks) |
+| archserver -> laptop, `seethis send` | 0.31 s | 40.8 MB raw, 5.2 MB wire | 0.05 s criu | 1.34 s |
+| laptop -> archserver, `seethis send` | 0.07 s | 5.3 MB wire | | 1.08 s |
+
+Pre-staging (before the freeze): of 115 mapped files, 38 differ between the machines (glibc
+family, Mesa, fonts, tk): 248 MB raw, 82.5 MB on the wire, 3.2 s the first time; B caches them by
+hash, so later moves send none (`prestage_wire` 18 bytes).
+
+## Limitations
+
+- **No sandbox for Chrome, no GPU.** Rendering is llvmpipe (software GL). Games that need a real
+  GPU run slowly or not at all. A session with a GPU fd open is listed as not movable.
+- **TCP to the outside is closed on every move**, and so is TCP over the session's own `lo`
+  (CRIU's `--tcp-close` cannot pick connections). Apps must reconnect. UDP sockets survive.
+- **Audio: none.** Apps get a null sink (`PULSE_SERVER=unix:/nonexistent`,
+  `SDL_AUDIODRIVER=dummy`, `ALSOFT_DRIVERS=null`). An audio path that survives a move was not
+  attempted yet.
+- **VNC has no password.** It listens only on the session address, which is routable only from
+  the host itself (new forwarded connections into 10.97/16 are not accepted), but any local user
+  of the host can connect. From another machine: `ssh -L 5900:NS_IP:5900 HOST`.
+- **Sessions can reach the host** on its veth address (10.97.x.(y-1)), so services listening on
+  0.0.0.0 there are visible to the session. Sessions cannot reach each other.
+- **Address clash:** the /30 is random among 16382; if B already uses the same one, the move is
+  refused (no renumbering).
+- **No private /tmp and /dev/dri is not hidden while running on A** (only during B's restore).
+  A private mount namespace would make CRIU recreate every host mount on B; software GL is
+  forced by environment instead, and the dump refuses a tree with a GPU fd.
+- `seethis run` without `--gui` gives the command no terminal (stdin is /dev/null, output goes to
+  `seethis logs`). For an interactive terminal use `seethis term` (beam-core), or `--gui` with a
+  terminal emulator.
+- `nss-resolve` (glibc `getaddrinfo`) talks to systemd-resolved over a host unix socket for the
+  short time of a lookup; a dump during that moment would fail. Retrying the move works.
+- Needs root for the plumbing (`sudo -n`); the tree itself runs as the user.
+
+## Log of what was tried, in order
+
+1. TigerVNC first extracted from the Arch package into user space; dropped when Bogdan approved the
+   system install.
+2. Xvnc `-nolock` is ignored: it still writes `/tmp/.X0-lock`. Two sessions on `:0` would clash at
+   start, so each gets display `100+k` from its address slot. `-nolisten unix` works: only the
+   abstract socket `@/tmp/.X11-unix/XD` exists, and it is per netns.
+3. Xvnc held `/dev/dri/renderD128` even with `-extension GLX`; `-rendernode /nonexistent` removes
+   it and GLX still works (software). games-a7 found the second opener (GLX via libEGL_nvidia),
+   closed by the Mesa EGL vendor variable.
+4. First `seethis run` died at once: the command path was relative and the tree's cwd was `$HOME`.
+   The caller's cwd is now kept (it must exist on B too).
+5. Local rehearsal failed one check on 222 screenshot bytes: the blinking text cursor. The test app
+   turns blinking off. Then a sed edit of mine commented out the entry's `pack()`, which showed up
+   as "typing does nothing" until the screenshot was looked at.
+6. Laptop restore failed on files that do not exist on B at all (a font, a differently versioned
+   Mesa library): the stand-in mover laid A's copies over their directories with a read-only
+   overlay. beam-core's mover does the same.
+7. `seethis send` refused the session: beam-core's tree inspector treats an own netns, and a
+   socket bound to an address only A has, as blockers. Patched to compare with the session root's
+   netns and read its socket tables there (core-98 took it, and added unix sockets via nsenter).
+8. Laptop -> archserver was refused "address in use": teardown on A had used the caller's netns
+   prefix instead of the recorded one and leaked the netns. Names now come from the record.
+9. B's plan step tried to mkdir the session dir as the user under root-owned `/run/seethis`:
+   targets now declare `provider_dirs`, which the mover skips.

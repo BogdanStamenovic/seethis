@@ -1,0 +1,57 @@
+# beam-core: working notes (2026-12-21)
+
+What beam-core is: `seethis send / receive / list / term`, the transport, the staging of differing files,
+the generic CRIU mover with rollback, and the `tree` and `term` providers. Design: `docs/BEAM.md`.
+Code: `src/seethis/beam/`, `src/seethis/term.py`. Test: `tests/beam/e2e.py`.
+
+## How a move works
+
+1. A: `ssh HOST sh -c '<find seethis> receive --stdio'` (seethis on PATH, then the ownbox dir, or
+   `SEETHIS_REMOTE`). First line: JSON hello with a fresh 32-byte key. B answers with a TCP port and
+   the address A reached it at (`SSH_CONNECTION`). A connects; if it cannot within 4 s, both sides run
+   the same encrypted link over the ssh pipes instead (`SEETHIS_FORCE_TUNNEL=1` forces it, for tests).
+2. Link: frames of ChaCha20-Poly1305(type + payload), nonce = direction tag + counter (never sent).
+   Directories stream as tar -> zstd (stdlib `compression.zstd`, Python 3.14) -> 256 KiB frames; the
+   receiver acks with byte counts after extracting. Loopback: 25 MB in 0.07 s.
+3. A: provider `pre_dump` -> `proc.inspect` (blockers) -> sha256 of exe + mapped files + read-only open
+   files (cached by size/mtime/inode/dev) -> plan to B. B answers which differ and which of those are
+   already in its store `/dev/shm/seethis-cas/<sha256>`; checks pids/tids free, uid equal, sudo, and
+   creates missing dirs (cwds, unix socket dirs, carried files' dirs, minus `provider_dirs`).
+4. Pre-stage the missing ones (before the freeze).
+5. Freeze: `criu dump --leave-stopped --skip-in-flight` (+ provider args). Stream image + files open
+   for writing + `carry_dirs`. B: carried files go to their real paths (B's differing copy kept as
+   `NAME.seethis-bak-ID`), `prepare_restore`, then `rootops restore`: private mount ns, A's differing
+   files bind-mounted from the store (overlay on the nearest existing dir where B has no such file),
+   tmpfs over `hide` paths, private devpts if the tree has ptys, optional netns, `criu restore -d` in a
+   `systemd-run --scope` unit `seethis-KIND-ID`. Then `post_restore`, `verify_restore`.
+6. B ok -> A kills its stopped copy, drops CRIU's nft lock table, `post_send`. B not ok -> A thaws its
+   intact stopped tree (unlocking the network first if it had TCP), and retries with a fresh dump, up
+   to 3 freezes (`SEETHIS_ATTEMPTS`). If the stopped tree is gone, it restores locally from the image.
+
+## Log, in order (dead ends included)
+
+1. Contract first (target.py, providers.py), pushed 1691f07 within the first ~20 min.
+2. Python 3.14 venv at repo root (`.venv`): stdlib zstd, `cryptography`. The spike venv is 3.13.
+3. First move, counter archserver -> laptop: worked first try. freeze -> running 0.385 s.
+4. **Reverse move failed**: `Can't dump ghost file /usr/lib/locale/locale-archive`. The restored
+   process lived in a mount ns with A's libraries bind-mounted from the stage dir, and the stage dir had
+   been deleted after restore, so the bind sources were unlinked = ghost files. Fix: B keeps staged
+   files in a content-addressed store and binds from there. Side effect: repeat moves send nothing.
+   This failure also exercised the rollback for real: dump failed on the laptop, counter thawed there.
+5. Re-dumping a restored tree: read its files through `/proc/ROOT/root` and dump with
+   `nsenter --mount=/proc/ROOT/ns/mnt` when its mount ns differs from ours. Counter and term both
+   went A -> B -> A after that.
+6. `SEETHIS_REMOTE='$HOME/...'` was shell-quoted and never expanded on B, so B ran the old ownbox
+   seethis (exit 2 = usage). Now double-quoted.
+7. Picker listed other agents' postgres, vite and adb as movable trees. Default list now shows trees
+   only when near the caller (cwd under the caller's cwd, or same tty). A QUERY or `--all` searches all.
+8. Session targets were refused ("own net namespace") - took session-9d's inspect patch (own netns is
+   expected when meta has netns_path) and added unix sockets listed inside that netns.
+9. e2e first run: every laptop -> archserver send failed, a harness bug (`VAR=x cd dir && cmd` sets
+   VAR only for cd). The mover itself was fine.
+10. Retry + verify hook + carry_dirs + `--skip-in-flight` from chrome-a0's Chrome findings (an fd in
+    flight in a unix socket queue makes a given image unrestorable; a fresh dump fixes it).
+
+## Measured
+
+See the table at the end (filled from `tests/beam/e2e.py` runs).
