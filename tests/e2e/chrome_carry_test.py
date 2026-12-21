@@ -41,15 +41,16 @@ class Pipe:
                 assert k == "json", k
                 return json.loads(v)
 
-            def send_dir(self, path):
+            def send_dir(self, entries):  # same shape as core's Link.send_dir
                 buf = io.BytesIO()
                 with tarfile.open(fileobj=buf, mode="w") as t:
-                    t.add(path, arcname=".")
+                    for src, arc in entries:
+                        t.add(src, arcname=arc)
                 from compression import zstd
                 z = zstd.compress(buf.getvalue(), level=3)
                 pipe.bytes += len(z)
                 pipe.q[out].put(("dir", z))
-                return len(z)
+                return {"raw": len(buf.getvalue()), "wire": len(z)}
 
             def recv_dir(self, path):
                 k, z = pipe.q[inn].get(timeout=300)
@@ -57,12 +58,12 @@ class Pipe:
                 from compression import zstd
                 with tarfile.open(fileobj=io.BytesIO(zstd.decompress(z))) as t:
                     t.extractall(path, filter="fully_trusted")
-                return len(z)
+                return {"wire": len(z)}
         return End()
 
 
-def keyring_up(root):
-    home = os.path.join(root, "home")
+def keyring_up(root, name="home"):
+    home = os.path.join(root, name)
     os.makedirs(home, exist_ok=True)
     env = {"HOME": home, "XDG_DATA_HOME": os.path.join(home, ".local/share"), "XDG_RUNTIME_DIR": os.path.join(root, "xdg"),
            "PATH": "/usr/bin:/bin"}
@@ -128,6 +129,18 @@ def main():
         rep["discover"] = {"id": tg.id, "detail": tg.detail, "port": tg.meta["port"], "store": tg.meta["store"]}
         pipe = Pipe()
         os.environ["SEETHIS_CARRY_TARGET"] = a.target
+        if a.target == "desktop":
+            # B: its own test keyring that already holds a DIFFERENT Chrome secret, and its own display
+            envb, kb = keyring_up(root, "homeB")
+            procs += kb
+            chrome.keyring_store(os.urandom(12).hex().encode(), envb["DBUS_SESSION_BUS_ADDRESS"])
+            xb = subprocess.Popen(["Xvnc", f":{DISP + 1}", "-geometry", "1280x800", "-depth", "24", "-SecurityTypes", "None",
+                                   "-rfbport", "-1", "-rfbunixpath", os.path.join(root, "vncB"), "-nolisten", "tcp"],
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            procs.append(xb.pid)
+            time.sleep(1.5)
+            os.environ.update(SEETHIS_CARRY_DBUS=envb["DBUS_SESSION_BUS_ADDRESS"], DISPLAY=f":{DISP + 1}")
+            os.environ.pop("WAYLAND_DISPLAY", None)
         out = {}
 
         def recv():
@@ -148,6 +161,8 @@ def main():
         rep["wall_s"] = round(time.time() - t0, 2)
         rep["a"], rep["b"] = out.get("a"), out.get("b")
         res = getattr(prov, "last", None) or {}
+        if res.get("pid"):
+            procs.append(res["pid"])
         rep["result"] = {k: res.get(k) for k in ("key", "stats", "udd", "session", "applied")}
         rep["wire_bytes"] = pipe.bytes
         # v11 on A's copy? check the carried profile on B (same bytes as A's, before conversion: we look at the result)

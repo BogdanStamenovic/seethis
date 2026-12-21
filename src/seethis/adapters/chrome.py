@@ -229,9 +229,17 @@ def session_verify(meta: dict, pid: int) -> dict:
 
 def _cmdline(pid: int) -> list[str]:
     try:
-        return open(f"/proc/{pid}/cmdline", "rb").read().decode(errors="replace").split("\0")[:-1]
+        raw = open(f"/proc/{pid}/cmdline", "rb").read().decode(errors="replace")
     except OSError:
         return []
+    argv = raw.split("\0")
+    if argv and argv[-1] == "":
+        argv.pop()
+    # Chrome's zygotes and helpers rewrite their title into ONE space-joined string (no NULs): split it,
+    # or "--type=zygote" and "--user-data-dir=" hide inside argv[0]
+    if len(argv) == 1 and " --" in argv[0]:
+        argv = argv[0].split(" ")
+    return argv
 
 
 def _flag(argv: list[str], name: str) -> str | None:
@@ -262,6 +270,8 @@ def find_browsers() -> list[dict]:
             continue
         if _automation(pid, argv):
             continue  # a test runner's browser (Playwright, puppeteer, ...): it belongs to that runner
+        if "/.local/state/seethis/chrome/s-" in (_flag(argv, "--user-data-dir") or ""):
+            continue  # Chrome inside a seethis session: the session provider moves it whole
         env = {}
         try:
             for kv in open(f"/proc/{pid}/environ", "rb").read().split(b"\0"):
@@ -479,7 +489,8 @@ class ChromeCarryProvider:
                                "secret": base64.b64encode(secret).decode() if secret else None,
                                "argv": m["argv"], "stats": stats})
             t3 = time.time()
-            stats["wire_bytes"] = channel.send_dir(staged)
+            sd = channel.send_dir([(staged, ".")])  # core's Link: entries in, stats dict out
+            stats["wire_bytes"] = sd["wire"] if isinstance(sd, dict) else sd
             stats["send_s"] = round(time.time() - t3, 3)
             reply = channel.recv_json()
         except Exception:
