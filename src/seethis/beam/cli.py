@@ -120,7 +120,17 @@ def cmd_send(a) -> int:
         ans = input(f"move {t.id} ({t.title[:60]}) to {a.host}? [Y/n] ").strip().lower()
         if ans not in ("", "y", "yes"):
             return 3
+        picked = True  # a person confirmed this exact target
+    # How the target was chosen, for providers that move something only when chosen on purpose
+    # (chrome-carry refuses the everyday browser profile unless "id" or "interactive"): an exact --pick ID,
+    # the fzf picker or the [Y/n] prompt; "index" for --pick N, "query" for a QUERY auto-pick.
+    if a.pick:
+        os.environ["SEETHIS_PICKED"] = "id" if a.pick == t.id else "index"
+    else:
+        os.environ["SEETHIS_PICKED"] = "interactive" if picked else "query"
     prov = providers.get(t.kind)
+    if a.no_view:
+        os.environ["SEETHIS_NO_VIEW"] = "1"  # read by the session provider's pre_dump, carried to B in meta
     if not a.json:
         log(f"moving {t.id} ({t.title[:60]}) to {a.host}")
     out: dict = {"target": t.id, "host": a.host}
@@ -266,6 +276,7 @@ def main(argv=None) -> int:
     s.add_argument("--dry-run", action="store_true")
     s.add_argument("--json", action="store_true")
     s.add_argument("--all", action="store_true", help="also offer trees that cannot move")
+    s.add_argument("--no-view", action="store_true", help="GUI session: do not open a viewer window on HOST")
     l = sub.add_parser("list", help="what is movable here")
     l.add_argument("--json", action="store_true")
     l.add_argument("--all", action="store_true", help="include process trees that cannot move")
