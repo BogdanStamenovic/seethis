@@ -17,6 +17,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 import uuid
 
@@ -172,6 +173,8 @@ def send_criu(link: Link, t: Target, prov, dry_run: bool = False, host: str = ""
         if fault("a-drop-after-restored"):
             link.close()
             raise LinkError("SEETHIS_FAULT=a-drop-after-restored: dropped the link before deciding (test)")
+        if fault("a-stall-after-restored"):
+            time.sleep(8)  # longer than B's shortened wait: B must stop/keep its copy, then take the commit
         handover.a_decide(mid, rec)
         phase = "decided"
         link.send_json({"op": "commit"})
@@ -181,6 +184,7 @@ def send_criu(link: Link, t: Target, prov, dry_run: bool = False, host: str = ""
         ack = link.recv_json()
         if ack.get("state") != "committed":
             raise LinkError(f"B did not confirm the commit: {ack}")
+        st["freeze_to_running_s"] = round(time.time() - st.pop("freeze_t0"), 3)
         phase, frozen = "b-owns", False
         finish_on_a(t, prov, rec, wd)
         try:
@@ -310,7 +314,8 @@ def freeze_and_ship(link: Link, t: Target, info, carry: list[str], img: str, wd:
         e = MoveError(f"restore on B failed: {res.get('error')}")
         e.retryable = True  # type: ignore[attr-defined]
         raise e
-    st["freeze_to_running_s"] = round(time.time() - tf, 3)
+    st["restored_s"] = round(time.time() - tf, 3)  # B has it, stopped; running once A commits
+    st["freeze_t0"] = tf
     return res
 
 
@@ -361,7 +366,8 @@ def serve(link: Link) -> int:
     plan = None
     prov = None
     meta: dict = {}
-    awaiting = None  # move id whose restored copy runs here, A's decision not yet in
+    awaiting = None  # move id whose restored copy waits here (stopped) for A's decision
+    watchdog = None
     try:
         while True:
             msg = link.recv_json()
@@ -414,11 +420,19 @@ def serve(link: Link) -> int:
                 r = restore_here(plan, prov, meta, stage)
                 if r.get("ok"):
                     awaiting = plan["id"]
+                    # bounded wait for A's decision: then the copy stays stopped ("pending") until a
+                    # resolve; a late commit on this link still completes the move
+                    wait = float(os.environ.get("SEETHIS_COMMIT_WAIT", "5" if fault("b-short-commit-wait") else "120"))
+                    watchdog = threading.Timer(wait, handover.b_link_lost, (plan["id"], f"no decision from A within {wait:.0f} s"))
+                    watchdog.daemon = True
+                    watchdog.start()
                     if fault("b-drop-after-restore"):
                         raise LinkError("SEETHIS_FAULT=b-drop-after-restore: restored, dropping the link before replying (test)")
                 link.send_json(r)
             elif op == "commit":
-                b = handover.b_resolve(plan["id"], "commit")
+                if watchdog:
+                    watchdog.cancel()
+                b = b_commit(plan["id"], "commit", prov)
                 awaiting = None
                 if fault("b-drop-before-committed"):
                     raise LinkError("SEETHIS_FAULT=b-drop-before-committed: committed, dropping the link before replying (test)")
@@ -447,14 +461,33 @@ def serve(link: Link) -> int:
         link.send_error(msg)
         return 1
     finally:
+        if watchdog:
+            watchdog.cancel()
         if awaiting:
-            handover.b_link_lost(awaiting)
+            handover.b_link_lost(awaiting, "the link to A ended before its decision")
         if stage:
             shutil.rmtree(stage, ignore_errors=True)
 
 
+def b_commit(mid: str, decision: str, prov=None) -> dict:
+    """Apply A's decision here; after a commit the provider's post_commit runs on the live program."""
+    b = handover.b_resolve(mid, decision)
+    if decision == "commit" and b.get("was") in ("awaiting", "pending"):
+        rec = handover.read(mid) or {}
+        meta = (rec.get("target") or {}).get("meta", {})
+        if prov is None and rec.get("target"):
+            prov = providers.get(rec["target"].get("kind"))
+        hook = getattr(prov, "post_commit", None)
+        if hook:
+            try:
+                hook(meta, rec["pid"])
+            except Exception as e:
+                log(f"post_commit hook failed (the program runs): {e}")
+    return b
+
+
 def b_resolve_cli(mid: str, decision: str) -> int:
-    print(json.dumps(handover.b_resolve(mid, decision)))
+    print(json.dumps(b_commit(mid, decision)))
     return 0
 
 
@@ -465,12 +498,16 @@ def restore_here(plan: dict, prov, meta: dict, stage: str) -> dict:
     try:
         if fault("restore"):  # (pidns: see the plan step)
             raise RuntimeError("SEETHIS_FAULT=restore: failing the restore on purpose (test)")
+        # A provider whose post_restore/verify needs the program live (session viewer, Chrome tab check)
+        # restores running and is paused again right after: a brief window where an aborted move did run.
+        live = bool(meta.get("verify_live") or getattr(prov, "restore_live", False))
         # provider first: it may create (root-owned) dirs that carried files land in
         extra = prov.prepare_restore(meta) or {}
         carried = carry_in(stage, mid, meta.get("carry_dirs", []))
         spec = {"img": os.path.join(stage, "img"), "stage": stage,
                 "files": [[staging.cas_path(plan["hashes"][p]), p] for p in plan.get("differ", [])],
-                "args": list(t.criu_restore_args) + list(extra.get("restore_args", [])),
+                # stopped until A commits: an aborted move then never ran here (no double side effects)
+                "args": list(t.criu_restore_args) + list(extra.get("restore_args", [])) + ([] if live else ["--leave-stopped"]),
                 "env": extra.get("env", {}), "netns": extra.get("netns"), "binds": extra.get("binds", []),
                 "hide": extra.get("hide", []), "ovl": f"/dev/shm/seethis-ovl-{mid}-{uuid.uuid4().hex[:6]}",  # per attempt: a retry must not meet the last one's dirs
                 # again right before criu restore, as root: prepare_restore may have wiped and rebuilt its own
@@ -505,6 +542,9 @@ def restore_here(plan: dict, prov, meta: dict, stage: str) -> dict:
         r["carried"] = carried
         r["restore_total_s"] = round(time.time() - t0, 3)
         r["host"] = os.uname().nodename
+        if live:
+            handover.pause(r["pid"])
+        r["live_window_s"] = round(time.time() - t0, 3) if live else 0
         init = proc.ppid(r["pid"]) if r.get("pidns") else None
         if not handover.b_restored(mid, {"id": mid, "target": plan["target"], "pid": r["pid"], "init": init,
                                          "unit": spec["unit"]}):
