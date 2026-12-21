@@ -191,11 +191,23 @@ def cmd_send(a) -> int:
                     r.link.send_json({"op": "done"})
             out["ok"] = True
         finally:
-            r.close()
+            try:
+                r.close()
+            except Exception as ce:  # the move's outcome is already decided; closing ssh cannot change it
+                out.setdefault("warnings", []).append(f"closing the link: {type(ce).__name__}: {ce}")
     except (MoveError, LinkError, OSError) as e:
         out.update(getattr(e, "stats", {}))
         out["ok"] = False
         out["error"] = str(e)
+    except Exception as e:
+        # any other error still yields one result (--json callers parse it) instead of a bare traceback;
+        # send_criu has already rolled back or, after the commit, turned it into a warning
+        out.update(getattr(e, "stats", {}))
+        out["ok"] = False
+        out["error"] = f"{type(e).__name__}: {e}"
+        if os.environ.get("SEETHIS_DEBUG"):
+            import traceback
+            traceback.print_exc()
     if a.json:
         sys.stdout.flush()
         os.dup2(real_stdout, 1)
