@@ -22,6 +22,9 @@ Done and verified:
 Open:
 - chrome-carry VM->archserver: the guest's test Xvnc never came up (batches 10, 13). Fix 2bce45d (Xvnc
   like a session's, waits for it, quotes its log) is pushed and works on archserver, NOT yet run in the VM.
+- Hook split (main d0b7854): Chrome's tab check now runs on B after the commit, logging to
+  ~/.local/state/seethis/late/<move>.log; it should cut ~2.1 s of frozen time per Chrome move. The e2e rows wait
+  for that log (`chrome_ctl.py settle`, ce7dd3a). Neither has run through a real move yet.
 - Laptop round: never run, `arch` was offline all night. Commands: "Laptop round" below.
 - `seethis chrome --audio`: wired, never tested across a move.
 - s-f92a9d in ~/.local/state/seethis/chrome: an unlisted profile from 06:43, probably mine, left alone.
