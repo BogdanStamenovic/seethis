@@ -21,7 +21,7 @@ REPO = os.path.dirname(os.path.dirname(HERE))
 B = os.environ.get("E2E_B", "seethis-vm")
 B_DIR = os.environ.get("E2E_B_DIR", "$HOME/seethis-dev/beam-core")
 WD = "/dev/shm/bc-ho"
-PAT = f"^/usr/bin/python3 {WD}/counter.py"
+PAT = f"^/usr/bin/python3 {WD}/(counter|tcploop).py"
 
 # fault -> who must own the program afterwards
 CASES = {
@@ -41,6 +41,12 @@ CASES = {
     "b-raise-in-post-commit": "B",            # B's post_commit hook raises: the program runs, move succeeds
     "a-stall-after-restored,b-short-commit-wait": "B",  # B's wait (5 s) runs out: copy kept stopped,
                                                         # then A's late commit (8 s) resumes it
+    # "tcp": the program holds a loopback TCP connection (tcploop.py), so a commit runs CRIU's unlock on
+    # A. Every committed move with TCP failed A's cleanup with KeyError 'unlock' in batch 7; no case
+    # committed one before.
+    "tcp": "B",
+    "tcp,a-raise-after-commit": "B",
+    "tcp,a-drop-after-commit": "B",           # resolved over a new ssh: a_apply's unlock path
     "a-drop-after-commit,resolve-unreachable": "frozen",  # then `seethis resolve` -> B
     "a-drop-after-image,resolve-unreachable": "frozen",   # then `seethis resolve` -> A
 }
@@ -78,8 +84,10 @@ def run(case: str, expect: str) -> dict:
     cleanup()
     locks0 = (locks(None), locks(B))
     sh(f"mkdir -p {WD}", B)
-    sh(f"mkdir -p {WD} && cp {HERE}/counter.py {WD}/ && cd {WD} && "
-       f"setsid -f /usr/bin/python3 {WD}/counter.py {WD}/out.txt </dev/null >/dev/null 2>&1")
+    faults = [f for f in case.split(",") if f not in ("none", "tcp")]
+    prog = f"tcploop.py {WD}/out.txt 47151" if "tcp" in case.split(",") else f"counter.py {WD}/out.txt"
+    sh(f"mkdir -p {WD} && cp {HERE}/{prog.split()[0]} {WD}/ && cd {WD} && "
+       f"setsid -f /usr/bin/python3 {WD}/{prog} </dev/null >/dev/null 2>&1")
     for _ in range(50):
         time.sleep(0.1)
         pid = sh(f"pgrep -of {shlex.quote(PAT)}").stdout.strip()
@@ -87,8 +95,8 @@ def run(case: str, expect: str) -> dict:
             break
     time.sleep(1.2)
     env = f"SEETHIS_REMOTE={B_DIR}/bin/seethis SEETHIS_BEAM_PORTS=47100-47199 SEETHIS_ATTEMPTS=1"
-    if case != "none":
-        env += f" SEETHIS_FAULT={case}"
+    if faults:
+        env += f" SEETHIS_FAULT={','.join(faults)}"
     t0 = time.time()
     r = sh(f"cd {REPO} && {env} bin/seethis send {B} --pick tree:{pid} --yes --json", timeout=300)
     took = round(time.time() - t0, 2)
@@ -128,8 +136,12 @@ def run(case: str, expect: str) -> dict:
     out["lock_rules_added"] = [l1[0] - locks0[0], l1[1] - locks0[1]]  # A, B; another agent's dump can race
     out["no_leaked_locks"] = l1[0] <= locks0[0] and l1[1] <= locks0[1]
     # after the commit nothing may turn the move into a failure (manager-27, batch 5)
-    out["send_ok_ok"] = res.get("ok") is True if case in ("a-raise-after-commit", "b-raise-in-post-commit", "none") else True
-    out["ok"] = bool(out["send_ok_ok"] and out["exactly_one"] and out["owner_ok"] and out["counting"] and out["no_leaked_locks"]
+    out["send_ok_ok"] = (res.get("ok") is True if case.split(",")[-1] in ("a-raise-after-commit", "b-raise-in-post-commit", "none", "tcp")
+                         else True)
+    # a committed move must leave no warning from retiring A's copy (batch 7: KeyError 'unlock')
+    out["warnings"] = [w for w in res.get("warnings") or [] if "SEETHIS_FAULT" not in w]
+    out["clean_retire"] = not out["warnings"]
+    out["ok"] = bool(out["send_ok_ok"] and out["clean_retire"] and out["exactly_one"] and out["owner_ok"] and out["counting"] and out["no_leaked_locks"]
                      and out.get("frozen_ok", True) and out.get("resolve_owner_ok", True))
     return out
 
