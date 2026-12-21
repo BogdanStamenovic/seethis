@@ -918,9 +918,44 @@ def start(cmd: list[str], gui: bool = False, name: str | None = None, env: dict 
     return json.loads(r.stdout)
 
 
+def live_root(m: dict) -> int | None:
+    """Host pid of the session's supervisor (_root), found by the session's netns rather than trusted from
+    meta: a rollback that restores the tree locally (kill + criu restore) gives it new pids, and nothing
+    on that path rewrites meta (session 80c4a3 ran for hours while meta named a dead pid, so stop/find/view
+    said "no live session"). The outermost _root in the netns is it; None if the netns holds none."""
+    if alive(m.get("pid")):
+        return m["pid"]
+    ino = netns_inode(f"/run/netns/{m.get('netns')}") if m.get("netns") else None
+    if not ino:
+        return None
+    roots = {}
+    for p in procs_in_netns(ino):
+        try:
+            argv = open(f"/proc/{p}/cmdline", "rb").read().split(b"\0")
+            with open(f"/proc/{p}/stat") as f:
+                ppid = int(f.read().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError):
+            continue
+        if b"_root" in argv and any(a.endswith(b"session.py") for a in argv) and alive(p):
+            roots[p] = ppid
+    top = [p for p, pp in roots.items() if pp not in roots]
+    return top[0] if len(top) == 1 else None
+
+
+def live_sessions() -> list[dict]:
+    """Records of the sessions running here, each with pid set to where its supervisor is now."""
+    out = []
+    for m in all_meta():
+        pid = live_root(m)
+        if pid:
+            m["pid"] = pid  # a rollback may have moved it; relocate() stores it
+            out.append(m)
+    return out
+
+
 def find(ref: str | None) -> dict:
     """A live session by id, name or pid; the only one if ref is None."""
-    live = [m for m in all_meta() if alive(m.get("pid"))]
+    live = live_sessions()
     if ref is None:
         if len(live) == 1:
             return live[0]
@@ -1046,7 +1081,7 @@ class SessionProvider:
     criu = True
 
     def discover(self) -> list:
-        return [_target(m) for m in all_meta() if alive(m.get("pid"))]
+        return [_target(m) for m in live_sessions()]
 
     def pre_dump(self, t) -> None:
         # a viewer on A would only show "connection closed" once the session is gone
@@ -1120,7 +1155,9 @@ class SessionProvider:
             print(f"seethis: {meta.get('app') or 'app'} after restore: {json.dumps(rep)}", file=sys.stderr)
 
     def abort(self, t) -> None:
-        _priv_or_local("_mark", t.meta["id"], "clear")
+        """A, the move failed and the rollback put the tree back: by thaw (same pids) or by a local criu
+        restore (new pids). Store where the supervisor is now and clear the moving marker."""
+        _priv_or_local("_relocate", t.meta["id"])
 
     def post_send(self, t) -> None:
         """A, after B confirmed: drop A's netns and record now instead of waiting for the helper."""
@@ -1208,6 +1245,20 @@ def priv_restored(meta: dict, pid: int) -> None:
     _mark(meta["id"], "clear")
 
 
+def relocate(sid: str) -> int | None:
+    """Root: point meta at the live supervisor (see live_root) and clear the moving marker."""
+    m = read_meta(sid)
+    if not m:
+        return None
+    pid = live_root(m)
+    if pid and pid != m.get("pid"):
+        m["pid"] = pid
+        m["relocated_at"] = time.time()
+        write_meta(m)
+    _mark(sid, "clear")
+    return pid
+
+
 def _mark(sid: str, how: str) -> None:
     mk = os.path.join(sess_dir(sid), "moving")
     if how == "set":
@@ -1225,7 +1276,7 @@ def _mark(sid: str, how: str) -> None:
                 os.kill(m["helper_pid"], signal.SIGTERM)
             except OSError:
                 pass
-        if m and alive(m.get("pid")):
+        if m and live_root(m):
             return  # still running here: not ours to remove
         teardown(sid)
 
@@ -1299,7 +1350,7 @@ def cli(argv: list[str]) -> int:
                 return 0
             return viewer.view(m)
         if a.verb == "sessions":
-            ms = [m for m in all_meta() if alive(m.get("pid"))]
+            ms = live_sessions()
             if a.json:
                 print(json.dumps(ms))
                 return 0
@@ -1340,6 +1391,8 @@ def main() -> None:
             priv_prepare(json.loads(rest[0]))
         elif op == "_restored":
             priv_restored(json.loads(rest[0]), int(rest[1]))
+        elif op == "_relocate":
+            print(json.dumps({"pid": relocate(rest[0])}))
         elif op == "_mark":
             _mark(rest[0], rest[1])
         elif op == "_teardown":
