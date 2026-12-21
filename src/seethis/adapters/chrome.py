@@ -129,7 +129,7 @@ def _ns_op(op: str, arg: dict) -> dict:
     if op == "snapshot":
         return capture_all(port)
     if op == "verify":
-        return verify_and_repair(port, arg["state"], arg.get("frozen_at"))
+        return verify_and_repair(port, arg["state"], arg.get("frozen_at"), media=arg.get("media", False))
     if op == "full":  # tests: everything compared before/after (cookies, storage, history, page state)
         return cdp.snapshot(port, arg.get("extra"))
     if op == "eval":
@@ -180,7 +180,34 @@ def _alive(port: int, tid: str, secs: float = 6) -> bool:
         return False
 
 
-def verify_and_repair(port: int, state: dict, frozen_at: float | None = None) -> dict:
+MEDIA_JS = r"""(() => [...document.querySelectorAll('video, audio')].map(m => ({t: m.currentTime, paused: m.paused,
+  ready: m.readyState, src: !!(m.currentSrc || m.src), err: !!m.error,
+  ytErr: !!(document.querySelector('.ytp-error') && document.querySelector('.ytp-error').offsetParent)})))()"""
+
+
+def _media_broken(port: int, tab: dict) -> str | None:
+    """A tab whose media was playing at the freeze: is it broken now (not merely buffering)?"""
+    want = [m for m in ((tab.get("page") or {}).get("media") or []) if not m.get("paused")]
+    if not want:
+        return None
+    try:
+        # want_url: a tab the user has navigated since is theirs now, and so is a check that cannot run
+        now = cdp.evaluate(port, tab["id"], MEDIA_JS, tries=4, ws_timeout=8, want_url=tab["url"]) or []
+    except Exception:  # noqa: BLE001
+        return None
+    if not now:
+        return "media element gone"
+    for m in now:
+        if m["err"] or m["ytErr"]:
+            return "player error"
+        if not m["src"] or (m["ready"] == 0 and m["t"] == 0):
+            return "media unloaded"
+    if max(m["t"] for m in now) < min(m["t"] for m in want) - 1:
+        return "media time fell back"
+    return None
+
+
+def verify_and_repair(port: int, state: dict, frozen_at: float | None = None, media: bool = False) -> dict:
     """After a restore: every tab captured before the freeze must answer. A hung tab (seen with a
     playing YouTube video, 1 run in 4) is replaced by a fresh tab on the same URL with the captured
     state re-applied: form fields, scroll, focus, media position (advanced by nothing: the video
@@ -192,7 +219,21 @@ def verify_and_repair(port: int, state: dict, frozen_at: float | None = None) ->
     live = {p["id"]: p for p in cdp.pages(port)}
     for tab in state.get("tabs", []):
         if tab["id"] in live and _alive(port, tab["id"]):
-            rep["ok"].append(tab["url"])
+            bad = _media_broken(port, tab) if media else None
+            if not bad:
+                rep["ok"].append(tab["url"])
+                continue
+            # the page answers but its player gave up (seen: YouTube "Something went wrong" after the restore
+            # reset its media connections, 1 hop in 5): reload in place and put the media back
+            try:
+                ws = cdp.WS(f"ws://127.0.0.1:{port}/devtools/page/{tab['id']}", timeout=10)
+                ws.call("Page.reload", ignoreCache=False)
+                ws.close()
+                time.sleep(1)
+                applied = cdp.apply_tab(port, tab["id"], tab["page"], want_url=tab["url"])
+                rep["repaired"].append({"url": tab["url"], "why": bad, "how": "reload", "applied": applied})
+            except Exception as ex:  # noqa: BLE001
+                rep["lost"].append({"url": tab["url"], "why": bad, "error": str(ex)[:200]})
             continue
         if not tab["url"].startswith(("http:", "https:", "file:")):
             continue
@@ -249,7 +290,7 @@ def session_post_commit(meta: dict, pid: int) -> dict:
     """B, after the commit resumed the tree: verify ran before the pause and the resume, so check every tab
     again ~2 s after the resume (reported in the move's output), then leave a detached watchdog that checks
     at ~10 s and ~20 s and writes RUN_DIR/chrome-watch.log. A dead tab is reopened with its captured state."""
-    st = {"state": meta.get("chrome_state") or {"tabs": []}, "frozen_at": meta.get("chrome_frozen_at")}
+    st = {"state": meta.get("chrome_state") or {"tabs": []}, "frozen_at": meta.get("chrome_frozen_at"), "media": True}
     nsp = f"/run/netns/{meta['netns']}"
     time.sleep(2)
     rep = _in_netns(nsp, "verify", st, timeout=120)
@@ -268,7 +309,8 @@ def _watch(arg: dict) -> None:
         for at in (10, 20):
             time.sleep(max(0, at - (time.time() - t0)))
             try:
-                rep = _in_netns(arg["netns"], "verify", {"state": arg["state"], "frozen_at": arg.get("frozen_at")}, timeout=120)
+                rep = _in_netns(arg["netns"], "verify", {"state": arg["state"], "frozen_at": arg.get("frozen_at"), "media": True},
+                                timeout=120)
             except Exception as e:  # noqa: BLE001
                 rep = {"error": str(e)[:200]}
             f.write(json.dumps({"t": time.time(), "after_s": at, **rep}) + "\n")
@@ -322,6 +364,13 @@ def find_browsers() -> list[dict]:
             continue  # a test runner's browser (Playwright, puppeteer, ...): it belongs to that runner
         if "/.local/state/seethis/chrome/s-" in (_flag(argv, "--user-data-dir") or ""):
             continue  # Chrome inside a seethis session: the session provider moves it whole
+        try:
+            # a Chrome restored into a pid namespace of its own is a moved session (also one chrome-carry put
+            # there, whose profile path is not s-*): its numbers are not ours to signal, its port not ours to reach
+            if os.readlink(f"/proc/{pid}/ns/pid") != os.readlink("/proc/self/ns/pid"):
+                continue
+        except OSError:
+            continue
         env = {}
         try:
             for kv in open(f"/proc/{pid}/environ", "rb").read().split(b"\0"):
