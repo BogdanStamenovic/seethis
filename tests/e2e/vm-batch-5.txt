@@ -1,3 +1,5 @@
-# Batch 5 (main f75e856: c049a57 reverted). Run with: tests/e2e/vm.sh batch tests/e2e/vm-batch-5.txt
+# Batch 5 (main with beam-core b729fc0: failed-restore cleanup + reworked pkeys). Run with: tests/e2e/vm.sh batch tests/e2e/vm-batch-5.txt
 /home/bodas/data/seethis-wt/games :: python3 tests/e2e/run.py --cases game-aliens,rollback-restore-game-aliens --dirs a2v,v2a,a2v2a
-# chrome-a0: lines pending (with and without --no-memory-protection-keys)
+/home/bodas/data/seethis-wt/core :: { .venv/bin/python tests/beam/handover.py; .venv/bin/python tests/beam/e2e.py ttyjob counter tcp-rollback; } > /tmp/claude-1000/bc-batch5.txt 2>&1
+/home/bodas/data/seethis-wt/chrome :: python3 tests/e2e/run.py --cases chrome-session-local,chrome-carry --dirs a2v,v2a --no-write
+/home/bodas/data/seethis-wt/chrome :: E2E_CHROME_JIT=1 python3 tests/e2e/run.py --cases chrome-session-local --dirs a2v,v2a --no-write
