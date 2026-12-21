@@ -138,10 +138,13 @@ batch)
   F=${2:?usage: vm.sh batch FILE}; L=/mnt/offload/bg-e2e-logs/batch-$(date +%m%d-%H%M); mkdir -p $L
   "$0" up || exit 1
   trap '"$0" down --force' EXIT
-  n=0; grep -v '^\s*#' "$F" | grep '::' | while IFS= read -r line; do
-    n=$((n+1)); dir=${line%%::*}; cmd=${line#*::}; dir=$(echo $dir)
-    "$0" sync; echo "[batch $n] $(date +%H:%M:%S) in $dir: $cmd"
-    # stdin from /dev/null: an ssh in a job otherwise eats the rest of the job list (only job 1 ran, 04:44)
+  # the job list is read up front: anything in a job or in `vm.sh sync` that uses ssh would otherwise read
+  # the remaining lines from stdin (only the first job ran, twice, 04:44 and 04:59)
+  mapfile -t JOBS < <(grep -v '^\s*#' "$F" | grep '::')
+  for n in "${!JOBS[@]}"; do
+    line=${JOBS[$n]}; n=$((n+1)); dir=${line%%::*}; cmd=${line#*::}; dir=$(echo $dir)
+    [ -n "${SKIP_JOBS:-}" ] && [[ ",$SKIP_JOBS," == *",$n,"* ]] && { echo "[batch $n] skipped"; continue; }
+    "$0" sync < /dev/null; echo "[batch $n] $(date +%H:%M:%S) in $dir: $cmd"
     ( builtin cd -- "$dir" && timeout 2400 bash -c "$cmd" ) < /dev/null > $L/job-$n.log 2>&1
     echo "[batch $n] exit $? at $(date +%H:%M:%S); log $L/job-$n.log"
   done ;;
