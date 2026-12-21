@@ -289,16 +289,19 @@ def sc_clock() -> bool:
         worst[n] = bad[:3]
     hosts = [r[4] for r in rows]
     runs = [h for i, h in enumerate(hosts) if i == 0 or h != hosts[i - 1]]
-    # MONOTONIC_RAW is not namespaced by the kernel (time_namespaces(7) offsets only MONOTONIC and
-    # BOOTTIME), so a cross-machine move steps it by the uptime difference and nothing on our side can
-    # stop that. It is measured and reported as a known limitation; MONOTONIC and BOOTTIME stay strict.
+    # The time ns offset applies to MONOTONIC and MONOTONIC_RAW alike, but CRIU computes it from
+    # MONOTONIC, which NTP slews and RAW does not. RAW therefore steps by the difference between the two
+    # machines' (MONOTONIC - RAW): measured 2.39 s archserver <-> laptop, growing with NTP correction.
+    # One offset covers both clocks, so making RAW continuous would make MONOTONIC step instead. RAW is
+    # reported as a known limitation; MONOTONIC and BOOTTIME stay strict.
     raw = worst.pop("monotonic_raw")
     ok = bool(r1.get("ok") and r2.get("ok") and runs == [A_HOST, B_HOST, A_HOST] and not any(worst.values()))
     RESULTS.append({"scenario": "clock", "ok": ok, "host_runs": runs, "lines": len(rows), "bad_steps": worst,
                     "known_limitation": {"monotonic_raw": raw}, "b_timens": [x for x in tn_b if x]})
     print(json.dumps(RESULTS[-1]), flush=True)
     if raw:
-        print("KNOWN LIMITATION: CLOCK_MONOTONIC_RAW is not namespaced, it stepped "
+        print("KNOWN LIMITATION: CLOCK_MONOTONIC_RAW stepped (CRIU sets the time ns offset from MONOTONIC, "
+              "which NTP slews and RAW does not; the step is the machines' MONOTONIC-RAW difference) "
               + ", ".join(f"{x['step']:+.3f} s ({x['hosts'][0]} -> {x['hosts'][1]})" for x in raw), flush=True)
     kill_everywhere(pat)
     return ok

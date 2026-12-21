@@ -256,8 +256,12 @@ Earlier VM run (7/7, before the pid ns change) had the same shape: 0.18-0.48 s.
   laptop other targets existed, so fzf opened. Fixed in the test (268befb): a decoy sleep in the
   test's dir keeps the picker open. 2/2 PASS to the laptop after the fix.
 - clock: MONOTONIC and BOOTTIME have no step. MONOTONIC_RAW steps by about the uptime difference:
-  +2.47/-2.27 s from archserver, -2.13/+2.49 s from the laptop. Cause: time namespaces offset only
-  MONOTONIC and BOOTTIME (time_namespaces(7)), so no fix exists on our side.
+  +2.47/-2.27 s from archserver, -2.13/+2.49 s from the laptop. My first explanation ("time
+  namespaces do not cover RAW") was wrong. session-9d measured that `unshare --time --monotonic 1000`
+  shifts both clocks. The real cause is that CRIU computes the one offset from MONOTONIC, which NTP
+  slews, while RAW is not slewed. MONOTONIC-RAW is +1.592 s on archserver and -0.803 s on the laptop,
+  2.395 s apart, which matches the step. The step grows with NTP correction. Making RAW continuous
+  would make MONOTONIC step instead.
 - Decision (manager-27, option 2): e2e.py clock now reports RAW as a KNOWN LIMITATION line with
   the measured step. It still fails if MONOTONIC or BOOTTIME step. Re-run to the laptop: PASS,
   with RAW +2.494/-2.287 s reported.
