@@ -5,6 +5,10 @@ ROOT=$(dirname "$(dirname "$(readlink -f "$0")")"); S=$ROOT/spike
 usage() { cat <<U
 seethis - move a running process, with its live network connections, to another device (spike stage)
 
+  seethis send HOST [QUERY]     pick something running here (fzf, or QUERY) and move it to HOST; keeps running there
+                                --pick ID, --yes, --dry-run, --json, --all
+  seethis list [--all] [--json] what can be moved from here, and why not
+  seethis term [NAME]           start a shell that can be moved (attach: seethis term attach NAME)
   seethis park PID|--unit U     move a process's GPU state to RAM, freeing its VRAM (~1 s; it blocks until resumed)
   seethis hibernate PID|--unit U  write a process tree, GPU state included, to disk and stop it
   seethis resume ID             bring a parked or hibernated process back
@@ -32,6 +36,9 @@ check() {
 case "${1:-}" in
   park|hibernate|resume|status|forget|--json) exec python3 "$ROOT/src/seethis/hib.py" "$@" ;;
   run|view|sessions|exec|stop|logs) exec python3 "$ROOT/src/seethis/session.py" "$@" ;;
+  send|receive|list|term)
+    PY=$ROOT/.venv/bin/python; [ -x "$PY" ] || { echo "seethis: $ROOT/.venv is missing (run: ownbox update seethis)" >&2; exit 1; }
+    PYTHONPATH=$ROOT/src exec "$PY" -m seethis.beam.cli "$@" ;;
   check) check ;;
   spike)
     case "${2:-}" in

@@ -1,0 +1,301 @@
+"""The generic CRIU mover: both ends of one move.
+
+A (send_criu): pre_dump -> inspect -> plan with B (hashes, pids, dirs) ->
+pre-stage differing files -> FREEZE: criu dump --leave-stopped -> stream the
+image and the files the tree has open for writing -> B restores -> B says ok
+-> A kills its stopped copy. Any failure after the freeze puts A's copy back
+(SIGCONT, or kill + local criu restore when TCP sockets were locked).
+
+B (serve): answers the plan, receives, restores via rootops in a private mount
+namespace, runs the provider's hooks, reports.
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import uuid
+
+from . import proc, providers, staging
+from .target import Target
+from .wire import Link, LinkError
+
+PKG_SRC = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+STATE = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.expanduser("~/.local/state")), "seethis", "beam")
+# criu options that mean the same on restore as on dump (for the local rollback restore)
+ROLLBACK_OK = {"--tcp-established", "--shell-job", "--file-locks", "--ext-unix-sk", "--link-remap"}
+
+
+class MoveError(Exception):
+    pass
+
+
+def log(msg: str) -> None:
+    print(f"seethis: {msg}", file=sys.stderr, flush=True)
+
+
+def workdir(prefix: str, mid: str) -> str:
+    d = f"/dev/shm/seethis-{prefix}-{mid}"
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    return d
+
+
+def rootop(verb: str, spec: dict, wd: str) -> dict:
+    path = os.path.join(wd, f"{verb}.json")
+    with open(path, "w") as f:
+        json.dump(spec, f)
+    r = subprocess.run(["sudo", "-n", sys.executable, "-I", os.path.join(PKG_SRC, "seethis/beam/rootops.py"), verb, path],
+                       capture_output=True, text=True)
+    try:
+        return json.loads(r.stdout.strip().splitlines()[-1])
+    except Exception:
+        return {"ok": False, "error": f"rootops {verb} failed ({r.returncode}): {(r.stderr or r.stdout).strip()[-500:]}"}
+
+
+def tids(pids: list[int]) -> list[int]:
+    out = []
+    for p in pids:
+        try:
+            out += [int(t) for t in os.listdir(f"/proc/{p}/task")]
+        except OSError:
+            pass
+    return sorted(set(out))
+
+
+# ====================================================================== A side
+
+def send_criu(link: Link, t: Target, prov, dry_run: bool = False) -> dict:
+    mid = uuid.uuid4().hex[:8]
+    st: dict = {"id": mid, "kind": t.kind}
+    if t.root_pid is None:
+        raise MoveError(f"{t.id}: no root pid")
+    prov.pre_dump(t)
+    frozen = False
+    wd = workdir("out", mid)
+    info = None
+    try:
+        t0 = time.time()
+        info = proc.inspect(t.root_pid)
+        if info.blockers:
+            raise MoveError("cannot move: " + "; ".join(info.blockers))
+        carry = sorted(p for p, o in info.open_files.items() if o["write"])
+        ro = info.mapped | {p for p, o in info.open_files.items() if not o["write"]}
+        hashes = staging.hash_files(ro, info.fsroot)
+        dirs = sorted(info.cwds | {os.path.dirname(p) for p in info.unix_binds} | {os.path.dirname(p) for p in carry})
+        st["hash_s"] = round(time.time() - t0, 3)
+        st["pids"] = len(info.pids)
+        link.send_json({"op": "plan", "id": mid, "target": t.to_json(), "hashes": hashes, "dirs": dirs,
+                        "tids": tids(info.pids), "uid": os.getuid(), "has_pty": info.has_pty, "dry_run": dry_run})
+        plan = link.recv_json()
+        st["files_mapped"], st["files_differ"], st["files_cached_on_b"] = len(hashes), len(plan["need"]) + plan.get("cached", 0), plan.get("cached", 0)
+        if plan.get("problems"):
+            raise MoveError("B refused: " + "; ".join(plan["problems"]))
+        if dry_run:
+            st["dry_run"] = {"would_stage": plan["need"], "would_carry": carry, "warnings": info.warnings}
+            link.send_json({"op": "bye"})
+            return st
+        t1 = time.time()
+        link.send_json({"op": "stage"})
+        s = link.send_dir([(info.fs(p), "root" + p) for p in plan["need"] if os.path.exists(info.fs(p))])
+        st["prestage_raw"], st["prestage_wire"], st["prestage_s"] = s["raw"], s["wire"], round(time.time() - t1, 3)
+        # ------------------------------------------------------------ freeze
+        img = os.path.join(wd, "img")
+        dump_args = list(t.criu_dump_args)
+        tf = time.time()
+        frozen = True
+        d = rootop("dump", {"pid": t.root_pid, "img": img, "uid": os.getuid(), "args": dump_args,
+                            "netns": t.meta.get("netns_path"),
+                            "mntns": f"/proc/{t.root_pid}/ns/mnt" if info.fsroot else None}, wd)
+        st["dump_s"] = d.get("dump_s")
+        if not d["ok"]:
+            raise MoveError(d["error"])
+        t2 = time.time()
+        link.send_json({"op": "image"})
+        s = link.send_dir([(img, "img")] + [(info.fs(p), "carry" + p) for p in carry if os.path.exists(info.fs(p))])
+        st["image_raw"], st["image_wire"], st["transfer_s"] = s["raw"], s["wire"], round(time.time() - t2, 3)
+        res = link.recv_json()
+        if not res.get("ok"):
+            raise MoveError(f"restore on B failed: {res.get('error')}")
+        st["freeze_to_running_s"] = round(time.time() - tf, 3)
+        st["remote"] = res
+        # B runs it: retire A's stopped copy
+        for p in reversed(info.pids):
+            try:
+                os.kill(p, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        if info.tcp:
+            rootop("unlock", {"pid": t.root_pid}, wd)
+        hook = getattr(prov, "post_send", None)
+        if hook:
+            try:
+                hook(t)
+            except Exception as e:
+                log(f"{t.kind} post_send hook failed (the move itself succeeded): {e}")
+        link.send_json({"op": "done"})
+        return st
+    except BaseException as e:
+        if frozen:
+            log(f"move failed after the freeze ({str(e)[:300]}); putting it back here")
+            rb = rollback(t, info, os.path.join(wd, "img"), wd)
+            st["rollback"] = rb
+            log(f"rollback: {'ok, running again here' if rb.get('ok') else 'FAILED: ' + str(rb.get('error'))}")
+            try:
+                link.send_error(f"A aborted: {e}")
+            except Exception:
+                pass
+        try:
+            prov.abort(t)
+        except Exception as ae:
+            log(f"{t.kind} abort hook failed: {ae}")
+        if isinstance(e, MoveError):
+            e.stats = st  # type: ignore[attr-defined]
+        raise
+    finally:
+        shutil.rmtree(wd, ignore_errors=True)
+
+
+def rollback(t: Target, info, img: str, wd: str) -> dict:
+    alive = [p for p in info.pids if os.path.exists(f"/proc/{p}")] if info else []
+    if info and alive and len(alive) == len(info.pids) and not info.tcp:
+        for p in info.pids:
+            try:
+                os.kill(p, signal.SIGCONT)
+            except ProcessLookupError:
+                pass
+        return {"ok": True, "how": "SIGCONT (the stopped tree was still here)"}
+    for p in alive:
+        try:
+            os.kill(p, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    for _ in range(100):
+        if not any(os.path.exists(f"/proc/{p}") for p in alive):
+            break
+        time.sleep(0.02)
+    if not os.path.exists(os.path.join(img, "inventory.img")):
+        return {"ok": False, "error": "no complete image to restore from"}
+    args = [a for a in t.criu_dump_args if a in ROLLBACK_OK]
+    r = rootop("local_restore", {"img": img, "args": args, "netns": t.meta.get("netns_path")}, wd)
+    r["how"] = "kill + local criu restore"
+    return r
+
+
+# ====================================================================== B side
+
+def serve(link: Link) -> int:
+    """Handle one move. Returns an exit code."""
+    stage = None
+    plan = None
+    prov = None
+    meta: dict = {}
+    try:
+        while True:
+            msg = link.recv_json()
+            op = msg.get("op")
+            if op == "plan":
+                plan = msg
+                t = Target.from_json(msg["target"])
+                meta = t.meta
+                stage = workdir("in", msg["id"])
+                problems = []
+                try:
+                    prov = providers.get(t.kind)
+                except Exception as e:
+                    problems.append(f"no {t.kind} provider on {os.uname().nodename}: {e}")
+                if msg["uid"] != os.getuid():
+                    problems.append(f"uid differs (A {msg['uid']}, B {os.getuid()})")
+                busy = [p for p in msg["tids"] if os.path.exists(f"/proc/{p}")]
+                if busy:
+                    problems.append(f"pid(s) {busy[:5]} are in use on {os.uname().nodename}; CRIU restores the same pids")
+                if subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode:
+                    problems.append(f"passwordless sudo is not set up on {os.uname().nodename}")
+                for d in msg["dirs"]:
+                    try:
+                        if not msg.get("dry_run"):
+                            os.makedirs(d, exist_ok=True)
+                        elif not os.path.isdir(d):
+                            pass
+                    except OSError as e:
+                        problems.append(f"cannot create {d}: {e.strerror}")
+                differ = staging.compare(msg["hashes"])
+                need = [p for p in differ if not staging.cas_has(msg["hashes"][p])]
+                plan["differ"] = differ
+                link.send_json({"need": need, "cached": len(differ) - len(need), "problems": problems})
+            elif op == "stage":
+                link.recv_dir(stage)
+                staging.cas_put(os.path.join(stage, "root"), plan["hashes"])
+            elif op == "image":
+                link.recv_dir(stage)
+                link.send_json(restore_here(plan, prov, meta, stage))
+            elif op == "carry":
+                t = Target.from_json(msg["target"])
+                prov = providers.get(t.kind)
+                prov.receive(t.meta, link)
+            elif op == "done":
+                return 0
+            elif op == "bye":
+                return 0
+            else:
+                raise LinkError(f"unknown op {op!r}")
+    except LinkError as e:
+        log(f"receive: {e}")
+        return 1
+    finally:
+        if stage:
+            shutil.rmtree(stage, ignore_errors=True)
+
+
+def restore_here(plan: dict, prov, meta: dict, stage: str) -> dict:
+    t0 = time.time()
+    mid = plan["id"]
+    t = Target.from_json(plan["target"])
+    try:
+        carried = carry_in(stage, mid)
+        extra = prov.prepare_restore(meta) or {}
+        spec = {"img": os.path.join(stage, "img"), "stage": stage,
+                "files": [[staging.cas_path(plan["hashes"][p]), p] for p in plan.get("differ", [])],
+                "args": list(t.criu_restore_args) + list(extra.get("restore_args", [])),
+                "env": extra.get("env", {}), "netns": extra.get("netns"), "binds": extra.get("binds", []),
+                "hide": extra.get("hide", []), "ovl": f"/dev/shm/seethis-ovl-{mid}", "devpts": plan.get("has_pty", False),
+                "unit": f"seethis-{t.kind}-{mid}"}
+        r = rootop("restore", spec, stage)
+        if not r.get("ok"):
+            hook = getattr(prov, "failed_restore", None)
+            if hook:
+                try:
+                    hook(meta)
+                except Exception as e:
+                    r["error"] += f"; failed_restore hook: {e}"
+            return r
+        prov.post_restore(meta, r["pid"])
+        r["carried"] = carried
+        r["restore_total_s"] = round(time.time() - t0, 3)
+        r["host"] = os.uname().nodename
+        os.makedirs(STATE, exist_ok=True)
+        with open(os.path.join(STATE, f"{mid}.json"), "w") as f:
+            json.dump({"id": mid, "target": plan["target"], "pid": r["pid"], "at": time.time(), "unit": spec["unit"]}, f)
+        return r
+    except Exception as e:
+        return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+
+
+def carry_in(stage: str, mid: str) -> list[str]:
+    """Files the tree had open for writing go to their real paths on B (B's
+    differing copy is kept next to it as NAME.seethis-bak-ID)."""
+    base = os.path.join(stage, "carry")
+    out = []
+    for d, _, files in os.walk(base):
+        for f in files:
+            src = os.path.join(d, f)
+            dst = src[len(base):]
+            if os.path.exists(dst) and staging.sha256(dst) != staging.sha256(src):
+                os.replace(dst, f"{dst}.seethis-bak-{mid}")
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.copy2(src, dst)
+            out.append(dst)
+    return out
