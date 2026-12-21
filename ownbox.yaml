@@ -67,6 +67,11 @@ dependencies:
     command: Xvnc
     reason: GUI sessions (`seethis run --gui`) draw into an Xvnc display that moves with them; vncviewer is `seethis view`
     packages: {pacman: tigervnc, apt: [tigervnc-standalone-server, tigervnc-viewer], dnf: [tigervnc-server, tigervnc], zypper: [xorg-x11-Xvnc, tigervnc], winget: null, brew: null}
+  - name: gtk-vnc
+    check: python3 -c "import gi; gi.require_version('GtkVnc', '2.0'); gi.require_version('Gtk', '3.0'); from gi.repository import GtkVnc"
+    optional: true
+    reason: the window that opens by itself when a GUI session arrives (native Wayland, resizes the session display); without it seethis falls back to TigerVNC's vncviewer, which needs X
+    packages: {pacman: [gtk-vnc, python-gobject], apt: [gir1.2-gtk-vnc-2.0, python3-gi], dnf: [gtk-vnc2, python3-gobject], zypper: null, winget: null, brew: null}
   - name: fzf
     reason: the interactive picker of `seethis send HOST`
     packages: {pacman: fzf, apt: fzf, dnf: fzf, zypper: fzf, winget: null, brew: null}
