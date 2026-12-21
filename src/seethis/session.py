@@ -859,9 +859,10 @@ def _target(m: dict):
         # --file-locks/--ghost-limit: Chrome profile locks and its unlinked 4 MB metrics file
         # --skip-in-flight: a half-accepted connection on a listening socket (VNC, DevTools)
         criu_dump_args=["--tcp-established", "--file-locks", "--ghost-limit", "64M", "--skip-in-flight"],
-        # --tcp-close: connections to the outside cannot continue from another public address;
-        # apps reconnect. (TCP over the session's own lo is closed too.)
-        criu_restore_args=["--tcp-close", "--file-locks"],
+        # --tcp-established: connections inside the session (lo, its own address) restore intact.
+        # Connections that leave it cannot continue from B's public address; post_restore resets
+        # them at once (ss -K) so apps reconnect now instead of waiting on a silent far end.
+        criu_restore_args=["--tcp-established", "--file-locks"],
         meta=meta)
 
 
@@ -969,9 +970,21 @@ def priv_prepare(meta: dict) -> None:
     write_meta(rec)
 
 
+def reset_outside_tcp(netns: str, ns_ip: str) -> int:
+    """Root: abort every TCP connection in the session whose far end is outside it (the internet,
+    the host side of the veth). Loopback and connections to the session's own address stay."""
+    flt = ["(", "not", "dst", "127.0.0.0/8", "and", "not", "dst", ns_ip, "and", "not", "dst", "[::1]", ")"]
+    base = ["nsenter", f"--net=/run/netns/{netns}", "ss", "-Htn", "state", "connected"]
+    before = sh(*base, *flt, check=False).stdout.strip()
+    sh("nsenter", f"--net=/run/netns/{netns}", "ss", "-K", "-Htn", "state", "connected", *flt, check=False)
+    return len(before.splitlines()) if before else 0
+
+
 def priv_restored(meta: dict, pid: int) -> None:
     rec = read_meta(meta["id"]) or dict(meta)
     rec["pid"] = pid
+    if "--tcp-close" not in (meta.get("restore_args") or []):
+        rec["reset_on_restore"] = reset_outside_tcp(rec["netns"], rec["ns_ip"])
     write_meta(rec)
     _mark(meta["id"], "clear")
 
