@@ -14,7 +14,7 @@
 # Writes in the guest go to its overlays and vanish at `down`.
 # The seethis checkouts and the games dir are mounted read-only and DIRECT (--rodir), not through the
 # /home overlay: an overlay over a lower dir that keeps changing showed the guest stale files (the VM ran
-# an older proc.py/session.py than the host for an hour, 2026-12-21 04:10-05:00).
+# an older proc.py/session.py than the host, 2026-12-21 ~03:55-04:12).
 # The data link: the guest cannot reach A's chosen data port directly through slirp in every direction,
 # so the mover falls back to tunnelling the data through ssh where direct TCP fails (it says so).
 set -u

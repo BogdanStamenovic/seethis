@@ -4,7 +4,7 @@ Run 2026-12-21 04:16 CET, branch beam-games at 36588a8, `tests/e2e/run.py --dirs
 Each row is a fresh instance moved once with the real `seethis send HOST --pick ID --yes`; checks are by program (see run.py).
 
 - seethis-vm is a virtme-ng guest on archserver (tests/e2e/vm.sh): own kernel instance and PID space, private /run and /dev/shm, but it sees the host's files, so every library is identical and the pre-staging of differing files ("pre-staged" column) is NOT exercised; its pids start at 3,000,000 so they do not collide with archserver's (a rig workaround; sessions get their own pid ns as the real fix). Data goes through the ssh tunnel (slirp), not direct TCP.
-- The laptop (`ssh arch`) has been offline since ~04:24 CET; the a2l/l2a rows are missing until it is back. Before it went down: cli-tree PASS archserver -> laptop (freeze -> running 0.56 s) and laptop -> archserver (0.49 s).
+- The laptop (`ssh arch`) has been offline since ~03:48 CET; the a2l/l2a rows are missing until it is back. Before it went down: cli-tree PASS archserver -> laptop (freeze -> running 0.56 s) and laptop -> archserver (0.49 s).
 
 | case | direction | result | freeze -> running (s) | dump (s) | transfer (s) | pre-staged (MB wire) | image (MB raw / wire) | send wall (s) | detail |
 |---|---|---|---|---|---|---|---|---|---|
