@@ -98,6 +98,15 @@ def send(src: Host, dst: Host, pick: str, extra_env: str = "") -> dict:
     r = src.sh(cmd, check=False, timeout=900)
     wall = time.time() - t0
     out = r.stdout
+    # every send's full output, for when the result line is not enough (batch 6: no JSON at all, cause unseen)
+    logd = os.environ.get("E2E_SEND_LOGS", "/mnt/offload/bg-e2e-logs/sends")
+    try:
+        os.makedirs(logd, exist_ok=True)
+        stem = f"{logd}/{time.strftime('%H%M%S')}-{src.name}-to-{dst.name}-{pick.replace(':', '_')}"
+        with open(stem + ".txt", "w") as f:
+            f.write(f"$ {cmd}\nrc={r.returncode} wall={wall:.2f}s\n--- stdout\n{out}\n--- stderr\n{r.stderr}\n")
+    except OSError:
+        stem = None
     # the result is the first JSON object on stdout; anything printed after it (a viewer hint on a headless
     # B, 2026-12-21) must not turn a committed move into "send failed" with half a sentence as the error
     res = None
@@ -110,7 +119,8 @@ def send(src: Host, dst: Host, pick: str, extra_env: str = "") -> dict:
         except ValueError:
             continue
     if res is None:
-        res = {"ok": False, "error": "no JSON result on stdout; tail: " + (out + r.stderr).strip()[-500:]}
+        res = {"ok": False, "error": f"no JSON result on stdout (rc={r.returncode}, full output {stem}.txt); "
+                                     f"stderr tail: " + r.stderr.strip()[-400:]}
     res["wall_s"] = round(wall, 2)
     res["rc"] = r.returncode
     res["cmd"] = cmd
