@@ -1,0 +1,9 @@
+# Pending seethis-vm jobs, run in one boot with: tests/e2e/vm.sh batch tests/e2e/vm-batch.txt
+# One job per line: DIR :: COMMAND. Add yours, then tell games-a7. Gate: MemAvailable >= VM + 2 GiB, SwapFree >= 1 GiB.
+/home/bodas/data/seethis-wt/games :: python3 tests/e2e/run.py --dirs a2v,v2a,a2v2a
+/home/bodas/data/seethis-wt/chrome :: git checkout -q beam-chrome && rsync -a --delete --exclude .venv ./ seethis-vm:seethis-dev/beam-chrome/ && E2E_VM_REPO=/home/bodas/seethis-dev/beam-chrome python3 tests/e2e/run.py --cases chrome-session-local,chrome-carry --dirs a2v,v2a --no-write
+/home/bodas/data/seethis-wt/session :: python3 tests/session/send_roundtrip.py seethis-vm /home/bodas/data/seethis-wt/session archserver
+/home/bodas/data/seethis-wt/session :: ssh seethis-vm 'cd ~ && python3 /home/bodas/data/seethis-wt/session/tests/session/send_roundtrip.py archserver /home/bodas/data/seethis-wt/session seethis-vm'
+/home/bodas/data/seethis-wt/session :: python3 tests/session/view_follow.py seethis-vm archserver agent
+# session-9d: window manager across a move (to be added if ready by the boot)
+/home/bodas/data/seethis-wt/core :: git pull -q && tests/beam/sync-vm.sh && E2E_B=seethis-vm E2E_B_DIR=/home/bodas/seethis-dev/beam-core .venv/bin/python tests/beam/e2e.py clock ttyjob counter term rollback tcp-rollback tunnel > /tmp/claude-1000/bc-batch.txt 2>&1

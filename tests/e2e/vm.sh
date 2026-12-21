@@ -91,13 +91,35 @@ prepare() {
     sudo -n modprobe -a nf_tables nft_nat nft_masq veth wireguard 2>/dev/null; true'
 }
 
+mem_gate() {
+  # archserver is shared and was out of memory twice on 2026-12-21: refuse to boot unless the VM fits
+  local want=$(( $(numfmt --from=iec ${VM_MEM:-2560M}) / 1024 + 2 * 1024 * 1024 ))   # KiB: VM size + 2 GiB
+  local avail=$(awk '/^MemAvailable:/{print $2}' /proc/meminfo) swap=$(awk '/^SwapFree:/{print $2}' /proc/meminfo)
+  echo "vm.sh: MemAvailable $((avail / 1024)) MiB (need $((want / 1024))), SwapFree $((swap / 1024)) MiB (need 1024)"
+  [ $avail -ge $want ] && [ $swap -ge $((1024 * 1024)) ] || { echo "vm.sh: not enough memory on this box; not booting"; exit 1; }
+}
+
+virtiofsd_shim() {
+  # vng runs virtiofsd with --cache always: the guest then served stale sources, and the daemon kept deleted
+  # host files open (10-14 GB on /mnt/offload). vng finds virtiofsd on PATH, so a shim forces --cache never.
+  mkdir -p $HOME/.cache/seethis-vm/bin
+  cat > $HOME/.cache/seethis-vm/bin/virtiofsd <<'SH'
+#!/bin/sh
+# seethis-vm: force --cache never (see tests/e2e/vm.sh)
+n=0; for a in "$@"; do n=$((n+1)); if [ "$a" = always ] && [ "$prev" = --cache ]; then a=never; fi; set -- "$@" "$a"; prev=$a; done
+shift $n; exec /usr/bin/virtiofsd "$@"
+SH
+  chmod +x $HOME/.cache/seethis-vm/bin/virtiofsd
+}
+
 case ${1:-status} in
 up)
   if ! tmux has-session -t $SESS 2>/dev/null; then
+    mem_gate; virtiofsd_shim
     [ -x "$BB" ] || { mkdir -p "$(dirname "$BB")"; cp /home/bodas/data/seethis/spike/bin/busybox "$BB"; }
     rm -f $LOG
     # --overlay-rwdir: guest writes land in a tmpfs overlay, never in the host's directories
-    tmux new-session -d -s $SESS -x 200 -y 50 "PATH=$(dirname $VNG):\$PATH $VNG --run /boot/vmlinuz-linux --busybox $BB \
+    tmux new-session -d -s $SESS -x 200 -y 50 "PATH=$HOME/.cache/seethis-vm/bin:$(dirname $VNG):\$PATH $VNG --run /boot/vmlinuz-linux --busybox $BB \
       --disable-microvm -m ${VM_MEM:-2560M} -p 4 --name seethis-vm --ssh $PORT --ssh-tcp \
       --overlay-rwdir /home/bodas --overlay-rwdir /var \
       --rodir /home/bodas/data/seethis-wt --rodir /home/bodas/data/seethis --rodir /home/bodas/.cache/seethis-games 2>&1 | tee $LOG"
@@ -106,6 +128,19 @@ up)
   vssh true || { echo "vm.sh: guest did not come up"; tail -20 $LOG; exit 1; }
   hide_secrets; host_key; prepare; ssh_config
   echo "seethis-vm up: $(vssh 'echo $(uname -n) kernel $(uname -r), $(nproc) cpus, $(free -m | awk "/Mem/{print \$2}") MB, boot $(cat /proc/sys/kernel/random/boot_id)')" ;;
+batch)
+  # one boot for everyone's pending VM work (manager-27, 2026-12-21: the box is short on memory, so no VM
+  # sits idle between runs). FILE: one job per line, "DIR :: COMMAND"; '#' lines are comments. Jobs run in
+  # order, 40 min cap each, logs in /mnt/offload/bg-e2e-logs; the VM goes down at the end even on failure.
+  F=${2:?usage: vm.sh batch FILE}; L=/mnt/offload/bg-e2e-logs/batch-$(date +%m%d-%H%M); mkdir -p $L
+  "$0" up || exit 1
+  trap '"$0" down --force' EXIT
+  n=0; grep -v '^\s*#' "$F" | grep '::' | while IFS= read -r line; do
+    n=$((n+1)); dir=${line%%::*}; cmd=${line#*::}; dir=$(echo $dir)
+    "$0" sync; echo "[batch $n] $(date +%H:%M:%S) in $dir: $cmd"
+    ( builtin cd -- "$dir" && timeout 2400 bash -c "$cmd" ) > $L/job-$n.log 2>&1
+    echo "[batch $n] exit $? at $(date +%H:%M:%S); log $L/job-$n.log"
+  done ;;
 sync)
   # virtiofs caches file contents in the guest: after the host changes a source file, the guest may still
   # run the old one (seen twice on 2026-12-21). Drop the guest's caches before trusting what it runs.
@@ -113,7 +148,9 @@ sync)
 down)
   # the VM is shared by several workers: only bring it down by hand, never at the end of a script
   [ "${2:-}" = --force ] || { echo "vm.sh: seethis-vm is shared; 'vm.sh down --force' if you are sure nobody is using it"; exit 1; }
-  vssh 'sudo -n poweroff -f' 2>/dev/null; sleep 2; tmux kill-session -t $SESS 2>/dev/null; echo "seethis-vm down" ;;
+  vssh 'sudo -n poweroff -f' 2>/dev/null; sleep 2; tmux kill-session -t $SESS 2>/dev/null
+  for i in $(seq 20); do pgrep -f "qemu-system-x86_64.*seethis-vm" >/dev/null || pgrep -f "virtiofsd .*--socket-path /tmp/virtme" >/dev/null || break; sleep 0.5; done
+  echo "seethis-vm down; qemu left: $(pgrep -fc 'qemu-system-x86_64.*seethis-vm'), virtiofsd left: $(pgrep -fc 'virtiofsd .*--socket-path /tmp/virtme')" ;;
 ssh) shift; vssh "$@" ;;
 status)
   tmux has-session -t $SESS 2>/dev/null || { echo "seethis-vm: not running"; exit 1; }
