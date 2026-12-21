@@ -1075,9 +1075,12 @@ class SessionProvider:
         if r.returncode != 0:
             raise RuntimeError(f"session post_restore: {r.stderr.strip()}")
 
-    def post_commit(self, meta: dict, pid: int) -> None:
+    def post_commit(self, meta: dict, pid: int) -> dict:
         """B, after A committed and the restored tree was resumed: things that need the app live.
-        (Restores are left stopped until the commit, so an aborted move never ran here.)"""
+        (Restores are left stopped until the commit, so an aborted move never ran here.)
+        Returns what A may show the user: {"view": kind} or {"view_hint": text}, {"app": report}.
+        Never raises: the move is committed, and nothing here may fail it."""
+        res: dict = {}
         if meta.get("gui") and meta.get("view", True) and os.environ.get("SEETHIS_NO_VIEWER") != "1":
             try:
                 from seethis import viewer
@@ -1088,19 +1091,25 @@ class SessionProvider:
                     pass
                 r = viewer.open_on_desktop(meta, status)
                 if "hint" in r:
+                    res["view_hint"] = r["hint"]
                     print(r["hint"], file=sys.stderr)
                 else:
+                    res["view"] = r["kind"]
                     print(f"seethis: showing {meta['name']} on {r['kind']}", file=sys.stderr)
             except Exception as e:  # a missing viewer must not fail the move
-                print(f"seethis: could not open a viewer: {e}", file=sys.stderr)
+                res["view_hint"] = f"seethis: could not open a viewer: {e}"
+                print(res["view_hint"], file=sys.stderr)
 
         app = _app(meta)
         if app and hasattr(app, "session_post_commit"):
             try:
                 rep = app.session_post_commit(meta, pid)
+                res["app"] = rep
                 print(f"seethis: {meta.get('app') or 'app'} after resume: {json.dumps(rep)}", file=sys.stderr)
             except Exception as e:  # the move is committed; report, never fail it here
+                res["app"] = {"error": str(e)}
                 print(f"seethis: {meta.get('app') or 'app'} check after resume failed: {e}", file=sys.stderr)
+        return res
 
     def verify_restore(self, meta: dict, pid: int) -> None:
         """B, after post_restore: an app adapter checks the app itself (Chrome: every tab answers,
