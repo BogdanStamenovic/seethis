@@ -262,8 +262,43 @@ def sc_ttyjob() -> bool:
     return res["ok"]
 
 
+def sc_clock() -> bool:
+    """Monotonic clocks continue across A -> B -> A (B booted at another time: its own clocks differ by
+    the uptime gap; CRIU restores into a time ns with offsets, games-a7 saw games race without one)."""
+    pat = f"^/usr/bin/python3 {WD}/monoprobe.py"
+    kill_everywhere(pat)
+    for h in ("A", "B"):
+        sh(f"rm -rf {WD} && mkdir -p {WD}", h)
+    sh(f"cp {HERE}/monoprobe.py {WD}/ && cd {WD} && setsid -f /usr/bin/python3 {WD}/monoprobe.py {WD}/out.txt </dev/null >/dev/null 2>&1", check=True)
+    time.sleep(1.5)
+    r1 = send("A", "monoprobe.py")
+    time.sleep(1.5)
+    tn_b = sh(f"p=$(pgrep -of {shlex.quote(pat)}); sudo -n readlink /proc/$p/ns/time /proc/1/ns/time; "
+              f"sudo -n cat /proc/$p/timens_offsets", "B").stdout.split("\n")
+    r2 = send("B", "monoprobe.py") if r1.get("ok") else {"ok": False}
+    time.sleep(1.5)
+    rows = [l.split() for l in sh(f"cat {WD}/out.txt").stdout.splitlines()]
+    rows = [r for r in rows if len(r) == 5]
+    worst = {}
+    for k, n in enumerate(("monotonic", "monotonic_raw", "boottime")):
+        bad = []
+        for a, b in zip(rows, rows[1:]):
+            d, wall = float(b[k]) - float(a[k]), float(b[3]) - float(a[3])
+            if d < 0 or d > max(wall, 0) + 1.0:
+                bad.append({"step": round(d, 3), "wall": round(wall, 3), "hosts": [a[4], b[4]]})
+        worst[n] = bad[:3]
+    hosts = [r[4] for r in rows]
+    runs = [h for i, h in enumerate(hosts) if i == 0 or h != hosts[i - 1]]
+    ok = bool(r1.get("ok") and r2.get("ok") and runs == [A_HOST, B_HOST, A_HOST] and not any(worst.values()))
+    RESULTS.append({"scenario": "clock", "ok": ok, "host_runs": runs, "lines": len(rows), "bad_steps": worst,
+                    "b_timens": [x for x in tn_b if x]})
+    print(json.dumps(RESULTS[-1]), flush=True)
+    kill_everywhere(pat)
+    return ok
+
+
 SCEN = {"ttyjob": sc_ttyjob, "counter": sc_counter, "term": sc_term, "rollback": sc_rollback,
-        "tcp-rollback": lambda: sc_rollback(tcp=True), "tunnel": lambda: sc_counter(tunnel=True)}
+        "tcp-rollback": lambda: sc_rollback(tcp=True), "tunnel": lambda: sc_counter(tunnel=True), "clock": sc_clock}
 
 if __name__ == "__main__":
     args = sys.argv[1:]
