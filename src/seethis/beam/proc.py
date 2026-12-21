@@ -112,18 +112,18 @@ def ns_pid(pid: int) -> int:
 
 
 def seethis_pidns(pid: int) -> bool:
-    """True if pid lives in a pid ns that seethis made on restore (its init is rootops' reaper)."""
-    myp = ns(os.getpid(), "pid")
-    if not ns(pid, "pid") or ns(pid, "pid") == myp:
+    """True if pid lives in a pid ns that seethis made on restore (its init is rootops' reaper).
+
+    Walks up to the ancestor that is pid 1 of its innermost ns. Uses /proc/PID/status (NSpid), always
+    readable: the ns links of root-owned or non-dumpable processes (rootops' init, systemd --user) are not."""
+    if nspid_depth(pid) < 2:
         return False
     p = pid
     while p > 1:
-        par = ppid(p)
-        # the init's own parent (rootops' intermediate fork) has exited, so it hangs off host pid 1
-        if par <= 1 or ns(par, "pid") == myp:  # par is outside the ns, so p is the ns init
+        if ns_pid(p) == 1:
             a = cmdline(p)
             return any(x.endswith("seethis/beam/rootops.py") for x in a) and any("restore" in x for x in a)
-        p = par
+        p = ppid(p)
     return False
 
 

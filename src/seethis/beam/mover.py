@@ -145,6 +145,11 @@ def send_criu(link: Link, t: Target, prov, dry_run: bool = False) -> dict:
                 rb = rollback(t, info, img, wd)
                 st["rollback"] = rb
                 frozen = False
+                if rb.get("ok") and rb.get("pid") and rb["pid"] != t.root_pid:
+                    # restored locally (in a fresh pid ns): same program, new host pids. The retry must
+                    # follow it, or it dumps the dead original (seen: tcp-rollback with rollback=restore)
+                    t.root_pid = rb["pid"]
+                    t.meta.pop("pids", None)
                 log(f"rollback: {'ok, running again here (' + rb.get('how', '') + ')' if rb.get('ok') else 'FAILED: ' + str(rb.get('error'))}")
                 if not (retryable and rb.get("ok")):
                     raise
@@ -171,7 +176,7 @@ def send_criu(link: Link, t: Target, prov, dry_run: bool = False) -> dict:
             log(f"move failed after the freeze ({str(e)[:300]}); putting it back here")
             rb = rollback(t, info, os.path.join(wd, "img"), wd)
             st["rollback"] = rb
-            log(f"rollback: {'ok, running again here' if rb.get('ok') else 'FAILED: ' + str(rb.get('error'))}")
+            log(f"rollback: {'ok, running again here (' + rb.get('how', '') + ')' if rb.get('ok') else 'FAILED: ' + str(rb.get('error'))}")
         try:
             link.send_error(f"A aborted: {e}")
         except Exception:
@@ -211,6 +216,7 @@ def freeze_and_ship(link: Link, t: Target, info, carry: list[str], img: str, wd:
         e = MoveError(d["error"])
         e.retryable = True  # type: ignore[attr-defined]  # e.g. a connection in flight; the tree was resumed
         raise e
+    open(os.path.join(img, ".seethis-dump-ok"), "w").close()  # rollback restores only from a finished dump
     t2 = time.time()
     link.send_json({"op": "image", "target": t.to_json()})
     if os.environ.get("SEETHIS_FAULT") == "transfer":
@@ -232,15 +238,15 @@ def freeze_and_ship(link: Link, t: Target, info, carry: list[str], img: str, wd:
 
 def rollback(t: Target, info, img: str, wd: str) -> dict:
     alive = [p for p in info.pids if os.path.exists(f"/proc/{p}")] if info else []
-    # Default: thaw the stopped original. It always survives; its TCP connections may have to reconnect
-    # (after a --tcp-established dump, thaw + unlock cost 3 reconnects in 3 attempts on seethis-vm).
-    # meta["rollback"] = "restore" instead kills it and restores the image locally, which kept the
-    # connection (0 reconnects) but bets the program on an image that just failed elsewhere: if the
-    # local restore fails too (an fd in flight, a pid taken meanwhile), the program is gone. A failed
-    # move must never lose the program, so restore is opt-in, and used without asking only when the
-    # original is no longer there to thaw.
+    # A failed move must never lose the program. Default: thaw the stopped original; it always survives,
+    # its TCP connections may reconnect (thaw + unlock: 3 reconnects in 3 attempts on seethis-vm).
+    # meta["rollback"] = "restore" kills it and restores the image locally instead (0 reconnects), but only
+    # when there is a complete image: a failed dump leaves none, and criu has already resumed the tree.
+    # Thaw does not need every pid alive: a short-lived child may exit during the freeze (seen: criu's
+    # dump failed on such a child; the old all-pids test then fell through to kill + "no image").
     mode = os.environ.get("SEETHIS_ROLLBACK") or t.meta.get("rollback") or "thaw"
-    if info and alive and len(alive) == len(info.pids) and mode == "thaw":
+    complete = os.path.exists(os.path.join(img, ".seethis-dump-ok"))
+    if alive and not (mode == "restore" and complete):
         if info.tcp:
             rootop("unlock", {"pid": t.root_pid}, wd)
         for p in info.pids:
@@ -248,7 +254,12 @@ def rollback(t: Target, info, img: str, wd: str) -> dict:
                 os.kill(p, signal.SIGCONT)
             except ProcessLookupError:
                 pass
-        return {"ok": True, "how": "thaw" + (" + network unlock" if info.tcp else "")}
+        how = "thaw" + (" + network unlock" if info.tcp else "")
+        if len(alive) < len(info.pids):
+            how += f" ({len(info.pids) - len(alive)} of {len(info.pids)} processes had exited)"
+        return {"ok": True, "how": how}
+    if not complete:
+        return {"ok": False, "how": "none", "error": "the tree is gone here and there is no complete image to restore from"}
     for p in alive:
         try:
             os.kill(p, signal.SIGKILL)
@@ -258,8 +269,6 @@ def rollback(t: Target, info, img: str, wd: str) -> dict:
         if not any(os.path.exists(f"/proc/{p}") for p in alive):
             break
         time.sleep(0.02)
-    if not os.path.exists(os.path.join(img, "inventory.img")):
-        return {"ok": False, "error": "no complete image to restore from"}
     args = [a for a in t.criu_dump_args if a in ROLLBACK_OK]
     r = rootop("local_restore", {"img": img, "args": args, "netns": t.meta.get("netns_path")}, wd)
     r["how"] = "kill + local criu restore"
