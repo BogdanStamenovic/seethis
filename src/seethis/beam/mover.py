@@ -508,9 +508,19 @@ def freeze_and_ship(link: Link, t: Target, info, carry: list[str], img: str, wd:
     if planned is not None:
         late, other = late_files(t, info, planned | set(carry))
         if late:
+            sizes = {p: os.path.getsize(info.fs(p)) for p in late}
+            total = sum(sizes.values())
+            cap = int(float(os.environ.get("SEETHIS_LATE_MAX_MB", "512")) * 2**20)
+            if total > cap:
+                # found only now (opened after the plan), so the earliest refusal is here: before streaming,
+                # and the caller thaws the frozen tree. Not retryable: the next attempt would find them again.
+                big = sorted(sizes.items(), key=lambda x: -x[1])[:5]
+                raise MoveError(f"the program opened {len(late)} file(s) after the plan, {total / 2**20:.0f} MiB in all, "
+                                f"over the {cap / 2**20:.0f} MiB limit for files sent during the freeze: "
+                                + ", ".join(f"{p} ({n / 2**20:.0f} MiB)" for p, n in big)
+                                + ". Close them, put them on B first, or raise SEETHIS_LATE_MAX_MB.")
             carry = sorted(set(carry) | set(late))
-            st["late_files"] = {"count": len(late), "bytes": sum(os.path.getsize(info.fs(p)) for p in late),
-                                "paths": late[:20]}
+            st["late_files"] = {"count": len(late), "bytes": total, "paths": late[:20]}
             log(f"{len(late)} file(s) opened after the plan; carrying them: {', '.join(late[:5])}")
         if other:
             st.setdefault("warnings", []).append(f"opened after the plan and not the user's, not carried: {', '.join(other[:5])}")
@@ -917,9 +927,13 @@ def carry_in(stage: str, mid: str, carry_dirs: list[str] = ()) -> list[str]:
             src = os.path.join(d, f)
             dst = src[len(base):]
             # (never over an existing bak: that is B's original, set aside by an earlier attempt of this move)
-            if os.path.exists(dst) and not os.path.lexists(f"{dst}.seethis-bak-{mid}") \
-                    and staging.sha256(dst) != staging.sha256(src):
-                os.replace(dst, f"{dst}.seethis-bak-{mid}")
+            if os.path.exists(dst) and staging.sha256(dst) == staging.sha256(src):
+                # same content: leave B's file alone. copy2 would truncate it in place first, under any B
+                # process that has it mapped (SIGBUS)
+                out.append(dst)
+                continue
+            if os.path.exists(dst) and not os.path.lexists(f"{dst}.seethis-bak-{mid}"):
+                os.replace(dst, f"{dst}.seethis-bak-{mid}")  # B's differing copy is set aside, never overwritten
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             shutil.copy2(src, dst)
             out.append(dst)
