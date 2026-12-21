@@ -1,0 +1,2 @@
+# Batch 6 (manager-27): chrome-session-local again, with the runner reading the first JSON object on stdout.
+/home/bodas/data/seethis-wt/games :: python3 tests/e2e/run.py --cases chrome-session-local --dirs a2v,v2a --no-write; echo "== sessions after the run"; bin/seethis sessions; ssh seethis-vm '$HOME/seethis-dev/beam-games/bin/seethis sessions'
