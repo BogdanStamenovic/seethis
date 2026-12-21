@@ -203,7 +203,11 @@ def view(meta: dict) -> int:
             print(hint(meta), file=sys.stderr)
             return 1
         env.update(found["env"])
-    return subprocess.call(viewer_argv(meta, env), env=env)
+    rc = subprocess.call(viewer_argv(meta, env), env=env)
+    # closing the window is a detach, not a quit
+    print(f"seethis: {meta['name']} keeps running; `seethis view {meta['id']}` reopens it, "
+          f"`seethis stop {meta['id']}` ends it", file=sys.stderr)
+    return rc
 
 
 def hint(meta: dict) -> str:

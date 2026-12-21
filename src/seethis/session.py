@@ -866,20 +866,28 @@ def priv_cmd(*args: str) -> list[str]:
 
 
 def viewers(m: dict) -> int:
-    """How many VNC clients are connected to a GUI session: connected unix sockets at its VNC path in
-    the session's netns (any client counts: our viewer, vncviewer, an `ssh -L` forward)."""
-    try:
-        rows = open(f"/proc/{m['pid']}/net/unix").read().splitlines()[1:]
-    except OSError:
-        return -1
-    return sum(1 for r in rows if r.split()[-1] == m["vnc"] and r.split()[5] == "03")
+    """How many VNC clients are connected to a GUI session (any client: our viewer, vncviewer, an
+    `ssh -L` forward). Counted as connected unix sockets named with its VNC path. The accepted end of a
+    unix connection is created in the CONNECTING socket's network namespace, so a viewer on the host
+    shows up in the host's table, not the session's; both are read."""
+    seen = set()
+    for src in ("/proc/self/net/unix", f"/proc/{m['pid']}/net/unix"):
+        try:
+            rows = open(src).read().splitlines()[1:]
+        except OSError:
+            continue
+        for r in rows:
+            f = r.split()
+            if len(f) >= 8 and f[7] == m["vnc"] and f[5] == "03":
+                seen.add(f[6])
+    return len(seen)
 
 
 def _view_state(m: dict) -> str:
     if not m.get("gui"):
         return "no display"
     n = viewers(m)
-    return "viewer?" if n < 0 else "no viewer" if n == 0 else f"{n} viewer" + ("s" if n > 1 else "")
+    return "no viewer" if n == 0 else f"{n} viewer" + ("s" if n > 1 else "")
 
 
 def start(cmd: list[str], gui: bool = False, name: str | None = None, env: dict | None = None,
@@ -974,6 +982,10 @@ def _target(m: dict):
     app = _app(m)
     if app and hasattr(app, "session_target_meta"):
         app.session_target_meta(m, meta)
+    if app and hasattr(app, "session_verify"):
+        # the app check talks to the running program (Chrome: every tab answers), so B restores it
+        # running and pauses it again before answering A, instead of leaving it stopped until the commit
+        meta["verify_live"] = True
     return Target(
         kind="session", id=f"session:{m['id']}", title=f"{m['name']} (seethis session)",
         detail=detail, movable=not bad,
@@ -1003,7 +1015,7 @@ class SessionProvider:
             from seethis import viewer
             t.meta["viewer_was_open"] = bool(viewer.close_viewers(t.meta["vnc"]))
             # `seethis send --no-view` (or SEETHIS_NO_VIEW=1): B does not open a window
-            t.meta["view"] = os.environ.get("SEETHIS_NO_VIEW") != "1" and os.environ.get("SEETHIS_NO_VIEWER") != "1"
+            t.meta["view"] = os.environ.get("SEETHIS_NO_VIEW") != "1"  # SEETHIS_NO_VIEWER stays local to its machine
         app = _app(t.meta)
         if app and hasattr(app, "session_pre_dump"):
             app.session_pre_dump(t.meta)  # may add to t.meta (sent to B)
@@ -1023,6 +1035,10 @@ class SessionProvider:
         r = subprocess.run(priv_cmd("_restored", json.dumps(meta), str(pid)), capture_output=True, text=True)
         if r.returncode != 0:
             raise RuntimeError(f"session post_restore: {r.stderr.strip()}")
+
+    def post_commit(self, meta: dict, pid: int) -> None:
+        """B, after A committed and the restored tree was resumed: things that need the app live.
+        (Restores are left stopped until the commit, so an aborted move never ran here.)"""
         if meta.get("gui") and meta.get("view", True) and os.environ.get("SEETHIS_NO_VIEWER") != "1":
             try:
                 from seethis import viewer
