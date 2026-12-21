@@ -23,12 +23,12 @@ def check(cond, what):
 
 
 def probe_local(ip, port, gui=False, typ=None):
-    a = ["python3", os.path.join(HERE, "probe.py"), ip, str(port)] + (["gui"] if gui else []) + ([typ] if typ else [])
+    a = ["python3", os.path.join(HERE, "probe.py"), ip, str(port)] + ([m["vnc"]] if gui else []) + ([typ] if typ else [])
     return json.loads(subprocess.run(a, capture_output=True, text=True, check=True).stdout)
 
 
 def probe_b(ip, port, gui=False, typ=None):
-    a = f"python3 {BDIR}/tests/session/probe.py {ip} {port}" + (" gui" if gui else "") + (f" '{typ}'" if typ else "")
+    a = f"python3 {BDIR}/tests/session/probe.py {ip} {port}" + (f" {m['vnc']}" if gui else "") + (f" '{typ}'" if typ else "")
     return json.loads(subprocess.run(["ssh", B, a], capture_output=True, text=True, check=True).stdout)
 
 
@@ -39,7 +39,7 @@ S.exec_in(sid, ["python3", os.path.join(HERE, "netapp.py")])
 print(f"session {sid} at {ip} on {socket.gethostname()}")
 probe_local(ip, 47201)
 time.sleep(1.5)
-c = V.RFB(ip); c.click(300, 75); time.sleep(0.2); c.type(f"from {socket.gethostname()}"); c.close()
+c = V.RFB(m["vnc"]); c.click(300, 75); time.sleep(0.2); c.type(f"from {socket.gethostname()}"); c.close()
 time.sleep(3)
 g0, n0 = probe_local(ip, 47201, gui=True), probe_local(ip, 47202)
 print("A before:", g0["state"]["text"], "| net", {k: n0["state"][k] for k in ("dns_ok", "http_ok", "tcp_connects")})

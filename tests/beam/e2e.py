@@ -25,13 +25,17 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
-A_NAME, B_NAME = "archserver", "arch"            # how each side reaches the other with ssh
+# B: E2E_B (ssh name of B, default the laptop `arch`), E2E_B_DIR (checkout on B), E2E_A (how B reaches A)
+B_NAME = os.environ.get("E2E_B", "arch")
+A_NAME = os.environ.get("E2E_A", "archserver")
 A_SEETHIS = f"{REPO}/bin/seethis"
-B_DIR = "$HOME/seethis-dev/beam-core"
+B_DIR = os.environ.get("E2E_B_DIR", "$HOME/seethis-dev/beam-core")
 B_SEETHIS = f"{B_DIR}/bin/seethis"
 PORTS = "47100-47199"
 WD = "/dev/shm/bc-e2e"
 RESULTS: list[dict] = []
+A_HOST = os.uname().nodename
+B_HOST = subprocess.run(["ssh", B_NAME, "uname -n"], capture_output=True, text=True, timeout=30).stdout.strip()
 
 
 def sh(cmd: str, host: str = "A", check: bool = False, env: dict | None = None, timeout: int = 120) -> subprocess.CompletedProcess:
@@ -110,7 +114,7 @@ def sc_counter(tunnel: bool = False) -> bool:
     time.sleep(1.5)
     r2 = send("B", "counter.py", env) if r1.get("ok") else {"ok": False}
     time.sleep(1.0)
-    chk = check_counter(f"{WD}/out.txt", ["archserver", "bogdan", "archserver"], "A")
+    chk = check_counter(f"{WD}/out.txt", [A_HOST, B_HOST, A_HOST], "A")
     pid_a = pid_of(pat, "A")
     ok = bool(r1.get("ok") and r2.get("ok") and pid_a and all(v for k, v in chk.items() if k not in ("lines", "host_runs"))
               and (not tunnel or (r1.get("link") == "ssh" and r2.get("link") == "ssh")))
@@ -133,11 +137,11 @@ def sc_term() -> bool:
              'send:echo "V=$V x=$x PWD=$PWD HOST=$(una', r"expect:HOST=..una"]
     ok1 = sh(drive_a + " " + " ".join(shlex.quote(s) for s in steps)).returncode == 0
     r1 = send("A", name)
-    st_b = ["expect:HOST=..una", 'send:me -n)"\\r', f"expect:V=t{tag} x=42 PWD={WD} HOST=bogdan",
+    st_b = ["expect:HOST=..una", 'send:me -n)"\\r', f"expect:V=t{tag} x=42 PWD={WD} HOST={B_HOST}",
             'send:echo "back $V HOST=$(una', r"expect:back.*HOST=..una"]
     ok2 = r1.get("ok") and sh(drive_b + " " + " ".join(shlex.quote(s) for s in st_b), "B").returncode == 0
     r2 = send("B", name) if ok2 else {"ok": False}
-    st_a = ['send:me -n)"\\r', f"expect:back t{tag} HOST=archserver"]
+    st_a = ['send:me -n)"\\r', f"expect:back t{tag} HOST={A_HOST}"]
     ok3 = r2.get("ok") and sh(drive_a + " " + " ".join(shlex.quote(s) for s in st_a)).returncode == 0
     ok = bool(ok1 and ok2 and ok3)
     RESULTS.append({"scenario": "term", "ok": ok, "setup": ok1, "finished_on_B": bool(ok2), "finished_back_on_A": bool(ok3)})
