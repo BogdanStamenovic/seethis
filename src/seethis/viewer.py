@@ -259,12 +259,30 @@ def desktop_env(user: str) -> dict | None:
                           open(f"/proc/{p}/cmdline", "rb").read().split(b"\0"), _environ(p)))
         except (OSError, ValueError):
             continue
-    for sid in _logind_graphical(user):
+    virtual = {argv[argv.index(b"--wayland-display") + 1].decode() for p, c, argv, e in procs
+               if c == "gnome-shell" and b"--headless" in argv and b"--wayland-display" in argv}
+    logins = _logind_graphical(user)
+    for sid in logins:
         cands = [(c != "gnome-shell", p, e) for p, c, _, e in procs
                  if e.get("XDG_SESSION_ID") == sid and (e.get("WAYLAND_DISPLAY") or e.get("DISPLAY"))]
         if cands:
             _, p, e = sorted(cands)[0]
             return {"kind": f"login session {sid}", "env": {k: e[k] for k in keys if k in e}}
+    if logins:
+        # A systemd-managed GNOME (the laptop, GNOME 49) starts gnome-shell and the apps under the user
+        # manager: they carry no XDG_SESSION_ID, and the processes that do (gdm-wayland-session,
+        # gnome-session-init-worker) have no display. Take the display of a desktop process instead,
+        # as long as its socket is live and it is not a use-computer virtual desktop.
+        cands = []
+        for p, c, _, e in procs:
+            wd, rd = e.get("WAYLAND_DISPLAY"), e.get("XDG_RUNTIME_DIR", "")
+            if not wd or wd in virtual or not e.get("XDG_CURRENT_DESKTOP"):
+                continue
+            if os.path.exists(wd if wd.startswith("/") else os.path.join(rd, wd)):
+                cands.append((not e.get("DISPLAY"), int(p), e))
+        if cands:
+            _, p, e = sorted(cands)[0]
+            return {"kind": f"login session {logins[0]}", "env": {k: e[k] for k in keys if k in e}}
     for p, c, argv, e in procs:
         if c == "gnome-shell" and b"--headless" in argv and b"--wayland-display" in argv:
             wd = argv[argv.index(b"--wayland-display") + 1].decode()
