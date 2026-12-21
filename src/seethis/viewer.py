@@ -2,8 +2,9 @@
 
 The RFB client is small on purpose: it takes screenshots (raw encoding, 32 bpp) and sends key
 and pointer events, which is what the tests need to check a session by program rather than by
-eye. Sessions use SecurityType None and are only routable from the host they run on (the
-iptables chain drops new forwarded connections into the session subnet).
+eye. A session's VNC server listens only on a unix socket (RUN_DIR/vnc, mode 0600, in a 0700
+directory of the user), so SecurityType None is safe: only the user can connect. From another
+machine: ssh -L 5900:RUN_DIR/vnc HOST, then a VNC client on localhost:5900.
 """
 from __future__ import annotations
 
@@ -17,8 +18,14 @@ import zlib
 
 
 class RFB:
-    def __init__(self, host: str, port: int = 5900, timeout: float = 10, shared: bool = True):
-        self.s = socket.create_connection((host, port), timeout=timeout)
+    def __init__(self, addr: str, port: int = 5900, timeout: float = 10, shared: bool = True):
+        """addr: a unix socket path (a session's RUN_DIR/vnc) or a host name/address."""
+        if addr.startswith("/"):
+            self.s = socket.socket(socket.AF_UNIX)
+            self.s.settimeout(timeout)
+            self.s.connect(addr)
+        else:
+            self.s = socket.create_connection((addr, port), timeout=timeout)
         ver = self._n(12)
         if not ver.startswith(b"RFB "):
             raise OSError(f"not a VNC server: {ver!r}")
@@ -116,8 +123,8 @@ def png(path: str, w: int, h: int, bgrx: bytes) -> None:
                 + chunk(b"IDAT", zlib.compress(bytes(raw), 6)) + chunk(b"IEND", b""))
 
 
-def screenshot_png(host: str, port: int, path: str) -> tuple[int, int]:
-    c = RFB(host, port)
+def screenshot_png(addr: str, path: str, port: int = 5900) -> tuple[int, int]:
+    c = RFB(addr, port)
     try:
         fb = c.snapshot()
         png(path, c.w, c.h, fb)
@@ -130,7 +137,7 @@ def _viewer_argv(meta: dict) -> list[str]:
     exe = shutil.which("vncviewer")
     if not exe:
         raise RuntimeError("vncviewer not found (install tigervnc)")
-    return [exe, "-Shared", f"{meta['ns_ip']}::{5900}"]
+    return [exe, "-Shared", meta["vnc"]]
 
 
 def view(meta: dict) -> int:
@@ -138,8 +145,9 @@ def view(meta: dict) -> int:
     if not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
         env = desktop_env(meta.get("user") or os.environ.get("USER", ""))
         if not env:
-            print(f"seethis: no display here; connect a VNC client to {meta['ns_ip']}:5900 "
-                  f"(from another machine: ssh -L 5900:{meta['ns_ip']}:5900 THIS_HOST)", file=sys.stderr)
+            print(f"seethis: no display here; the session's VNC socket is {meta['vnc']} "
+                  f"(from another machine: ssh -L 5900:{meta['vnc']} THIS_HOST, then localhost:5900)",
+                  file=sys.stderr)
             return 1
         os.environ.update(env)
     return subprocess.call(_viewer_argv(meta))
@@ -189,9 +197,10 @@ def open_on_desktop(meta: dict) -> int | None:
     return p.pid
 
 
-def close_viewers(ns_ip: str) -> list[int]:
-    """Terminate this user's vncviewers that show the session at ns_ip (they would only show an
-    error after the move; B opens its own)."""
+def close_viewers(vnc: str) -> list[int]:
+    """Terminate this user's vncviewers that show the session at socket path VNC. They would only
+    show an error after the move (B opens its own), and a client connected over the unix socket
+    at dump time is an external peer that CRIU refuses."""
     me, out = os.getuid(), []
     for p in os.listdir("/proc"):
         if not p.isdigit():
@@ -202,8 +211,7 @@ def close_viewers(ns_ip: str) -> list[int]:
             argv = open(f"/proc/{p}/cmdline", "rb").read().split(b"\0")
         except OSError:
             continue
-        if argv and os.path.basename(argv[0]) == b"vncviewer" and any(
-                a.startswith(f"{ns_ip}::".encode()) or a.startswith(f"{ns_ip}:".encode()) for a in argv[1:]):
+        if argv and os.path.basename(argv[0]) == b"vncviewer" and vnc.encode() in argv[1:]:
             try:
                 os.kill(int(p), 15)
                 out.append(int(p))
