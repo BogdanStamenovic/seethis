@@ -61,7 +61,7 @@ L = Host("l", "laptop", "arch", f"{L_HOME}/seethis-dev/{BRANCH}", "arch")
 # the test VM (tests/e2e/vm.sh): sees the host's files, so it runs this very checkout
 # the VM sees host checkouts through a stale overlay: E2E_VM_REPO points it at a copy rsynced into the guest
 V = Host("v", "seethis-vm", "seethis-vm", os.environ.get("E2E_VM_REPO", REPO), "seethis-vm")
-DIRS = {"a2l": (A, L), "l2a": (L, A), "a2v": (A, V), "v2a": (V, A)}
+DIRS = {"a2l": (A, L), "l2a": (L, A), "a2v": (A, V), "v2a": (V, A), "a2v2a": (A, V, A), "a2l2a": (A, L, A)}
 
 
 class CaseError(Exception):
@@ -223,6 +223,10 @@ class CliTreeCase:
         time.sleep(1)
         return ctx
 
+    def repick(self, h, ctx):
+        # restored into a fresh pid ns: on the new host the tree has another pid, so another target id
+        ctx["pick"] = "tree:" + h.py("tests/e2e/cli_counter.py", "pid", ctx["token"]).strip()
+
     def before(self, h, ctx):
         return json.loads(h.py("tests/e2e/cli_counter.py", "state", ctx["token"]))
 
@@ -230,11 +234,15 @@ class CliTreeCase:
         s1 = json.loads(h.py("tests/e2e/cli_counter.py", "state", ctx["token"]))
         time.sleep(0.5)
         s2 = json.loads(h.py("tests/e2e/cli_counter.py", "state", ctx["token"]))
+        # the program's monotonic clock must continue: never backwards, and not ahead by more than the real
+        # (wall) time that passed plus 1 s (both machines' wall clocks are NTP/kvmclock synced)
+        dm, dw = s1["mono"] - pre["mono"], s1["wall"] - pre["wall"]
         checks = {"same process (token)": s1["token"] == pre["token"], "count kept": s1["n"] >= pre["n"],
+                  f"monotonic continues (+{dm:.1f} s over {dw:.1f} s wall)": 0 <= dm <= dw + 1,
                   "keeps counting": s2["n"] > s1["n"],
                   ("runs on the destination" if moved else "still on the source"): (s1["host"] != pre["host"]) == moved}
         bad = [k for k, v in checks.items() if not v]
-        return not bad, f"n {pre['n']}->{s1['n']}->{s2['n']} on {s1['host']}" + ("" if not bad else "; FAILED: " + ", ".join(bad))
+        return not bad, f"n {pre['n']}->{s1['n']}->{s2['n']} on {s1['host']}, monotonic +{dm:.1f} s / wall {dw:.1f} s" + ("" if not bad else "; FAILED: " + ", ".join(bad))
 
     def stop(self, h, ctx):
         h.sh(f"pkill -f 'cli_counter.py run {ctx['token']}$'", check=False)
@@ -329,7 +337,10 @@ def mb(x):
 
 
 def run_one(case, dname):
-    src, dst = DIRS[dname]
+    hops = DIRS[dname]
+    if len(hops) == 3:
+        return run_round(case, hops)
+    src, dst = hops
     row = {"case": case.name, "dir": f"{src.name} -> {dst.name}", "ok": False, "detail": "", "send": {}}
     ctx = None
     moved = False
@@ -368,6 +379,48 @@ def run_one(case, dname):
     finally:
         if ctx is not None and not ARGS.keep:
             for h in ((dst, src) if moved else (src, dst)):
+                try:
+                    case.stop(h, ctx)
+                except Exception:
+                    pass
+    return row
+
+
+def run_round(case, hops):
+    """A -> B -> A on one instance: checks after each hop; the second hop moves a tree that was itself restored."""
+    a, b, _ = hops
+    row = {"case": case.name, "dir": f"{a.name} -> {b.name} -> {a.name}", "ok": False, "detail": "", "send": {}}
+    if getattr(case, "expect_fail", False):
+        return None          # rollback cases are single-hop
+    ctx, where = None, a
+    try:
+        if V in hops:
+            A.sh(f"{REPO}/tests/e2e/vm.sh sync", check=False)
+        ctx = case.start(a)
+        pre = case.before(a, ctx)
+        res1 = send(a, b, ctx["pick"])
+        if not res1.get("ok"):
+            row["detail"], row["send"] = f"hop 1 failed: {res1.get('error', '')}"[:400], res1
+            return row
+        where = b
+        ok1, d1 = case.after(b, ctx, pre)
+        pre2 = case.before(b, ctx)
+        if hasattr(case, "repick"):
+            case.repick(b, ctx)
+        res2 = send(b, a, ctx["pick"])
+        row["send"] = res2
+        if not res2.get("ok"):
+            row["detail"] = f"hop 1 {'ok' if ok1 else 'FAIL'} ({d1}); hop 2 failed: {res2.get('error', '')}"[:500]
+            return row
+        where = a
+        ok2, d2 = case.after(a, ctx, pre2)
+        row["ok"] = ok1 and ok2
+        row["detail"] = f"hop 1 ({res1.get('freeze_to_running_s')} s): {d1} || hop 2: {d2}"
+    except Exception as e:
+        row["detail"] = f"{type(e).__name__}: {str(e)[:400]}"
+    finally:
+        if ctx is not None and not ARGS.keep:
+            for h in (where, a, b):
                 try:
                     case.stop(h, ctx)
                 except Exception:
@@ -430,6 +483,8 @@ def main():
     for c in cases:
         for d in ARGS.dirs.split(","):
             r = run_one(c, d)
+            if r is None:
+                continue
             rows.append(r)
             print(f"{'PASS' if r['ok'] else 'FAIL'} {r['case']} {r['dir']}: {r['detail']}", flush=True)
     t = table(rows)

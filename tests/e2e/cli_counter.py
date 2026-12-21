@@ -3,6 +3,7 @@
 
   cli_counter.py start        start a detached counter (setsid, output to /dev/null); prints {"pid", "token"}
   cli_counter.py state TOKEN  find the counter by its token, signal it and print its state: {"token", "n", "host"}
+  cli_counter.py pid TOKEN    print the counter's pid on this machine (it changes when the tree moves)
   cli_counter.py run TOKEN    (internal) the counter itself
 
 The counter keeps nothing open: on SIGUSR1 it writes /dev/shm/bg-e2e/cli-TOKEN.json and closes it, so the
@@ -27,7 +28,8 @@ def run(token):
         os.makedirs(DIR, exist_ok=True)
         p = f"{DIR}/cli-{token}.json"
         with open(p + ".tmp", "w") as f:
-            json.dump({"token": token, "n": n, "host": socket.gethostname()}, f)
+            json.dump({"token": token, "n": n, "host": socket.gethostname(),
+                       "mono": time.monotonic(), "wall": time.time()}, f)
         os.replace(p + ".tmp", p)
 
     signal.signal(signal.SIGUSR1, report)
@@ -65,6 +67,8 @@ def main(a):
                 break
             time.sleep(0.01)
         print(open(p).read())
+    elif a[0] == "pid":
+        print(find(a[1]))
     elif a[0] == "run":
         run(a[1])
 

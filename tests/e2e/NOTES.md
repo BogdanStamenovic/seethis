@@ -83,3 +83,13 @@ laptop does that. pids are offset (see 14). Data goes over the ssh tunnel when d
    spawn, which is why "Right moves the player" failed. Natively on the VM the game is normal. Earlier passes
    hid it: the old input check also accepted a round change. Fix asked of session-9d/core-98: a time
    namespace per session (CRIU restores its offsets). The suite now checks fps before vs after (within 30%).
+21. Memory (operator, 05:xx): qemu 2.5 GB + virtiofsd 1.1 GB on a box that OOMed twice, and virtiofsd with
+   `--cache always` kept deleted host files open (21 deleted fds incl. a /mnt/offload kinreply tree). vm.sh now:
+   refuses `up` unless MemAvailable >= VM + 2 GiB and SwapFree >= 1 GiB; forces virtiofsd `--cache never`
+   through a PATH shim (verified: 4/4 daemons); `down` waits for qemu and virtiofsd to be gone and prints
+   both counts; `batch FILE` runs all pending jobs in one boot (tests/e2e/vm-batch.txt) and always ends down.
+   My slip: testing the gate booted the VM for <1 min while "no VM" was in force; downed at once.
+22. Round trip A -> VM -> A (`--dirs a2v2a`): term passed both hops. cli-tree needed the new pick on B (the
+   restored tree has another pid there): cases may define repick(). cli-tree now also checks the program's
+   monotonic clock (never backwards, ahead by at most wall time + 1 s); a2v showed +11.2 s over 10.4 s wall,
+   i.e. no visible jump for a tree, unlike the session game (item 20): to be re-checked after core's timens fix.

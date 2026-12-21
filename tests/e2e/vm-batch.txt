@@ -1,0 +1,6 @@
+# Pending seethis-vm jobs, run in one boot with: tests/e2e/vm.sh batch tests/e2e/vm-batch.txt
+# One job per line: DIR :: COMMAND. Add yours, then tell games-a7. Gate: MemAvailable >= VM + 2 GiB, SwapFree >= 1 GiB.
+/home/bodas/data/seethis-wt/games :: python3 tests/e2e/run.py --dirs a2v,v2a,a2v2a
+/home/bodas/data/seethis-wt/chrome :: git checkout -q beam-chrome && rsync -a --delete --exclude .venv ./ seethis-vm:seethis-dev/beam-chrome/ && E2E_VM_REPO=/home/bodas/seethis-dev/beam-chrome python3 tests/e2e/run.py --cases chrome-session-local,chrome-carry --dirs a2v,v2a --no-write
+# session-9d: tk + net round trip (command to be added)
+# core-98: timens A->VM->A (command to be added)
