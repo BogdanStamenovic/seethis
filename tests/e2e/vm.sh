@@ -46,6 +46,21 @@ Host seethis-vm
 EOF
 }
 
+hide_secrets() {
+  # Operator's rule (2026-12-21): the guest must not SEE secrets. Its root is the host fs, so cover them
+  # first thing after boot: empty tmpfs over secret dirs, /dev/null over secret files. Guest-only mounts.
+  { find $HOME/data /mnt/offload -maxdepth 5 \( -name node_modules -o -name .git -o -name .venv \) -prune -o \
+      \( -name ".env" -o -name ".env.*" -o -name "*.env" -o -name "*.pem" -o -name "*.key" -o -name "credentials*.json" \) -type f -print 2>/dev/null
+    for f in $HOME/.ssh/*; do case $f in *.pub|*/known_hosts*|*/config*|*/authorized_keys*) ;; *) [ -f "$f" ] && echo "$f";; esac; done
+    for f in .netrc .git-credentials .pgpass .msmtprc .docker/config.json; do [ -f "$HOME/$f" ] && echo "$HOME/$f"; done
+  } > /dev/shm/bg-vm-hide.txt
+  vssh 'set -e; for d in $HOME/data/hotline $HOME/.config $HOME/.claude $HOME/.local/share/keyrings $HOME/.gnupg $HOME/.password-store $HOME/.aws $HOME/.kube; do
+      [ -d "$d" ] && ! mountpoint -q "$d" && sudo -n mount -t tmpfs -o size=1m,mode=0700 seethis-vm-hidden "$d"; done
+    n=0; while read -r f; do [ -f "$f" ] || continue; sudo -n mount --bind /dev/null "$f" && n=$((n+1)); done; echo "seethis-vm: hid $n secret files"' < /dev/shm/bg-vm-hide.txt
+  rm -f /dev/shm/bg-vm-hide.txt
+  vssh 'test ! -s $HOME/data/hotline/.env && test -z "$(ls -A $HOME/.claude)"' || { echo "vm.sh: secrets still visible in the guest, powering it off"; vssh 'sudo -n poweroff -f'; exit 1; }
+}
+
 prepare() {
   # inside the guest, all into its overlays (never the host's files):
   # - pid_max like the host's, so restored PIDs (archserver hands out ~2.3M) fit
@@ -76,7 +91,7 @@ up)
   fi
   for i in $(seq 90); do vssh true 2>/dev/null && break; sleep 1; done
   vssh true || { echo "vm.sh: guest did not come up"; tail -20 $LOG; exit 1; }
-  host_key; prepare; ssh_config
+  hide_secrets; host_key; prepare; ssh_config
   echo "seethis-vm up: $(vssh 'echo $(uname -n) kernel $(uname -r), $(nproc) cpus, $(free -m | awk "/Mem/{print \$2}") MB, boot $(cat /proc/sys/kernel/random/boot_id)')" ;;
 down)
   vssh 'sudo -n poweroff -f' 2>/dev/null; sleep 2; tmux kill-session -t $SESS 2>/dev/null; echo "seethis-vm down" ;;
