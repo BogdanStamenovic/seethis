@@ -9,6 +9,6 @@
 /home/bodas/data/seethis-wt/session :: python3 tests/session/send_roundtrip.py seethis-vm /home/bodas/seethis-dev/beam-session archserver
 /home/bodas/data/seethis-wt/session :: ssh seethis-vm 'cd /home/bodas/seethis-dev/beam-session && python3 tests/session/send_roundtrip.py archserver /home/bodas/data/seethis-wt/session seethis-vm'
 /home/bodas/data/seethis-wt/session :: python3 tests/session/tmpfile_move.py seethis-vm /home/bodas/seethis-dev/beam-session archserver
-/home/bodas/data/seethis-wt/session :: tests/session/first_five.sh seethis-vm /home/bodas/seethis-dev/beam-session > /tmp/claude-1000/bs-first-five.txt 2>&1; rc=$?; tail -5 /tmp/claude-1000/bs-first-five.txt; exit $rc
-/home/bodas/data/seethis-wt/core :: .venv/bin/python tests/beam/handover.py > /tmp/claude-1000/bc-batch14.txt 2>&1; rc=$?; tail -2 /tmp/claude-1000/bc-batch14.txt; exit $rc
+/home/bodas/data/seethis-wt/session :: tests/session/first_five.sh seethis-vm /home/bodas/seethis-dev/beam-session > /mnt/offload/bs-logs/first-five.txt 2>&1; rc=$?; tail -5 /mnt/offload/bs-logs/first-five.txt; exit $rc
+/home/bodas/data/seethis-wt/core :: .venv/bin/python tests/beam/handover.py > /mnt/offload/bg-e2e-logs/b14/bc-handover.txt 2>&1; rc=$?; tail -2 /mnt/offload/bg-e2e-logs/b14/bc-handover.txt; exit $rc
 /home/bodas/data/seethis-wt/core :: E2E_B=seethis-vm .venv/bin/python tests/beam/picker_pty.py
