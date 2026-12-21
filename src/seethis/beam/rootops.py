@@ -847,7 +847,11 @@ if __name__ == "__main__":
     verb, path = sys.argv[1], sys.argv[2]
     spec = json.load(open(path))
     try:
-        out = {"restore": restore, "dump": dump, "local_restore": local_restore, "unlock": unlock, "sweep": sweep}[verb](spec)
+        out = {"restore": restore, "dump": dump, "local_restore": local_restore, "unlock": unlock, "sweep": sweep,
+               # hib.py (hibernate/resume, no pid ns): the same key handling as a move
+               "pkeys_record": lambda sp: pkeys_record(sp["img"], [int(x) for x in sp["tree"]]),
+               "pkeys_after": lambda sp: dict(pkeys_after_restore(sp["img"], int(sp["pid"]), bool(sp.get("resume"))),
+                                              ok=True)}[verb](spec)
     except SystemExit as e:
         out = {"ok": False, "error": str(e)}
     except Exception as e:
