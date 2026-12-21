@@ -237,3 +237,28 @@ Earlier VM run (7/7, before the pid ns change) had the same shape: 0.18-0.48 s.
   - the speed work above;
   - the laptop round (laptop unreachable all night);
   - CLOCK_MONOTONIC_RAW jumps across machines (+1.5/-1.3 s), waiting on manager-27's decision whether RAW becomes informational.
+
+## 30. Laptop round, both directions (2026-12-21 11:20-11:50 CET, main ac4df86 on all three)
+
+- How it ran: tests/beam/laptop-round.sh on archserver (B=arch), then the same script on the laptop
+  (B=archserver), under the shared /tmp/seethis-laptop-round.lock. No VM.
+- Results, both directions: ttyjob, counter, term, rollback, tunnel and tcp-rollback PASS;
+  handover.py 20/20. Every case added 0 CRIU lock rules.
+- Stopped times:
+
+  | Direction | A->B | B->A | picker |
+  |---|---|---|---|
+  | archserver -> laptop | 0.32-0.36 s | 0.30-0.44 s | 0.31-0.33 s |
+  | laptop -> archserver | 0.30-0.50 s | 0.31-0.36 s | 0.41 s |
+
+- Dead end: picker_pty failed from archserver only. With a single candidate, `seethis send` asks
+  [Y/n] instead of opening fzf. The test typed its filter there and the move was cancelled. On the
+  laptop other targets existed, so fzf opened. Fixed in the test (268befb): a decoy sleep in the
+  test's dir keeps the picker open. 2/2 PASS to the laptop after the fix.
+- clock: MONOTONIC and BOOTTIME have no step. MONOTONIC_RAW steps by about the uptime difference:
+  +2.47/-2.27 s from archserver, -2.13/+2.49 s from the laptop. Cause: time namespaces offset only
+  MONOTONIC and BOOTTIME (time_namespaces(7)), so no fix exists on our side.
+- Decision (manager-27, option 2): e2e.py clock now reports RAW as a KNOWN LIMITATION line with
+  the measured step. It still fails if MONOTONIC or BOOTTIME step. Re-run to the laptop: PASS,
+  with RAW +2.494/-2.287 s reported.
+- Logs: /mnt/offload/bc-logs/laptop/
