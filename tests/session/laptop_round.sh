@@ -5,8 +5,8 @@
 # pre-staging of differing libraries. It gets this checkout rsynced to ~/seethis-dev/beam-session (the
 # same code on both sides: protocol 2 refuses a peer that differs) with its own venv.
 # view_follow runs with desktop "none": the viewer opens on the laptop's real login for a few seconds,
-# and nothing drives or screenshots that screen. Cross-machine audio is not run: it plays a 440 Hz tone
-# out of the laptop's speakers.
+# and nothing drives or screenshots that screen. Audio plays into a temporary null sink, never a speaker;
+# if loading that sink would take over the laptop's default output, the test stops instead.
 set -u
 L=${1:-arch}
 A_DIR=$(cd "$(dirname "$0")/../.." && pwd)
@@ -26,5 +26,7 @@ ssh "$L" "cd $B_DIR && bin/seethis doctor archserver" | tail -5
 step roundtrip-from-archserver python3 "$A_DIR/tests/session/send_roundtrip.py" "$L" "$B_DIR" archserver
 step roundtrip-from-laptop ssh "$L" "cd ~ && python3 $B_DIR/tests/session/send_roundtrip.py archserver $A_DIR $L"
 step viewer-on-laptop ssh "$L" "cd ~ && A_DIR=$A_DIR python3 $B_DIR/tests/session/view_follow.py archserver $L none"
+# silent: the tone plays into a temporary null sink on each machine, unloaded at the end
+step audio python3 "$A_DIR/tests/session/audio_move.py" "$L" "$B_DIR" archserver
 echo "logs: $LOG"
 exit $rc
