@@ -27,18 +27,125 @@ def full(nsp):
     return chrome._in_netns(nsp, "full", {"extra": X}, timeout=120)
 
 
+FIELDS_LOOP = r"""
+  const fields = [];
+  for (const el of document.querySelectorAll('input, textarea, select, [contenteditable=""], [contenteditable="true"]')) {
+    const t = (el.type || '').toLowerCase();
+    if (t === 'file' || t === 'hidden' || t === 'submit' || t === 'button' || t === 'reset' || t === 'image') continue;
+    const f = {sel: PATH, tag: el.tagName.toLowerCase(), type: t};
+    if (el.isContentEditable && el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA') { f.html = el.innerHTML; if (!f.html) continue; }
+    else if (t === 'checkbox' || t === 'radio') { if (el.checked === el.defaultChecked) continue; f.checked = el.checked; }
+    else if (el.tagName === 'SELECT') { const sel = [...el.options].map(o => o.selected); if (sel.every((s, i) => s === el.options[i].defaultSelected)) continue; f.selected = sel; }
+    else { if (el.value === el.defaultValue) continue; f.value = el.value; }
+    fields.push(f);
+  }"""
+PATHFN = r"""
+  const path = (el) => {
+    if (el.id) return '#' + CSS.escape(el.id);
+    const parts = [];
+    while (el && el.nodeType === 1 && el !== document.documentElement) {
+      if (el.id) { parts.unshift('#' + CSS.escape(el.id)); break; }
+      let i = 1, s = el;
+      while ((s = s.previousElementSibling)) if (s.tagName === el.tagName) i++;
+      parts.unshift(el.tagName.toLowerCase() + ':nth-of-type(' + i + ')');
+      el = el.parentElement;
+    }
+    return parts.join(' > ');
+  };"""
+VARIANTS = [
+    "(() => {" + FIELDS_LOOP.replace("PATH", "''") + " return fields.length; })()",
+    "(() => {" + PATHFN + " return [...document.querySelectorAll('input, textarea, select')].map(path).length; })()",
+    "(() => {" + PATHFN + FIELDS_LOOP.replace("PATH", "path(el)") + " return fields.length; })()",
+    "(() => { const a = document.activeElement; return [a && a.id, a.selectionStart, a.selectionEnd, scrollX, scrollY, location.href, document.title]; })()",
+    "(() => {" + PATHFN + FIELDS_LOOP.replace("PATH", "path(el)") + " const a = document.activeElement; return {fields, f: a && path(a), s: [scrollX, scrollY]}; })()",
+]
+BISECT = [
+    "CSS.escape('name')",
+    "document.querySelectorAll('input, textarea, select').length",
+    "document.querySelectorAll('[contenteditable=\"\"], [contenteditable=\"true\"]').length",
+    "[...document.querySelectorAll('input')].map(e => e.type + ':' + e.value).join('|')",
+    "[...document.querySelectorAll('input')].map(e => e.defaultValue).join('|')",
+    "[...document.querySelectorAll('input')].map(e => e.checked + '' + e.defaultChecked).join('|')",
+    "document.getElementById('notes').value.length",
+    "document.getElementById('notes').defaultValue.length",
+    "[...document.querySelectorAll('select')].map(s => [...s.options].map(o => o.selected + '' + o.defaultSelected).join()).join('|')",
+    "document.getElementById('rich') && document.getElementById('rich').isContentEditable",
+    "document.getElementById('rich') && document.getElementById('rich').innerHTML.length",
+    "[...document.querySelectorAll('input, textarea, select')].map(e => e.isContentEditable).join()",
+    "document.getElementById('notes').selectionEnd",
+    "[scrollX, scrollY]",
+]
+LAYOUT = ["scrollY", "document.getElementById('notes') ? document.getElementById('notes').selectionStart : -1",
+          "document.body.offsetHeight", "document.title"]
 PROBES = ["1+1", "history.length", "sessionStorage.length", "document.cookie.length", "localStorage.length",
           "document.activeElement && document.activeElement.id", "document.querySelectorAll('input,select,textarea').length"]
 
 
-def probe(nsp):
+def timeline(nsp, secs):
+    """'1+1' on each tab once a second, nothing else touching the pages: does a tab die by itself?"""
+    pages = [p for p in chrome._in_netns(nsp, "pages", {})["pages"] if p["url"].startswith("http")]
+    dead, t0 = {}, time.time()
+    while time.time() - t0 < secs:
+        for p in pages:
+            k = p["url"].split("/", 3)[-1]
+            if k in dead:
+                continue
+            try:
+                chrome._in_netns(nsp, "eval1", {"tid": p["id"], "expr": "1+1"}, timeout=12)
+            except Exception:  # noqa: BLE001
+                dead[k] = round(time.time() - t0, 1)
+        time.sleep(1)
+    return {"secs": secs, "died_at": dead}
+
+
+def steps(nsp):
+    """The full snapshot's parts one by one, each followed by a liveness check of every tab."""
+    from seethis.adapters import cdp
+    pages = [p for p in chrome._in_netns(nsp, "pages", {})["pages"] if p["url"].startswith("http")]
+    out = []
+    parts = []
+    for p in pages:
+        k = p["url"].split("/", 3)[-1]
+        parts += [(f"{k}:history", "history", {"tid": p["id"]}), (f"{k}:capture", "eval1", {"tid": p["id"], "expr": cdp.CAPTURE_JS}),
+                  (f"{k}:storage", "eval1", {"tid": p["id"], "expr": "({ls: Object.assign({}, localStorage), ss: Object.assign({}, sessionStorage)})"}),
+                  (f"{k}:extra", "eval1", {"tid": p["id"], "expr": X})]
+    parts.append(("browser:cookies", "cookies", {}))
+    if os.environ.get("CYC_BISECT"):
+        if os.environ.get("CYC_BISECT") == "loop":
+            g = [p for p in pages if p["url"].endswith("/page/2")][0]
+            loops = ["(() => { let s = 0; for (let i = 0; i < 100; i++) s += i; return s; })()",
+                     "(() => { let s = 0; for (let i = 0; i < 1e5; i++) s += i; return s; })()",
+                     "(() => { let s = 0; for (let i = 0; i < 1e8; i++) s += i; return s; })()"]
+            parts = [(f"page2:loop{i}", "eval1", {"tid": g["id"], "expr": e}) for i, e in enumerate(loops)] + parts
+        f = [p for p in pages if p["url"].endswith("/form")][0]
+        parts = parts if os.environ.get("CYC_BISECT") == "loop" else [(f"form:V{i}", "eval1", {"tid": f["id"], "expr": e}) for i, e in enumerate(VARIANTS)] + parts
+    for name, op, arg in parts:
+        t = time.time()
+        try:
+            chrome._in_netns(nsp, op, arg, timeout=12); r = "ok"
+        except Exception as ex:  # noqa: BLE001
+            r = "ERR " + str(ex)[-50:]
+        alive = {}
+        for p in pages:
+            try:
+                chrome._in_netns(nsp, "eval1", {"tid": p["id"], "expr": "1+1"}, timeout=12); alive[p["url"][-6:]] = 1
+            except Exception:  # noqa: BLE001
+                alive[p["url"][-6:]] = 0
+        out.append([name, r, round(time.time() - t, 2), alive])
+        print(json.dumps({"step": out[-1]}), flush=True)
+        if 0 in alive.values():
+            break
+    return out
+
+
+def probe(nsp, exprs=None):
     """Each tab, each sync-IPC-ish expression on its own, short timeouts: which one kills a tab."""
     out = {}
     for p in chrome._in_netns(nsp, "pages", {})["pages"]:
         if not p["url"].startswith("http"):
             continue
         row = []
-        for e in PROBES:
+        for e in exprs or PROBES:
             t = time.time()
             try:
                 v = chrome._in_netns(nsp, "eval1", {"tid": p["id"], "expr": e}, timeout=12)["value"]
@@ -117,8 +224,22 @@ def cycle(sid: str) -> dict:
             res["error"] = f"verify: {type(e).__name__}: {e}"[:600]
             return res
         res["verify_s"] = round(time.time() - t2, 3)
+        # core since 3112c79: verify live, pause, answer A; A commits; B resumes and runs post_commit
+        from seethis.beam import handover
+        handover.pause(r["pid"])
+        time.sleep(0.5)
+        handover._signal(r["pid"], signal.SIGCONT)
+        t3 = time.time()
+        if hasattr(prov, "post_commit"):
+            prov.post_commit(meta, r["pid"])
+        res["post_commit_s"] = round(time.time() - t3, 2)
         print(json.dumps({"progress": "verified", "verify": res["verify"], "restore_s": res["restore_s"]}), flush=True)
-        res["probe"] = probe(f"/run/netns/{meta['netns']}")
+        nsb = f"/run/netns/{meta['netns']}"
+        res["timeline"] = timeline(nsb, int(os.environ.get("CYC_IDLE", "30")))
+        print(json.dumps({"progress": "idle-polled", "timeline": res["timeline"]}), flush=True)
+        res["probe"] = probe(nsb, PROBES + LAYOUT)
+        print(json.dumps({"progress": "probed", "probe": res["probe"]}), flush=True)
+        res["steps"] = steps(nsb)
         print(json.dumps({"progress": "probed", "probe": res["probe"]}), flush=True)
         time.sleep(2)
         nsb = f"/run/netns/{meta['netns']}"
