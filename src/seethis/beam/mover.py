@@ -325,7 +325,8 @@ def freeze_and_ship(link: Link, t: Target, info, carry: list[str], img: str, wd:
                         # restored earlier into a pid ns of its own: dump from inside it, by its ns pid,
                         # so the ns is criu's own and not part of the image
                         "pidns": f"/proc/{t.root_pid}/ns/pid" if info.pidns else None,
-                        "ns_root": proc.ns_pid(t.root_pid) if info.pidns else None}, wd)
+                        "ns_root": proc.ns_pid(t.root_pid) if info.pidns else None,
+                        "tree": list(info.pids)}, wd)
     st["dump_s"] = d.get("dump_s")
     if not d["ok"]:
         e = MoveError(d["error"])
@@ -589,6 +590,10 @@ def restore_here(plan: dict, prov, meta: dict, stage: str) -> dict:
                     r["error"] += f"; failed_restore hook: {e}"
             return r
         try:
+            if r.get("pkeys_missing") or r.get("pkeys_error"):
+                # it would crash at its next pkey_mprotect (V8: SIGTRAP); A's original is the safe copy
+                raise RuntimeError(f"could not give the restored processes their memory protection keys back: "
+                                   f"{r.get('pkeys_missing') or r.get('pkeys_error')}")
             prov.post_restore(meta, r["pid"])
             verify = getattr(prov, "verify_restore", None)
             if verify:
