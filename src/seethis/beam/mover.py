@@ -79,7 +79,7 @@ def send_criu(link: Link, t: Target, prov, dry_run: bool = False) -> dict:
     info = None
     try:
         t0 = time.time()
-        info = proc.inspect(t.root_pid)
+        info = proc.inspect(t.root_pid, t.meta.get("pids"), own_netns=bool(t.meta.get("netns_path")))
         if info.blockers:
             raise MoveError("cannot move: " + "; ".join(info.blockers))
         carry = sorted(p for p, o in info.open_files.items() if o["write"])
@@ -255,6 +255,8 @@ def restore_here(plan: dict, prov, meta: dict, stage: str) -> dict:
     mid = plan["id"]
     t = Target.from_json(plan["target"])
     try:
+        if os.environ.get("SEETHIS_FAULT") == "restore":
+            raise RuntimeError("SEETHIS_FAULT=restore: failing the restore on purpose (test)")
         carried = carry_in(stage, mid)
         extra = prov.prepare_restore(meta) or {}
         spec = {"img": os.path.join(stage, "img"), "stage": stage,
