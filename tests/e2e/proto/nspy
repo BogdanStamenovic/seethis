@@ -1,0 +1,3 @@
+#!/bin/bash
+# nspy NETNS script.py args...: run python as the user inside a netns, with the package on the path
+NS=$1; shift; exec sudo -n nsenter --net=/run/netns/$NS setpriv --reuid=bodas --regid=bodas --init-groups env PYTHONPATH=/home/bodas/data/seethis-wt/chrome/src python3 "$@"
