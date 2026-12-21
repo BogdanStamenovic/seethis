@@ -5,6 +5,15 @@ Each row is a fresh instance moved once with the real `seethis send HOST --pick 
 
 - seethis-vm is a virtme-ng guest on archserver (tests/e2e/vm.sh): own kernel instance and PID space, private /run and /dev/shm, but it sees the host's files, so every library is identical and the pre-staging of differing files ("pre-staged" column) is NOT exercised. Its pids are NOT offset (VM_PID_OFFSET unset): a fresh guest's low pids are taken on archserver, so the VM -> archserver rows exercise restore into a fresh pid ns. Data goes through the ssh tunnel (slirp), not direct TCP.
 
+**Update, batches 15-16 (06:50-07:00Z, main 60d3fec; batch 16 from chrome-a0's and session-9d's worktrees):**
+- chrome-session-local a2v, v2a PASS, with the post-commit hook split and the late check ("3 ok, repaired []").
+- game-aliens a2v, v2a, x2 each: 4/4 PASS; freeze -> running 0.93-1.09 s (manager-27's read of the send logs).
+- session-9d first_five.sh (the README walkthrough: doctor, run, sessions, list, send to the VM, send back,
+  stop): PASS in batch 16, back move freeze -> running 0.949 s. Output /mnt/offload/bg-e2e-logs/first-five-0800.txt.
+- core handover 20/20.
+- OPEN: chrome-carry v2a FAIL: the carry TEST's own Xvnc segfaults in the guest (signal 11), while session.py's
+  Xvnc works there. A test-rig problem, not seethis; chrome-a0 has it.
+
 **Open observation, batch 15 (07:51, main 60d3fec):** aliens moved VM -> archserver showed fps 40 -> 23 and
 16 -> 13 in the 1.5 s right after arrival, while archserver -> VM held 40 (cap). Not the new post-commit late
 hook: for these moves its log says it ran 0.0 s. Not a speed-up, so not the clock bug the check guards
