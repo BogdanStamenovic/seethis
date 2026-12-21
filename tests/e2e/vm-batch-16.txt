@@ -1,0 +1,3 @@
+# Batch 16: one chrome-carry v2a rerun from chrome-a0's worktree (9bb675a: the start error says whether the
+# test's Xvnc stayed alive). Run with STOP_AT=07:35Z.
+/home/bodas/data/seethis-wt/chrome :: python3 tests/e2e/run.py --cases chrome-carry --dirs v2a --no-write
