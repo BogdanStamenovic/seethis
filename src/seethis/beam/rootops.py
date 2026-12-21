@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import shutil
 import subprocess
 import sys
@@ -67,6 +68,61 @@ def _mkdir_owned(d: str, uid: int, gid: int = -1) -> None:
         os.chown(m, uid, gid)
 
 
+def adopt_orphan_sessions(img: str) -> int:
+    """Give every session whose leader is not in the image a new leader from inside it. Returns how many.
+
+    Chrome's crashpad handler (any daemon that double-forks with setsid in between) has a session whose
+    leader exited long ago. CRIU restores such a task under a temporary helper that plays the leader and
+    then exits; the task is orphaned at that moment, before CRIU has given the tree's root back its
+    PR_SET_CHILD_SUBREAPER, so it is adopted by the pid ns init (or by systemd without a pid ns) instead
+    of the root. It is then outside the tree, and the next move refuses (its unix socket points outside).
+    Here the topmost task of such a session becomes its leader (sid = pgid = its own pid, as if it had
+    called setsid itself; manager-27's shape): CRIU then restores it with setsid, needs no helper, and
+    nothing is orphaned. Its session stays its own, so a terminal's signals still do not reach it.
+    A dead process group leader inside a live session is the same story for pgid. The root's own session
+    is never touched (a shell job's session lives outside the tree on purpose, --shell-job handles it).
+    Uses crit (shipped with criu); without crit nothing changes and the old behaviour stays.
+    """
+    pst = os.path.join(img, "pstree.img")
+    env = dict(os.environ, PATH=CRIU_PATH)
+    if not (os.path.exists(pst) and shutil.which("crit", path=CRIU_PATH)):
+        return 0
+    r = subprocess.run(["crit", "decode", "-i", pst], capture_output=True, text=True, env=env)
+    if r.returncode:
+        return 0
+    d = json.loads(r.stdout)
+    ents = d["entries"]
+    by = {e["pid"]: e for e in ents}
+    root = next((e for e in ents if not e.get("ppid")), ents[0])
+
+    def topmost(key: str, val: int) -> dict:
+        # first task (parents come before children in pstree.img) whose parent is not in the same group
+        return next(e for e in ents if e[key] == val and by.get(e.get("ppid"), {}).get(key) != val)
+
+    n = 0
+    for sid in sorted({e["sid"] for e in ents} - set(by) - {root["sid"]}):
+        lead = topmost("sid", sid)["pid"]
+        for e in ents:
+            if e["sid"] == sid:
+                e["sid"] = lead
+                if e["pgid"] == sid or e["pgid"] not in by:
+                    e["pgid"] = lead
+        n += 1
+    for pg in sorted({e["pgid"] for e in ents} - set(by) - {root["pgid"]}):
+        lead = topmost("pgid", pg)
+        if lead["sid"] != root["sid"] or lead["sid"] in by:
+            for e in ents:
+                if e["pgid"] == pg and e["sid"] == lead["sid"]:
+                    e["pgid"] = lead["pid"]
+            n += 1
+    if n:
+        r = subprocess.run(["crit", "encode", "-o", pst + ".new"], input=json.dumps(d), capture_output=True, text=True, env=env)
+        if r.returncode:
+            return 0
+        os.replace(pst + ".new", pst)
+    return n
+
+
 def restore(spec: dict) -> dict:
     img, stage, log = spec["img"], spec["stage"], spec["img"] + "/restore.log"
     for d in spec.get("mkdirs", []):
@@ -106,6 +162,7 @@ def restore(spec: dict) -> dict:
         os.setns(fd, os.CLONE_NEWNET)
         os.close(fd)
     pidfile = img + "/restored.pid"
+    adopted = adopt_orphan_sessions(img)
     cmd = ["criu", "restore", "-d", "-D", img, "-o", log, "--pidfile", pidfile, *_no_plugins(), *spec.get("args", [])]
     # systemd-run only where systemd is init (its own documented check); a VM/container without it restores plainly
     if spec.get("unit") and shutil.which("systemd-run") and os.path.isdir("/run/systemd/system"):
@@ -125,8 +182,9 @@ def restore(spec: dict) -> dict:
         r = subprocess.run(cmd, capture_output=True, text=True, env=env)
     if r.returncode:
         return {"ok": False, "error": f"criu restore failed ({r.returncode}): {r.stderr.strip()[-300:]}\n{log_errors(log)}"}
-    pid = host_pid or int(open(pidfile).read().strip())
-    out = {"ok": True, "pid": pid, "criu_s": round(time.time() - t0, 3), "binds": nb, "overlays": no}
+    # in a pid ns the pidfile holds the ns pid, which names another process on the host: never use it
+    pid = host_pid if spec.get("pidns", True) else int(open(pidfile).read().strip())
+    out = {"ok": True, "pid": pid, "criu_s": round(time.time() - t0, 3), "binds": nb, "overlays": no, "sessions_adopted": adopted}
     if host_pid:
         out["pidns"] = True
         out["ns_pid"] = int(open(pidfile).read().strip())
@@ -210,24 +268,35 @@ def restore_in_new_pidns(cmd: list[str], env: dict, pidfile: str, adopt_tty: str
         return rc or 95, err, None
     ns_pid = int(open(pidfile).read().strip())
     host = None
-    for _ in range(50):  # the restored root is reparented to the init once criu exits
+    def hread(path: str) -> str:
         try:
-            with open(f"{init}/task/{init}/children", opener=lambda p, f: os.open(p, f, dir_fd=hostproc)) as fh:
-                kids = [int(x) for x in fh.read().split()]
+            with open(path, opener=lambda p, f: os.open(p, f, dir_fd=hostproc)) as fh:
+                return fh.read()
         except OSError:
-            kids = []
-        for k in kids:
-            try:
-                with open(f"{k}/status", opener=lambda p, f: os.open(p, f, dir_fd=hostproc)) as fh:
-                    st = fh.read()
-            except OSError:
+            return ""
+
+    # Search every descendant of the ns init, not only its children: a shell job is restored under the
+    # pty holder (init -> holder -> program). Missing that once returned the ns pid, a different process
+    # on the host, and the handover then stopped/continued that stranger (ttyjob, VM batch 2).
+    for _ in range(100):
+        todo, seen = [init], set()
+        while todo and not host:
+            p = todo.pop()
+            if p in seen:
                 continue
-            nsp = next((l.split()[1:] for l in st.splitlines() if l.startswith("NSpid:")), [])
-            if nsp and int(nsp[-1]) == ns_pid:
-                host = k
+            seen.add(p)
+            todo += [int(x) for x in hread(f"{p}/task/{p}/children").split()]
+            if p != init:
+                nsp = next((l.split()[1:] for l in hread(f"{p}/status").splitlines() if l.startswith("NSpid:")), [])
+                if len(nsp) >= 2 and int(nsp[-1]) == ns_pid:
+                    host = p
         if host:
             break
         time.sleep(0.02)
+    if not host:
+        os.close(hostproc)
+        os.kill(init, signal.SIGKILL)  # ends the whole pid ns: a copy we cannot name must not stay behind
+        return 93, f"restored, but its root (ns pid {ns_pid}) was not found under the pid ns init {init}", None
     os.close(hostproc)
     return 0, "", host
 
@@ -252,6 +321,13 @@ def restore_onto_new_pty(cmd: list[str], env: dict, sock: str, uid: int, gid: in
             os.setsid()
             master, slave = os.openpty()
             fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+            # Subreaper, so the job reparents to us (same session) when criu exits, not to the pid ns init
+            # (outside the session). Otherwise its process group is orphaned while it is stopped (restored
+            # --leave-stopped until A commits), and the kernel kills it with SIGHUP (POSIX orphaned
+            # process group rule; criu warns "Stopped and detached shell job will get SIGHUP from OS").
+            # The flag survives the exec into the holder below.
+            import ctypes
+            ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0)  # PR_SET_CHILD_SUBREAPER
             p = subprocess.run([*cmd, "--shell-job"] if "--shell-job" not in cmd else cmd,
                                stdin=slave, stdout=slave, stderr=subprocess.PIPE, env=env, text=True)
             os.write(wfd, f"{p.returncode}\n{p.stderr[-300:]}".encode())
@@ -344,6 +420,7 @@ def local_restore(spec: dict) -> dict:
     """Rollback on A: same machine, so no staging or mount ns needed."""
     img, log = spec["img"], spec["img"] + "/rollback.log"
     pidfile = img + "/rollback.pid"
+    adopt_orphan_sessions(img)
     cmd = ["criu", "restore", "-d", "-D", img, "-o", log, "--pidfile", pidfile, *_no_plugins(), *spec.get("args", [])]
     if spec.get("netns"):
         cmd = ["nsenter", f"--net={spec['netns']}", *cmd]

@@ -71,7 +71,17 @@ def session_argv(profile: str, urls: list[str], extra: list[str] | None = None) 
             "--disable-session-crashed-bubble", "--hide-crash-restore-bubble",
             # Chrome's on-device model service picked the host GPU over Vulkan in the prototype
             "--disable-features=OptimizationGuideOnDeviceModel,OnDeviceModelPerformanceParams,WebGPUService",
-            *(extra or []), *urls]
+            *JIT_FLAGS(), *(extra or []), *urls]
+
+
+def JIT_FLAGS() -> list[str]:  # noqa: N802
+    """V8 runs interpreter-only in a movable session. Measured 2026-12-21 (tests/e2e/chrome_send_cycle.py,
+    Chrome 157, criu 4.3.1): after a restore, the first JS hot enough to be compiled to machine code (a
+    1e5-iteration loop; YouTube's player; our own form capture) kills that renderer with a V8 CHECK
+    (SIGTRAP, a minidump in Crash Reports), and the browser never notices: the tab looks hung. 100 iterations
+    (interpreted) are fine. With --jitless: 0 crashes, every tab answers. Cost: hot JS ~15x slower (a 1e8 loop
+    1.5 s) and no WebAssembly. SEETHIS_CHROME_JIT=1 keeps the JIT for a session that will not move."""
+    return [] if os.environ.get("SEETHIS_CHROME_JIT") == "1" else ["--js-flags=--jitless"]
 
 
 def session_env(profile: str) -> dict:
@@ -102,12 +112,15 @@ def start_session(urls: list[str], name: str | None = None, extra: list[str] | N
 
 def _in_netns(netns_path: str, op: str, arg: dict, timeout: float = 120) -> dict:
     """Run one DevTools operation inside the session's netns (its port is only reachable there)."""
-    cmd = ["nsenter", f"--net={netns_path}", sys.executable, "-I", HERE, "_ns", op, json.dumps(arg)]
+    # `timeout` INSIDE sudo: killing sudo on our own timeout left the root python orphaned, still holding a
+    # DevTools connection (and blocking the next run's evaluate on the same tab)
+    cmd = ["timeout", "-k", "3", str(int(timeout)), "nsenter", f"--net={netns_path}", sys.executable, "-I", HERE,
+           "_ns", op, json.dumps(arg)]
     if os.geteuid() != 0:
         cmd = ["sudo", "-n"] + cmd
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 15)
     if r.returncode != 0:
-        raise RuntimeError(f"chrome {op}: {r.stderr.strip()[-400:]}")
+        raise RuntimeError(f"chrome {op}: " + ("timed out" if r.returncode in (124, 137) else r.stderr.strip()[-400:]))
     return json.loads(r.stdout)
 
 
@@ -121,6 +134,12 @@ def _ns_op(op: str, arg: dict) -> dict:
         return cdp.snapshot(port, arg.get("extra"))
     if op == "eval":
         return {"value": cdp.evaluate(port, arg["tid"], arg["expr"])}
+    if op == "history":
+        return cdp.history(port, arg["tid"])
+    if op == "cookies":
+        return {"n": len(cdp.cookies(port))}
+    if op == "eval1":  # one try, short socket timeout (diagnostics)
+        return {"value": cdp.evaluate(port, arg["tid"], arg["expr"], tries=1, ws_timeout=8)}
     if op == "restore_tabs":
         if not cdp.wait_up(port, 30):
             raise RuntimeError("Chrome in the session did not open DevTools")
@@ -224,6 +243,36 @@ def session_verify(meta: dict, pid: int) -> dict:
     if not rep.get("browser"):
         raise RuntimeError("Chrome's DevTools did not come back after the restore")
     return rep
+
+
+def session_post_commit(meta: dict, pid: int) -> dict:
+    """B, after the commit resumed the tree: verify ran before the pause and the resume, so check every tab
+    again ~2 s after the resume (reported in the move's output), then leave a detached watchdog that checks
+    at ~10 s and ~20 s and writes RUN_DIR/chrome-watch.log. A dead tab is reopened with its captured state."""
+    st = {"state": meta.get("chrome_state") or {"tabs": []}, "frozen_at": meta.get("chrome_frozen_at")}
+    nsp = f"/run/netns/{meta['netns']}"
+    time.sleep(2)
+    rep = _in_netns(nsp, "verify", st, timeout=120)
+    try:
+        arg = json.dumps({"netns": nsp, "log": os.path.join(meta["run_dir"], "chrome-watch.log"), **st})
+        subprocess.Popen([sys.executable, "-I", HERE, "_watch", arg], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except Exception:  # noqa: BLE001
+        pass
+    return rep
+
+
+def _watch(arg: dict) -> None:
+    t0 = time.time()
+    with open(arg["log"], "a") as f:
+        for at in (10, 20):
+            time.sleep(max(0, at - (time.time() - t0)))
+            try:
+                rep = _in_netns(arg["netns"], "verify", {"state": arg["state"], "frozen_at": arg.get("frozen_at")}, timeout=120)
+            except Exception as e:  # noqa: BLE001
+                rep = {"error": str(e)[:200]}
+            f.write(json.dumps({"t": time.time(), "after_s": at, **rep}) + "\n")
+            f.flush()
 
 
 # --- chrome-carry ---------------------------------------------------------------------------------------------
@@ -772,5 +821,7 @@ def cli(argv: list[str]) -> int:
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "_ns":
         print(json.dumps(_ns_op(sys.argv[2], json.loads(sys.argv[3]))))
+    elif len(sys.argv) > 1 and sys.argv[1] == "_watch":
+        _watch(json.loads(sys.argv[2]))
     else:
         sys.exit(cli(sys.argv[1:]))

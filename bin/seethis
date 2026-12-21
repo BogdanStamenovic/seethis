@@ -1,5 +1,5 @@
 #!/bin/bash
-# seethis launcher. There is no beam command yet: this checks prerequisites and runs the proven spikes.
+# seethis launcher: dispatches each verb to its module (beam: send/receive/...; session; hib; spikes).
 set -u
 ROOT=$(dirname "$(dirname "$(readlink -f "$0")")"); S=$ROOT/spike
 usage() { cat <<U
@@ -9,6 +9,9 @@ seethis - move a running process, with its live network connections, to another 
                                 --pick ID, --yes, --dry-run, --json, --all
   seethis chrome [URL...]       start Chrome inside a movable session; Chrome flags after --
   seethis launcher add APP      an "APP (movable)" desktop launcher that starts APP in a session (list, remove)
+  seethis doctor HOST           check that a move to HOST can work; each problem says what to run
+  seethis resolve [HOST] ID     finish a move whose connection died mid-handover (the failed send prints it)
+  seethis version               this install's commit and move protocol (both machines need the same protocol)
   seethis list [--all] [--json] what can be moved from here, and why not
   seethis term [NAME]           start a shell that can be moved (attach: seethis term attach NAME)
   seethis park PID|--unit U     move a process's GPU state to RAM, freeing its VRAM (~1 s; it blocks until resumed)
@@ -28,6 +31,7 @@ check() {
   local bad=0 c
   for c in criu ip nsenter unshare setpriv setsid ssh sshd ssh-keygen pgrep sha256sum rsync sudo ss nft iptables systemd-run fzf Xvnc; do
     command -v $c >/dev/null && echo "ok   $c" || { echo "MISS $c"; bad=1; }; done
+  crit -h >/dev/null 2>&1 && echo "ok   crit (keeps double-forked daemons such as Chrome's crashpad inside a moved tree)" || echo "warn crit missing or broken: such daemons restore outside the tree and block a second move (ships with criu)"
   modinfo -n wireguard >/dev/null 2>&1 || [ -d /sys/module/wireguard ] && echo "ok   wireguard kernel module" || { echo "MISS wireguard kernel module"; bad=1; }
   $S/.venv/bin/python -c 'import cryptography, pyroute2' 2>/dev/null && echo "ok   python venv (spikes)" || { echo "MISS python venv for the spikes (rerun: ownbox update seethis)"; bad=1; }
   $ROOT/.venv/bin/python -c 'import cryptography, compression.zstd' 2>/dev/null && echo "ok   python venv (beam: send/receive)" || { echo "MISS beam venv .venv with python 3.14 + cryptography (rerun: ownbox update seethis)"; bad=1; }
@@ -37,12 +41,22 @@ check() {
   [ -x "$ROOT/.venv/bin/python" ] && PYTHONPATH=$ROOT/src "$ROOT/.venv/bin/python" -m seethis.beam.cli gc --status
   return $bad
 }
+version() {
+  # no venv needed: this is what you type when an install looks broken
+  local proto commit
+  proto=$(sed -n 's/^PROTO = \([0-9]*\).*/\1/p' "$ROOT/src/seethis/beam/version.py")
+  commit=$(git -C "$ROOT" describe --always --dirty --abbrev=7 2>/dev/null || echo unknown)
+  [ -n "$proto" ] || { echo "seethis: cannot read the protocol from $ROOT/src/seethis/beam/version.py" >&2; exit 1; }
+  if [ "${2:-}" = --json ]; then echo "{\"commit\": \"$commit\", \"proto\": $proto, \"path\": \"$ROOT\"}"
+  else echo "seethis $commit, move protocol $proto ($ROOT)"; fi
+}
 case "${1:-}" in
+  version|--version|-V) version "$@" ;;
   park|hibernate|resume|status|forget|--json) exec python3 "$ROOT/src/seethis/hib.py" "$@" ;;
   run|view|sessions|exec|stop|logs) exec python3 "$ROOT/src/seethis/session.py" "$@" ;;
   chrome) shift; exec python3 "$ROOT/src/seethis/adapters/chrome.py" "$@" ;;
   launcher) shift; exec python3 "$ROOT/src/seethis/launcher.py" "$@" ;;
-  send|receive|resolve|list|term|gc)
+  send|receive|resolve|doctor|list|term|gc)
     PY=$ROOT/.venv/bin/python; [ -x "$PY" ] || { echo "seethis: $ROOT/.venv is missing (run: ownbox update seethis)" >&2; exit 1; }
     PYTHONPATH=$ROOT/src exec "$PY" -m seethis.beam.cli "$@" ;;
   check) check ;;
@@ -62,5 +76,6 @@ case "${1:-}" in
       *) usage >&2; exit 2 ;;
     esac ;;
   -h|--help|help) usage ;;
-  *) usage >&2; exit 2 ;;
+  "") usage >&2; exit 2 ;;
+  *) echo "seethis: unknown command '$1' (seethis --help lists them)" >&2; exit 2 ;;
 esac
