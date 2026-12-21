@@ -80,9 +80,12 @@ def start(case):
     if case == "tk":
         return S.start(["python3", os.path.join(HERE, "tkstate.py")], gui=True, name="bs-wm-tk", geometry="1024x700"), "tk", None
     if case == "chrome":
-        from seethis.adapters import chrome
-        m = chrome.start_session(["about:blank"], "bs-wm-chrome", [])
-        return S.find(m["id"]), "chrome", None
+        # as the user, like `seethis chrome` from a desktop: started as root (this test), Chrome died
+        # within 8 s, started as the user it ran on
+        r = subprocess.run(["sudo", "-n", "-u", os.environ["SUDO_USER"], os.path.join(ROOT, "bin", "seethis"),
+                            "chrome", "--json", "--name", "bs-wm-chrome", "about:blank"],
+                           capture_output=True, text=True, cwd="/tmp")
+        return S.find(json.loads(r.stdout)["id"]), "chrome", None
     if case == "aliens":
         py = os.path.join(GAMES, "venv", "bin", "python")
         m = S.start([py, "-I", os.path.join(GAMES, "bin", "aliens_host.py")], gui=True, name="bs-wm-aliens",
