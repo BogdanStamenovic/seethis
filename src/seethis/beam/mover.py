@@ -769,13 +769,52 @@ def b_commit(mid: str, decision: str, prov=None) -> dict:
             try:
                 if fault("b-raise-in-post-commit"):
                     raise RuntimeError("SEETHIS_FAULT=b-raise-in-post-commit (test)")
-                ret = hook(meta, rec["pid"])
+                # a provider with a late hook takes app=False here: only the fast part before the ack
+                # (session-9d 3d3a4df); the app's own check runs in post_commit_late, after it
+                ret = hook(meta, rec["pid"], app=False) if hasattr(prov, "post_commit_late") else hook(meta, rec["pid"])
                 if isinstance(ret, dict) and ret:
                     b["after_commit"] = ret  # goes back to A in the commit reply (view_hint, app checks)
             except Exception as e:
                 log(f"post_commit hook failed (the program runs): {e}")
                 b["after_commit"] = {"warning": f"post_commit failed: {e}"}
+        late = getattr(prov, "post_commit_late", None)
+        if late or fault("late-hook-probe"):
+            b["late_log"] = run_late(mid, late, meta, rec["pid"])
     return b
+
+
+LATE_DIR = os.path.expanduser("~/.local/state/seethis/late")
+
+
+def run_late(mid: str, hook, meta: dict, pid: int) -> str:
+    """The provider's post_commit_late, after B has committed: slow checks (Chrome's tab check and
+    repair, 2.1-2.2 s per move) that used to run before the "committed" reply, while A still counted
+    the program as frozen. Runs in a detached child: A closes the link within seconds, and a check in
+    the ssh session itself would die with it. Output goes to a log, never to the link (an inherited
+    stderr would keep ssh open). It cannot change the move: B already owns the program."""
+    os.makedirs(LATE_DIR, exist_ok=True)
+    path = os.path.join(LATE_DIR, f"{mid}.log")
+    if os.fork():
+        return path
+    try:
+        os.setsid()
+        if os.fork():
+            os._exit(0)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        dn = os.open(os.devnull, os.O_RDONLY)
+        os.dup2(dn, 0), os.dup2(fd, 1), os.dup2(fd, 2)
+        t0 = time.time()
+        try:
+            if fault("late-hook-probe"):
+                time.sleep(3)
+                out = {"probe": "late hook ran"}
+            else:
+                out = hook(meta, pid)
+            print(json.dumps({"ok": True, "s": round(time.time() - t0, 3), "result": out}), flush=True)
+        except BaseException as e:
+            print(json.dumps({"ok": False, "s": round(time.time() - t0, 3), "error": f"{type(e).__name__}: {e}"}), flush=True)
+    finally:
+        os._exit(0)
 
 
 def b_resolve_cli(mid: str, decision: str) -> int:
