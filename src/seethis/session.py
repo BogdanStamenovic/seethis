@@ -160,6 +160,19 @@ def tree_pids(root: int) -> list[int]:
     return sorted(out)
 
 
+def run_tree(rd: str) -> list[list]:
+    """[relative dir, mode] for every directory under the run dir, parents first."""
+    out = []
+    for d, subs, _ in os.walk(rd):
+        for sd in sorted(subs):
+            p = os.path.join(d, sd)
+            try:
+                out.append([os.path.relpath(p, rd), os.stat(p).st_mode & 0o7777])
+            except OSError:
+                pass
+    return out
+
+
 def gpu_fds(pids: list[int]) -> list[str]:
     """GPU device fds in these processes (needs root for other users' fds)."""
     bad = []
@@ -781,6 +794,9 @@ class SessionProvider:
             viewer.close_viewers(t.meta["ns_ip"])
         # hold A's plumbing while the move is in flight (helper waits for this marker)
         _priv_or_local("_mark", t.meta["id"], "set")
+        # the directory skeleton of the run dir: apps bind unix sockets in there (Chrome's
+        # SingletonSocket in TMPDIR), and criu needs the directories to exist on B
+        t.meta["run_tree"] = run_tree(t.meta["run_dir"])
 
     def prepare_restore(self, meta: dict) -> dict:
         r = subprocess.run(priv_cmd("_prepare", json.dumps(meta)), capture_output=True, text=True)
@@ -828,7 +844,12 @@ def priv_prepare(meta: dict) -> None:
     if ino and procs_in_netns(ino):
         raise RuntimeError(f"netns {ns} exists here and has processes in it")
     net_down(sid, ns, veth)
-    subprocess.run(["rm", "-rf", "--one-file-system", sess_dir(sid)])
+    # keep sess_dir/run: the mover may already have placed carried files in it
+    for f in ("meta.json", "moving", "helper.log"):
+        try:
+            os.unlink(os.path.join(sess_dir(sid), f))
+        except OSError:
+            pass
     if k in used_slots():
         raise RuntimeError(f"address {meta['ns_ip']} is in use here by another session")
     rec = dict(meta)
@@ -841,12 +862,18 @@ def priv_prepare(meta: dict) -> None:
         subprocess.run(["rm", "-rf", "--one-file-system", sess_dir(sid)])
         raise
     rd = meta["run_dir"]
-    os.makedirs(os.path.join(rd, "tmp"), exist_ok=True)
     import pwd
     pw = pwd.getpwnam(meta["user"])
-    for p in (rd, os.path.join(rd, "tmp")):
-        os.chown(p, pw.pw_uid, pw.pw_gid)
-        os.chmod(p, 0o700)
+    os.makedirs(sess_dir(sid), exist_ok=True)
+    os.chmod(sess_dir(sid), 0o755)
+    for rel, mode in [("", 0o700), ("tmp", 0o700)] + [tuple(x) for x in meta.get("run_tree", [])]:
+        p = os.path.join(rd, rel) if rel else rd
+        if not os.path.isdir(p):
+            os.makedirs(p, exist_ok=True)
+            os.chown(p, pw.pw_uid, pw.pw_gid)
+            os.chmod(p, mode)
+        elif os.stat(p).st_uid == 0:  # made by root on the way (e.g. by makedirs above)
+            os.chown(p, pw.pw_uid, pw.pw_gid)
     rec = dict(meta)
     rec.pop("pids", None)
     rec.update(uid=pw.pw_uid, gid=pw.pw_gid, pid=None, host=socket.gethostname(),

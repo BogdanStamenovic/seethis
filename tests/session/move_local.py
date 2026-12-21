@@ -27,6 +27,9 @@ def masked(w, fb, top=50):  # the counter label ticks; compare everything below 
 
 m = S.start(["python3", os.path.join(here, "tkstate.py")], gui=True, name="tkmove", geometry="800x600",
             dbus=os.environ.get("TEST_DBUS") == "1")
+# like Chrome's SingletonSocket: a unix socket bound in a subdirectory of TMPDIR
+S.exec_in(m["id"], ["python3", "-c", "import os,socket,tempfile,time; d=tempfile.mkdtemp(prefix='sock.'); "
+                    "s=socket.socket(socket.AF_UNIX); s.bind(d+'/S'); s.listen(); time.sleep(1e9)"])
 if m["dbus"]:
     S.exec_in(m["id"], ["dbus-send", "--session", "--print-reply", "--dest=org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus.ListNames"])
 ip = m["ns_ip"]; print("started", m["id"], ip, "pid", m["pid"])
