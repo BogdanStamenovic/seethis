@@ -25,6 +25,19 @@ PARENTS = {"init", "systemd", "tmux: server", "sshd-session", "sshd", "sudo", "s
 SHELLS = {"bash", "zsh", "fish", "sh", "dash"}
 
 
+INTERPRETERS = ("python", "python3", "node", "bash", "sh", "zsh", "perl", "ruby", "deno", "bun")
+
+
+def label(argv: list[str], comm: str) -> str:
+    """A short name: the script for an interpreter (python3 x/counter.py -> counter), else the program."""
+    name = comm
+    if argv and os.path.basename(argv[0]).rstrip("0123456789.") in INTERPRETERS:
+        script = next((a for a in argv[1:] if not a.startswith("-")), "")
+        if script:
+            name = os.path.splitext(os.path.basename(script))[0]
+    return "".join(c if c.isalnum() or c in "-_." else "_" for c in name)[:32] or "prog"
+
+
 class TreeProvider(BaseProvider):
     kind = "tree"
     criu = True
@@ -83,8 +96,15 @@ class TreeProvider(BaseProvider):
         if ti.shell_job:
             dump.append("--shell-job")
             restore.append("--shell-job")
-        if ti.ext_tty:
-            why = "it is attached to a terminal on this machine (start it under `seethis term`, or with setsid/nohup and output to a file)"
+        meta_extra: dict = {}
+        if ti.ext_tty and ti.shell_job:
+            # a job started in a terminal here: on B it gets a new terminal under a term holder
+            name = f"{label(argv, proc.comm(pid))}-{pid}"
+            sockdir = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}", "seethis-term")
+            meta_extra = {"adopt_tty": os.path.join(sockdir, name + ".sock"),
+                          "hint": f"it has a new terminal there: seethis term attach {name}"}
+        elif ti.ext_tty:
+            why = "it writes to a terminal on this machine that it does not control (start it under `seethis term`, or with output to a file)"
         blockers = ti.blockers + ([why] if why else [])
         title = " ".join(argv)[:80] or proc.comm(pid)
         detail = f"pid {pid}, {len(ti.pids)} process(es), {ti.rss_kb // 1024} MB RSS, cwd {proc.cwd(pid)}"
@@ -92,4 +112,4 @@ class TreeProvider(BaseProvider):
             detail += "; " + "; ".join(ti.warnings)
         return Target(kind="tree", id=f"tree:{pid}", title=title, detail=detail, movable=not blockers,
                       why_not="; ".join(blockers), root_pid=pid, criu_dump_args=dump, criu_restore_args=restore,
-                      meta={"pids": ti.pids, "argv": argv})
+                      meta={"pids": ti.pids, "argv": argv, **meta_extra})

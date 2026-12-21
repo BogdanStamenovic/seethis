@@ -55,8 +55,22 @@ def overlay_dirs(files: list[list[str]]) -> tuple[list[tuple[str, str]], dict[st
     return binds, tops
 
 
+def _mkdir_owned(d: str, uid: int, gid: int = -1) -> None:
+    """mkdir -p; directories this creates belong to the user (the restored tree binds sockets in them)."""
+    missing = []
+    p = d
+    while p and p != "/" and not os.path.exists(p):
+        missing.append(p)
+        p = os.path.dirname(p)
+    for m in reversed(missing):
+        os.mkdir(m, 0o700 if m.startswith("/run/") or "/tmp/" in m else 0o755)
+        os.chown(m, uid, gid)
+
+
 def restore(spec: dict) -> dict:
     img, stage, log = spec["img"], spec["stage"], spec["img"] + "/restore.log"
+    for d in spec.get("mkdirs", []):
+        _mkdir_owned(d, int(spec.get("uid", 0)), int(spec.get("gid", -1)))
     os.unshare(os.CLONE_NEWNS)
     sh(["mount", "--make-rprivate", "/"])
     nb = no = 0
@@ -93,15 +107,86 @@ def restore(spec: dict) -> dict:
         os.close(fd)
     pidfile = img + "/restored.pid"
     cmd = ["criu", "restore", "-d", "-D", img, "-o", log, "--pidfile", pidfile, *spec.get("args", [])]
-    if spec.get("unit") and shutil.which("systemd-run"):
+    # systemd-run only where systemd is init (its own documented check); a VM/container without it restores plainly
+    if spec.get("unit") and shutil.which("systemd-run") and os.path.isdir("/run/systemd/system"):
         cmd = ["systemd-run", "--scope", "--quiet", "--collect", "-u", spec["unit"], *cmd]
     env = dict(os.environ, PATH=CRIU_PATH, **spec.get("env", {}))
     t0 = time.time()
-    r = subprocess.run(cmd, capture_output=True, text=True, env=env)
+    if spec.get("adopt_tty"):
+        rc, err = restore_onto_new_pty(cmd, env, spec["adopt_tty"], int(spec["uid"]), int(spec["gid"]))
+        r = subprocess.CompletedProcess(cmd, rc, "", err)
+    else:
+        r = subprocess.run(cmd, capture_output=True, text=True, env=env)
     if r.returncode:
         return {"ok": False, "error": f"criu restore failed ({r.returncode}): {r.stderr.strip()[-300:]}\n{log_errors(log)}"}
     pid = int(open(pidfile).read().strip())
     return {"ok": True, "pid": pid, "criu_s": round(time.time() - t0, 3), "binds": nb, "overlays": no}
+
+
+def restore_onto_new_pty(cmd: list[str], env: dict, sock: str, uid: int, gid: int) -> tuple[int, str]:
+    """A shell job (a program started in a terminal on A) gets a new terminal on B: a fresh pty whose
+    master a seethis term holder keeps, attachable with `seethis term attach`.
+
+    The holder must be the session leader that owns the pty: criu --shell-job puts the restored tasks
+    into criu's own session, and if criu led that session, its exit would SIGHUP the job (seen in the
+    first try). So a child becomes the session leader, takes the pty as its controlling terminal, runs
+    criu as its own child, then drops to the user and execs the holder (same pid, still the leader).
+    """
+    import fcntl
+    import pwd
+    import termios
+    rfd, wfd = os.pipe()
+    hp = os.fork()
+    if hp == 0:
+        try:
+            os.close(rfd)
+            os.setsid()
+            master, slave = os.openpty()
+            fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+            p = subprocess.run([*cmd, "--shell-job"] if "--shell-job" not in cmd else cmd,
+                               stdin=slave, stdout=slave, stderr=subprocess.PIPE, env=env, text=True)
+            os.write(wfd, f"{p.returncode}\n{p.stderr[-300:]}".encode())
+            os.close(wfd)
+            os.close(slave)
+            if p.returncode:
+                os._exit(1)
+            pw = pwd.getpwuid(uid)
+            os.setgroups(os.getgrouplist(pw.pw_name, gid))
+            os.setgid(gid)
+            os.setuid(uid)
+            os.set_inheritable(master, True)  # openpty fds are close-on-exec; the exec must keep the master
+            if master != 3:
+                os.dup2(master, 3)
+                os.close(master)
+            dn = os.open(os.devnull, os.O_RDWR)
+            for f in (0, 1, 2):
+                os.dup2(dn, f)
+            os.makedirs(os.path.dirname(sock), mode=0o700, exist_ok=True)
+            term_py = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "term.py")
+            os.execv("/usr/bin/python3", ["/usr/bin/python3", "-I", term_py, "holder", sock, "--adopt-fd", "3"])
+        except BaseException as e:
+            try:
+                os.write(wfd, f"99\nholder setup: {e}".encode())
+            except OSError:
+                pass
+            os._exit(99)
+    os.close(wfd)
+    out = b""
+    while True:
+        d = os.read(rfd, 4096)
+        if not d:
+            break
+        out += d
+    os.close(rfd)
+    txt = out.decode(errors="replace")
+    rc_s, _, err = txt.partition("\n")
+    try:
+        rc = int(rc_s)
+    except ValueError:
+        rc = 98
+    if rc:
+        os.waitpid(hp, 0)
+    return rc, err
 
 
 def dump(spec: dict) -> dict:

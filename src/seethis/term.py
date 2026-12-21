@@ -17,10 +17,14 @@ import errno, fcntl, os, pty, re, select, signal, socket, struct, sys, termios, 
 BUF = 256 * 1024
 
 
-def holder(sock, cmd):
-    pid, master = pty.fork()
-    if pid == 0:
-        os.execvp(cmd[0], cmd)
+def holder(sock, cmd, master=None):
+    """cmd: run it on a new pty. master: adopt an existing pty master (a program restored onto it
+    by beam); then there is no child, and the holder ends when the program closes the pty."""
+    pid = None
+    if master is None:
+        pid, master = pty.fork()
+        if pid == 0:
+            os.execvp(cmd[0], cmd)
     try:
         os.unlink(sock)
     except FileNotFoundError:
@@ -121,7 +125,8 @@ def holder(sock, cmd):
         os.unlink(sock)
     except OSError:
         pass
-    os.waitpid(pid, 0)
+    if pid:
+        os.waitpid(pid, 0)
 
 
 def frame(t, p):
@@ -336,8 +341,11 @@ if __name__ == "__main__":
     elif m == "freeze":
         sys.exit(0 if freeze(resolve(sys.argv[2])) else 1)
     elif m == "holder":
-        i = sys.argv.index("--")
-        holder(sys.argv[2], sys.argv[i + 1:])
+        if len(sys.argv) >= 5 and sys.argv[3] == "--adopt-fd":
+            holder(sys.argv[2], [], master=int(sys.argv[4]))
+        else:
+            i = sys.argv.index("--")
+            holder(sys.argv[2], sys.argv[i + 1:])
     elif m == "attach":
         attach(resolve(sys.argv[2]))
     elif m == "drive":

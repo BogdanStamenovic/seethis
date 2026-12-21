@@ -89,11 +89,12 @@ def send_criu(link: Link, t: Target, prov, dry_run: bool = False) -> dict:
         dirs |= {os.path.dirname(d.rstrip("/")) for d in t.meta.get("carry_dirs", [])}
         pd = [x.rstrip("/") for x in t.meta.get("provider_dirs", [])]
         # dirs the provider makes itself in prepare_restore (root-owned session dirs): not ours to create
+        all_dirs = sorted(dirs)
         dirs = sorted(d for d in dirs if not any(d == x or d.startswith(x + "/") for x in pd))
         st["hash_s"] = round(time.time() - t0, 3)
         st["pids"] = len(info.pids)
         link.send_json({"op": "plan", "id": mid, "target": t.to_json(), "hashes": hashes, "dirs": dirs,
-                        "tids": tids(info.pids), "uid": os.getuid(), "has_pty": info.has_pty, "dry_run": dry_run})
+                        "tids": tids(info.pids), "uid": os.getuid(), "all_dirs": all_dirs, "has_pty": info.has_pty, "dry_run": dry_run})
         plan = link.recv_json()
         st["files_mapped"], st["files_differ"], st["files_cached_on_b"] = len(hashes), len(plan["need"]) + plan.get("cached", 0), plan.get("cached", 0)
         if plan.get("problems"):
@@ -217,9 +218,13 @@ def freeze_and_ship(link: Link, t: Target, info, carry: list[str], img: str, wd:
 
 def rollback(t: Target, info, img: str, wd: str) -> dict:
     alive = [p for p in info.pids if os.path.exists(f"/proc/{p}")] if info else []
-    if info and alive and len(alive) == len(info.pids) and os.environ.get("SEETHIS_ROLLBACK") != "restore":
-        # the stopped original is intact: thaw it. With TCP, first drop CRIU's nftables lock so its
-        # connections pass packets again (measured in tests/beam/e2e.py tcp-rollback).
+    # The stopped original is intact: thaw it, unless it has TCP connections. After a --tcp-established
+    # dump its sockets are no longer usable as they were: thaw + unlock cost 3 reconnects in 3 attempts
+    # (tests/beam/e2e.py tcp-rollback, seethis-vm), while kill + local restore of the image kept the
+    # connection (0 reconnects). A provider whose image itself may be unrestorable (Chrome: an fd in
+    # flight) sets meta["rollback"] = "thaw": the program survives for sure, its connections reconnect.
+    mode = os.environ.get("SEETHIS_ROLLBACK") or t.meta.get("rollback") or ("restore" if info and info.tcp else "thaw")
+    if info and alive and len(alive) == len(info.pids) and mode == "thaw":
         if info.tcp:
             rootop("unlock", {"pid": t.root_pid}, wd)
         for p in info.pids:
@@ -280,10 +285,12 @@ def serve(link: Link) -> int:
                             os.makedirs(d, exist_ok=True)
                         elif not os.path.isdir(d):
                             pass
-                    except OSError as e:
-                        problems.append(f"cannot create {d}: {e.strerror}")
+                    except OSError:
+                        pass  # created as root (owned by the user) right before criu restore
                 differ = staging.compare(msg["hashes"])
                 need = [p for p in differ if not staging.cas_has(msg["hashes"][p])]
+                for p in differ:
+                    staging.touch(msg["hashes"][p])
                 plan["differ"] = differ
                 link.send_json({"need": need, "cached": len(differ) - len(need), "problems": problems})
             elif op == "stage":
@@ -302,6 +309,10 @@ def serve(link: Link) -> int:
                 prov = providers.get(t.kind)
                 prov.receive(t.meta, link)
             elif op == "done":
+                try:
+                    staging.gc()
+                except Exception as e:
+                    log(f"store gc: {e}")
                 return 0
             elif op == "bye":
                 return 0
@@ -322,13 +333,18 @@ def restore_here(plan: dict, prov, meta: dict, stage: str) -> dict:
     try:
         if os.environ.get("SEETHIS_FAULT") == "restore":
             raise RuntimeError("SEETHIS_FAULT=restore: failing the restore on purpose (test)")
-        carried = carry_in(stage, mid, meta.get("carry_dirs", []))
+        # provider first: it may create (root-owned) dirs that carried files land in
         extra = prov.prepare_restore(meta) or {}
+        carried = carry_in(stage, mid, meta.get("carry_dirs", []))
         spec = {"img": os.path.join(stage, "img"), "stage": stage,
                 "files": [[staging.cas_path(plan["hashes"][p]), p] for p in plan.get("differ", [])],
                 "args": list(t.criu_restore_args) + list(extra.get("restore_args", [])),
                 "env": extra.get("env", {}), "netns": extra.get("netns"), "binds": extra.get("binds", []),
-                "hide": extra.get("hide", []), "ovl": f"/dev/shm/seethis-ovl-{mid}", "devpts": plan.get("has_pty", False),
+                "hide": extra.get("hide", []), "ovl": f"/dev/shm/seethis-ovl-{mid}",
+                # again right before criu restore, as root: prepare_restore may have wiped and rebuilt its own
+                # dirs (session: run/tmp, where Chrome's SingletonSocket is bound)
+                "adopt_tty": meta.get("adopt_tty"),
+                "mkdirs": plan.get("all_dirs", plan.get("dirs", [])), "uid": os.getuid(), "gid": os.getgid(), "devpts": plan.get("has_pty", False),
                 "unit": f"seethis-{t.kind}-{mid}"}
         r = rootop("restore", spec, stage)
         if not r.get("ok"):

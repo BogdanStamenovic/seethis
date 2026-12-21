@@ -249,6 +249,9 @@ def inspect(root: int, pids: list[int] | None = None, own_netns: bool = False) -
     inos: dict[int, int] = {}
     ptmx_owned = False
     for p in pids:
+        sf = stat_fields(p)
+        if not sf or sf[2] in ("Z", "X"):
+            continue  # a zombie has no fds/maps/ns left to judge (and /proc shows it as root's); CRIU dumps it as such
         ti.rss_kb += rss_kb(p)
         if owner(p) != UID:
             ti.blockers.append(f"pid {p} ({comm(p)}) belongs to another user")
