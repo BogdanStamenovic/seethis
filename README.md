@@ -211,23 +211,23 @@ seethis send laptop                      # pick it (or your desktop Chrome, as c
 
 ## Measured
 
-Two second machines were used. **The laptop** (Arch, kernel 7.3.8, LAN) is the real case: different package builds, so pre-staging of differing libraries is exercised. It went offline around 03:50 on 2026-12-21 (probably idle suspend), so later runs used **seethis-vm**, a QEMU/KVM guest on archserver (`tests/e2e/vm.sh`): its own kernel instance, PIDs and network stack, but the host's files (so nothing is ever pre-staged) and data through the ssh tunnel. A VM result proves the restore, not the library handling. Every check below is by program, not by eye.
+Two second machines were used. **The laptop** (Arch, kernel 7.3.8, LAN) is the real case: different package builds, so pre-staging of differing libraries is exercised. It was offline 03:50-11:00 on 2026-12-21 (probably idle suspend); runs in that window used **seethis-vm**, a QEMU/KVM guest on archserver (`tests/e2e/vm.sh`): its own kernel instance, PIDs and network stack, but the host's files (so nothing is ever pre-staged) and data through the ssh tunnel. A VM result proves the restore, not the library handling. Every check below is by program, not by eye.
 
 ### Latest: the VM rig, batches 9-12 (2026-12-21 06:42-07:10, main 349933e to a1789fb)
 
-Every row both directions unless marked, each check by program. Logs: `/mnt/offload/bg-e2e-logs/batch-1221-{0642,0649,0656,0707}/`. The laptop column stays empty until the laptop is reachable again.
+Every row both directions unless marked, each check by program. Logs: `/mnt/offload/bg-e2e-logs/batch-1221-{0642,0649,0656,0707}/`. Laptop column: the laptop round of 2026-12-21 10:07-11:36 UTC on main ac4df86 plus the fixes merged after it (logs `/mnt/offload/bg-e2e-logs/laptop/`, `/mnt/offload/bs-logs/`, `/mnt/offload/bc-logs/laptop/`).
 
 | what | freeze -> running, A->VM / VM->A | image raw / on the wire | checked | laptop |
 |---|---|---|---|---|
 | GUI session round trip (Tk app + network app, `send_roundtrip.py`) | 1.27 s / 0.98 s | 8.9 MB wire | app state, typed text, screenshot bytes, UDP sockets kept, TCP reconnected, stdout one JSON object, where the window went | PASS, 2 runs each way (10:18 and 10:36 UTC): from archserver 1.53-1.68 s / 1.44-2.35 s, from the laptop 1.35-2.72 s / 1.28-1.47 s, 8.9-9.4 MB wire |
-| session holding files open in its /tmp (`tmpfile_move.py`) | 1.01 s / 0.75 s | | same program, all 6 held files readable after each move, nothing in B's host /tmp | pending: laptop asleep |
-| pygame `aliens` | 5.09 s / 2.61 s | 106 / 12.0 MB, 120 / 14.2 MB | score, frames, input moves the player, clocks continue | pending: laptop asleep |
-| Chromium B.S.U. (OpenGL, software) | 5.11 s / 2.98 s | 83 / 10.4 MB, 102 / 12.6 MB | frame identical within noise, changes after play | pending: laptop asleep |
-| Chrome in a session (video, form, page 2, cookies) | 6.7-8.3 s (one 13.1 s) / 8.0-12.0 s (one 20.3 s), 12 runs | 501-592 / 77-93 MB | all four, every run after the late-file fix (batch 12: 3/3 VM->A) | pending: laptop asleep |
-| chrome-carry (desktop Chrome, test profile) | A->VM only, wall 10.7 s | | login, tabs, video position, form; VM->A not run (its test Chrome does not start in the guest) | pending: laptop asleep |
-| failed move, rolled back by thaw and by local restore (aliens, injected) | - | - | game back on A with score and input, record names the live pid, nothing on the VM | pending: laptop asleep |
-| `seethis stop` after each of 6 moves | - | - | `seethis gc` finds nothing left on either machine | pending: laptop asleep |
-| handover cases (`tests/beam/handover.py`) | - | - | 19/19 (batch 9), 20/20 (batch 11), incl. connections kept and link cut after the commit | pending: laptop asleep |
+| session holding files open in its /tmp (`tmpfile_move.py`) | 1.01 s / 0.75 s | | same program, all 6 held files readable after each move, nothing in B's host /tmp | not run on the laptop yet |
+| pygame `aliens` | 5.09 s / 2.61 s | 106 / 12.0 MB, 120 / 14.2 MB | score, frames, input moves the player, clocks continue | PASS a2l / l2a / a2l2a after the udmabuf fix: 2.50 / 1.66 / 2.65 s, 97-105 / 10.7-12.7 MB (first pass: l2a FAILED at dump on /dev/udmabuf, fixed) |
+| Chromium B.S.U. (OpenGL, software) | 5.11 s / 2.98 s | 83 / 10.4 MB, 102 / 12.6 MB | frame identical within noise, changes after play | PASS after the udmabuf fix: 1.32 / 2.92 / 2.50 s, 79-90 / 10.4-12.4 MB |
+| Chrome in a session (video, form, page 2, cookies) | 6.7-8.3 s (one 13.1 s) / 8.0-12.0 s (one 20.3 s), 12 runs | 501-592 / 77-93 MB | all four, every run after the late-file fix (batch 12: 3/3 VM->A) | PASS all three: 11.8 / 12.3 / 11.4 s, 1000 / 177-236 MB; local variant 5.6-16.3 s. About 2-3 s plus wire size / Wi-Fi speed (the laptop's Wi-Fi alternates 7 and 22 MB/s) |
+| chrome-carry (desktop Chrome, test profile) | A->VM only, wall 10.7 s | | login, tabs, video position, form; VM->A not run (its test Chrome does not start in the guest) | PASS a2l / l2a / a2l2a: wall 3.35 / 2.43 s, round trip 6.89 s |
+| failed move, rolled back by thaw and by local restore (aliens, injected) | - | - | game back on A with score and input, record names the live pid, nothing on the VM | PASS 8/8 (thaw, local restore, link dropped mid-image; CLI tree and aliens), both directions |
+| `seethis stop` after each of 6 moves | - | - | `seethis gc` finds nothing left on either machine | `seethis gc` clean on both machines after every row (no helpers, netns or dirs left on A) |
+| handover cases (`tests/beam/handover.py`) | - | - | 19/19 (batch 9), 20/20 (batch 11), incl. connections kept and link cut after the commit | 20/20 each direction (core-98, 11:20-11:28) |
 
 The game rows are slower than the 04:16 run below (0.82-1.07 s then, 2.6-5.1 s now) and the Chrome rows include the tab check after the restore; why the games slowed has not been looked into. The VM shares archserver's files, so A->VM can never show a missing-file bug; only VM->A and the laptop can.
 
