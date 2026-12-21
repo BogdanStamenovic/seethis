@@ -58,7 +58,7 @@ hide_secrets() {
       [ -d "$d" ] && ! mountpoint -q "$d" && sudo -n mount -t tmpfs -o size=1m,mode=0700 seethis-vm-hidden "$d"; done
     n=0; while read -r f; do [ -f "$f" ] || continue; sudo -n mount --bind /dev/null "$f" && n=$((n+1)); done; echo "seethis-vm: hid $n secret files"' < /dev/shm/bg-vm-hide.txt
   rm -f /dev/shm/bg-vm-hide.txt
-  vssh 'test ! -s $HOME/data/hotline/.env && test -z "$(ls -A $HOME/.claude)"' || { echo "vm.sh: secrets still visible in the guest, powering it off"; vssh 'sudo -n poweroff -f'; exit 1; }
+  vssh 'test ! -s $HOME/data/hotline/.env && test -z "$(ls -A $HOME/.claude 2>/dev/null)"' || { echo "vm.sh: secrets still visible in the guest, powering it off"; vssh 'sudo -n poweroff -f'; exit 1; }
 }
 
 prepare() {
@@ -66,7 +66,11 @@ prepare() {
   # - pid_max like the host's, so restored PIDs (archserver hands out ~2.3M) fit
   # - `ssh archserver` from the guest goes to the host (10.0.2.2:2200); /etc/hosts maps archserver to the
   #   guest's own loopback otherwise
+  # RIG WORKAROUND, not a fix: a fresh guest hands out low pids that archserver already uses, and CRIU
+  # restores identical pids, so guest -> archserver moves collide. Start the guest's pids at 3,000,000.
+  # The real fix (sessions in their own pid namespace) belongs to the session runtime.
   vssh 'sudo -n sysctl -qw kernel.pid_max=4194304
+    [ $(cat /proc/sys/kernel/ns_last_pid) -lt 3000000 ] && echo 3000000 | sudo -n tee /proc/sys/kernel/ns_last_pid >/dev/null
     sudo -n mkdir -p /run/seethis && sudo -n chmod 755 /run/seethis
     grep -q "^Host archserver$" ~/.ssh/config || printf "\n# guest-only (overlay)\nHost archserver\n    HostName 10.0.2.2\n    Port 2200\n    IdentityFile ~/.cache/seethis-vm/id_vm\n    StrictHostKeyChecking no\n    UserKnownHostsFile /dev/null\n    LogLevel ERROR\n" >> ~/.ssh/config
     # NO systemd in the guest, on purpose: the root is the host fs, so a --systemd boot starts the HOST'"'"'s
