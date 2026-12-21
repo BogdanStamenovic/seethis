@@ -37,7 +37,8 @@ def fmt_line(t) -> str:
 def cmd_list(a) -> int:
     ts = discover()
     if not a.all:
-        ts = [t for t in ts if t.movable or t.kind != "tree"]
+        hidden = [t for t in ts if t.kind == "tree" and not t.meta.get("near")]
+        ts = [t for t in ts if t not in hidden]
     if a.json:
         print(json.dumps([t.to_json() for t in ts], indent=1))
         return 0
@@ -48,6 +49,8 @@ def cmd_list(a) -> int:
         print(f"      {t.detail}")
         if not t.movable:
             print(f"      cannot move: {t.why_not}")
+    if not a.all and not a.json and hidden:
+        print(f"({len(hidden)} other process trees of yours not shown: `seethis list --all`, or name one in `seethis send HOST QUERY`)")
     return 0
 
 
@@ -101,8 +104,9 @@ def cmd_send(a) -> int:
     from .mover import MoveError, send_criu
     from .wire import LinkError
     ts = discover(not a.json)
-    if not a.all:
-        ts = [t for t in ts if t.movable or t.kind != "tree" or (a.pick and t.id == a.pick)]
+    if not (a.all or a.query or a.pick):
+        # bare picker: plain process trees only when near the caller (see tree.py); a QUERY searches all
+        ts = [t for t in ts if t.kind != "tree" or t.meta.get("near")]
     t, picked = choose(a, ts)
     if not t:
         return 3
@@ -121,7 +125,12 @@ def cmd_send(a) -> int:
         log(f"moving {t.id} ({t.title[:60]}) to {a.host}")
     out: dict = {"target": t.id, "host": a.host}
     try:
-        r = Remote(a.host, "receive --stdio" + (f" --ports {os.environ['SEETHIS_BEAM_PORTS']}" if os.environ.get("SEETHIS_BEAM_PORTS") else ""))
+        rargs = "receive --stdio"
+        if os.environ.get("SEETHIS_BEAM_PORTS"):
+            rargs += f" --ports {os.environ['SEETHIS_BEAM_PORTS']}"
+        if os.environ.get("SEETHIS_FAULT"):
+            rargs += f" --fault {os.environ['SEETHIS_FAULT']}"
+        r = Remote(a.host, rargs)
         out["link"] = r.link.kind
         try:
             if getattr(prov, "criu", True):
@@ -158,6 +167,8 @@ def cmd_send(a) -> int:
                   f"image {out.get('image_wire', 0) / 1e6:.1f} MB on the wire in {out.get('transfer_s')} s, "
                   f"restore {rem.get('criu_s')} s; pre-staged {out.get('files_differ')} files, "
                   f"{out.get('prestage_wire', 0) / 1e6:.1f} MB)")
+            if t.meta.get("hint"):
+                print(f"  {t.meta['hint']} (on {a.host})")
     else:
         log(f"move failed: {out['error']}")
         if "rollback" in out:
@@ -171,8 +182,36 @@ def cmd_receive(a) -> int:
     from .remote import serve_stdio
     if a.ports:
         os.environ["SEETHIS_BEAM_PORTS"] = a.ports
+    if a.fault:
+        os.environ["SEETHIS_FAULT"] = a.fault
     link, _hello = serve_stdio()
     return serve(link)
+
+
+def cmd_term(a) -> int:
+    from .. import term
+    if a.action == "ls" or (a.action is None and a.name is None and not sys.stdin.isatty()):
+        for n in term.ls():
+            print(n)
+        return 0
+    if a.action == "attach":
+        names = term.ls()
+        name = a.name or (names[0] if len(names) == 1 else None)
+        if not name:
+            log("which one? " + (", ".join(names) or "none running here"))
+            return 2
+        term.attach(term.resolve(name))
+        return 0
+    # `seethis term NAME -- CMD...`: argparse spreads CMD over name/cmd
+    name = a.action or f"t{os.getpid() % 1000}"
+    cmd = ([a.name] if a.name else []) + list(a.cmd) or [os.environ.get("SHELL", "/bin/bash"), "-i"]
+    sock = term.new(name, cmd, cwd=os.getcwd())
+    if sys.stdin.isatty():
+        log(f"terminal {name}: movable with `seethis send HOST {name}`; Ctrl-] detaches, `seethis term attach {name}` comes back")
+        term.attach(sock)
+    else:
+        print(sock)
+    return 0
 
 
 def main(argv=None) -> int:
@@ -192,9 +231,14 @@ def main(argv=None) -> int:
     r = sub.add_parser("receive", help="internal: the B side, run over ssh")
     r.add_argument("--stdio", action="store_true")
     r.add_argument("--ports")
+    r.add_argument("--fault", help=argparse.SUPPRESS)  # tests: make B fail on purpose
+    tm = sub.add_parser("term", help="start a shell that can be moved, or attach to one")
+    tm.add_argument("action", nargs="?", help="attach | ls | NAME of a new terminal")
+    tm.add_argument("name", nargs="?")
+    tm.add_argument("cmd", nargs="*", help="after --: command to run instead of $SHELL")
     a = ap.parse_args(argv)
     try:
-        return {"send": cmd_send, "list": cmd_list, "receive": cmd_receive}[a.verb](a)
+        return {"send": cmd_send, "list": cmd_list, "receive": cmd_receive, "term": cmd_term}[a.verb](a)
     except KeyboardInterrupt:
         return 130
 
