@@ -1,0 +1,11 @@
+# Second batch (manager-27): main af1a535 = beam-core 3112c79 + beam-session 990b23b.
+# Run with: tests/e2e/vm.sh batch tests/e2e/vm-batch-2.txt   (same memory gate). Owners: confirm or change your lines.
+/home/bodas/data/seethis-wt/core :: cd /home/bodas/data/seethis-wt/core && git pull -q && tests/beam/sync-vm.sh && { .venv/bin/python tests/beam/handover.py; E2E_B=seethis-vm E2E_B_DIR=/home/bodas/seethis-dev/beam-core .venv/bin/python tests/beam/e2e.py ttyjob counter term rollback; } > /tmp/claude-1000/bc-batch2.txt 2>&1
+/home/bodas/data/seethis-wt/session :: cd /home/bodas/data/seethis-wt/session && python3 tests/session/view_follow.py seethis-vm archserver agent
+/home/bodas/data/seethis-wt/session :: cd /home/bodas/data/seethis-wt/session && python3 tests/session/send_roundtrip.py seethis-vm /home/bodas/data/seethis-wt/session archserver
+/home/bodas/data/seethis-wt/session :: ssh seethis-vm 'cd ~ && python3 /home/bodas/data/seethis-wt/session/tests/session/send_roundtrip.py archserver /home/bodas/data/seethis-wt/session seethis-vm'
+/home/bodas/data/seethis-wt/chrome :: git checkout -q beam-chrome && rsync -a --delete --exclude .venv ./ seethis-vm:seethis-dev/beam-chrome/ && E2E_VM_REPO=/home/bodas/seethis-dev/beam-chrome python3 tests/e2e/run.py --cases chrome-session-local,chrome-carry --dirs a2v,v2a --no-write
+# batch 1 (04:44) ran only job 1 (stdin bug) and every restore INTO the VM failed (virtiofsd --cache never):
+# so this batch also carries batch 1's remaining work: core's clock scenario and the full games suite.
+/home/bodas/data/seethis-wt/core :: E2E_B=seethis-vm E2E_B_DIR=/home/bodas/seethis-dev/beam-core .venv/bin/python tests/beam/e2e.py clock counter tunnel tcp-rollback > /tmp/claude-1000/bc-batch.txt 2>&1
+/home/bodas/data/seethis-wt/games :: python3 tests/e2e/run.py --dirs a2v,v2a,a2v2a
