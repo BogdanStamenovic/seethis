@@ -1,7 +1,8 @@
-# Batch 15 (core-98's speed pass, beam-core 8b13c7b+): aliens a2v and v2a, x3 each, from core's worktree so the
-# send results carry phases_a / remote.phases_b. Full send JSON per move: /mnt/offload/bg-e2e-logs/sends/.
-# Waits for the operator to release memory; may run after batch 14 or instead of it if time is short (~6 min).
-/home/bodas/data/seethis-wt/core :: python3 tests/e2e/run.py --cases game-aliens --dirs a2v,v2a,a2v,v2a,a2v,v2a --no-write
-# Chrome effect of the hook split (core d500e73 + session 3d3a4df), from chrome-a0's worktree (ce7dd3a has
-# both, plus `chrome_ctl.py settle`: rows end with "late check: ..."). Shows commit_round_trip (was 2.1-2.2 s).
-/home/bodas/data/seethis-wt/chrome :: python3 tests/e2e/run.py --cases chrome-session-local --dirs a2v,v2a --no-write
+# Batch 15 (main 60d3fec: core 8b13c7b phase timers + d500e73/3d3a4df hook split, chrome ce7dd3a settle + 2bce45d
+# carry Xvnc), short, in manager-27's priority order; run with STOP_AT=07:35Z (box powers off 08:02Z).
+# Full send JSON per move (phases_a, remote.phases_b): /mnt/offload/bg-e2e-logs/sends/
+/home/bodas/data/seethis-wt/games :: python3 tests/e2e/run.py --cases chrome-session-local --dirs a2v,v2a --no-write
+/home/bodas/data/seethis-wt/games :: python3 tests/e2e/run.py --cases game-aliens --dirs a2v,v2a,a2v,v2a --no-write
+/home/bodas/data/seethis-wt/games :: python3 tests/e2e/run.py --cases chrome-carry --dirs v2a --no-write
+/home/bodas/data/seethis-wt/session :: tests/session/first_five.sh seethis-vm /home/bodas/seethis-dev/beam-session > /mnt/offload/bs-logs/first-five.txt 2>&1; rc=$?; tail -5 /mnt/offload/bs-logs/first-five.txt; exit $rc
+/home/bodas/data/seethis-wt/core :: .venv/bin/python tests/beam/handover.py > /mnt/offload/bg-e2e-logs/bc-handover-b15.txt 2>&1; rc=$?; tail -2 /mnt/offload/bg-e2e-logs/bc-handover-b15.txt; exit $rc

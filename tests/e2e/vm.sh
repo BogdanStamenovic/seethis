@@ -172,6 +172,8 @@ batch)
   for n in "${!JOBS[@]}"; do
     line=${JOBS[$n]}; n=$((n+1)); dir=${line%%::*}; cmd=${line#*::}; dir=$(echo $dir)
     [ -n "${SKIP_JOBS:-}" ] && [[ ",$SKIP_JOBS," == *",$n,"* ]] && { echo "[batch $n] skipped"; continue; }
+    # STOP_AT=HH:MMZ: start no job at or after that UTC time (a poweroff or a memory hand-back is due)
+    [ -n "${STOP_AT:-}" ] && [ "$(date -u +%H%M)" -ge "${STOP_AT//[:Z]/}" ] && { echo "[batch $n] not started: past STOP_AT $STOP_AT"; SUM+=("job $n SKIP  not started, past STOP_AT"); continue; }
     "$0" sync < /dev/null
     echo "[batch $n] $(date +%H:%M:%S) in $dir: $cmd"
     unset E2E_B E2E_B_DIR E2E_VM_REPO
