@@ -39,6 +39,12 @@ def log(msg: str) -> None:
     print(f"seethis: {msg}", file=sys.stderr, flush=True)
 
 
+def say(msg: str) -> None:
+    """Progress for a person at A's terminal (stderr; SEETHIS_QUIET=1 silences it)."""
+    if os.environ.get("SEETHIS_QUIET") != "1":
+        print(f"seethis: {msg}", file=sys.stderr, flush=True)
+
+
 def fault(name: str) -> bool:
     """Test fault injection: SEETHIS_FAULT is a comma list (e.g. a-drop-after-commit,resolve-unreachable)."""
     return name in os.environ.get("SEETHIS_FAULT", "").split(",")
@@ -110,7 +116,11 @@ def send_criu(link: Link, t: Target, prov, dry_run: bool = False, host: str = ""
         dirs = sorted(d for d in dirs if not any(d == x or d.startswith(x + "/") for x in pd))
         st["hash_s"] = round(time.time() - t0, 3)
         st["pids"] = len(info.pids)
-        link.send_json({"op": "plan", "id": mid, "target": t.to_json(), "hashes": hashes, "dirs": dirs,
+        est = sum(proc.anon_bytes(p) for p in info.pids) + sum(
+            os.path.getsize(info.fs(p)) for p in carry if os.path.isfile(info.fs(p)))
+        st["est_image"] = est
+        say(f"preflight: {len(info.pids)} processes, about {est / 1e6:.0f} MB to move")
+        link.send_json({"op": "plan", "id": mid, "target": t.to_json(), "hashes": hashes, "dirs": dirs, "est_bytes": est,
                         "tids": tids(info.pids), "uid": os.getuid(), "all_dirs": all_dirs, "has_pty": info.has_pty, "dry_run": dry_run})
         plan = link.recv_json()
         st["files_mapped"], st["files_differ"], st["files_cached_on_b"] = len(hashes), len(plan["need"]) + plan.get("cached", 0), plan.get("cached", 0)
@@ -390,6 +400,21 @@ def serve(link: Link) -> int:
                 busy = [p for p in msg["tids"] if os.path.exists(f"/proc/{p}")]
                 if busy and not plan["pidns"]:
                     problems.append(f"pid(s) {busy[:5]} are in use on {os.uname().nodename}; CRIU restores the same pids")
+                est = int(msg.get("est_bytes") or 0)
+                if est:
+                    from .doctor import meminfo
+                    avail = meminfo().get("MemAvailable", 0)
+                    sv = os.statvfs("/dev/shm")
+                    shm = sv.f_bavail * sv.f_frsize
+                    here = os.uname().nodename
+                    if avail < est + (256 << 20):
+                        problems.append(f"{here} has {avail / 2**30:.1f} GiB of memory available, the program needs "
+                                        f"about {est / 2**30:.1f} GiB (+0.25 spare); free some memory on {here}")
+                    if shm < est + (64 << 20):
+                        problems.append(f"{here} has {shm / 2**30:.1f} GiB free in /dev/shm, the image needs about "
+                                        f"{est / 2**30:.1f} GiB; free space there (seethis gc frees the pre-stage store)")
+                if not (shutil.which("criu") or os.path.exists("/usr/sbin/criu")):
+                    problems.append(f"criu is not installed on {os.uname().nodename}; run there: ownbox update seethis --yes")
                 if subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode:
                     problems.append(f"passwordless sudo is not set up on {os.uname().nodename}")
                 for d in msg["dirs"]:
@@ -447,6 +472,9 @@ def serve(link: Link) -> int:
                 except Exception as e:
                     log(f"store gc: {e}")
                 return 0
+            elif op == "doctor":
+                from .doctor import local_checks
+                link.send_json({"checks": local_checks("B"), "host": os.uname().nodename})
             elif op == "bye":
                 return 0
             else:
@@ -467,6 +495,18 @@ def serve(link: Link) -> int:
             handover.b_link_lost(awaiting, "the link to A ended before its decision")
         if stage:
             shutil.rmtree(stage, ignore_errors=True)
+
+
+def pidns_init(pid: int) -> int | None:
+    """Host pid of the init of pid's pid ns (its parent is not it for a shell job: init -> holder -> job)."""
+    p = pid
+    for _ in range(64):
+        if proc.ns_pid(p) == 1:
+            return p
+        p = proc.ppid(p)
+        if p <= 1:
+            return None
+    return None
 
 
 def b_commit(mid: str, decision: str, prov=None) -> dict:
@@ -542,10 +582,10 @@ def restore_here(plan: dict, prov, meta: dict, stage: str) -> dict:
         r["carried"] = carried
         r["restore_total_s"] = round(time.time() - t0, 3)
         r["host"] = os.uname().nodename
+        init = pidns_init(r["pid"]) if r.get("pidns") else None
         if live:
-            handover.pause(r["pid"])
+            handover.pause(r["pid"], init)
         r["live_window_s"] = round(time.time() - t0, 3) if live else 0
-        init = proc.ppid(r["pid"]) if r.get("pidns") else None
         if not handover.b_restored(mid, {"id": mid, "target": plan["target"], "pid": r["pid"], "init": init,
                                          "unit": spec["unit"]}):
             return {"ok": False, "error": "A gave this move up while the restore ran; the copy here was removed"}
