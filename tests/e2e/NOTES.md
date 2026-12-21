@@ -147,4 +147,12 @@ laptop does that. pids are offset (see 14). Data goes over the ssh tunnel when d
    Laptop round not done: `ssh arch` never answered tonight.
    Slip: a check `pgrep -f "qemu-system-x86_64 -name seethis-vm"` matched my own shell and reported the VM
    up; use `pgrep -x qemu-system-x86` (comm is cut at 15 chars).
+32. Batches 15-16 ran after all (operator released memory early), short, in manager-27's order, with the new
+   STOP_AT cutoff in `vm.sh batch`. Results in RESULTS.md. The run script took the VM key out again after each
+   batch (vm.sh up re-adds it with a fresh backup; restored only when the backup differs by that one line).
+   first_five.sh's first run broke on `hostname` missing on archserver; the full output, kept in
+   /mnt/offload, showed it at line 1, so no rerun was needed to find it. Lesson: a job that writes a long
+   transcript keeps the whole thing in /mnt/offload, and the job log only its tail.
+   chrome-carry v2a: three runs to get from "no X server" to "the test's Xvnc segfaults in the guest", each
+   time by making the error carry the next layer's log rather than guessing.
 
