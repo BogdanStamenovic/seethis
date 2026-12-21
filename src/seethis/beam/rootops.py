@@ -459,9 +459,18 @@ def inject(pid: int, calls: list[tuple]) -> list[int]:
             for i, v in zip((RDI, RSI, RDX), args):
                 r[i] = v & ((1 << 64) - 1)
             libc.ptrace(_PT_SETREGS, pid, None, ctypes.byref(r))
-            libc.ptrace(_PT_SINGLESTEP, pid, None, None)
-            os.waitpid(pid, 0x40000000)
-            libc.ptrace(_PT_GETREGS, pid, None, ctypes.byref(r))
+            # On a task that was group-stopped (criu --leave-stopped, SIGSTOP) the first SINGLESTEP only
+            # reports the pending stop and runs nothing: rax still holds the syscall number. That once
+            # lost one pkey_alloc per probe, so key 15 looked "held" in every frozen process and every
+            # move failed (batch 4). Step until rip is past the instruction.
+            for _ in range(4):
+                libc.ptrace(_PT_SINGLESTEP, pid, None, None)
+                os.waitpid(pid, 0x40000000)
+                libc.ptrace(_PT_GETREGS, pid, None, ctypes.byref(r))
+                if r[RIP] == at + 2:
+                    break
+            else:
+                raise OSError(f"injected syscall {nr} did not run in {pid}")
             v = r[RAX]
             out.append(v - (1 << 64) if v >= 1 << 63 else v)
         libc.ptrace(_PT_SETREGS, pid, None, ctypes.byref(saved))
@@ -481,8 +490,24 @@ def pkeys_held(pid: int) -> list[int]:
     return [k for k in range(1, _NKEYS) if k not in free]
 
 
+def pkeys_used(pid: int) -> set[int]:
+    """Keys some mapping of pid carries right now (smaps ProtectionKey)."""
+    import re
+    try:
+        txt = open(f"/proc/{pid}/smaps").read()
+    except OSError:
+        return set()
+    return {int(x) for x in re.findall(r"^ProtectionKey:\s+(\d+)", txt, re.M)} - {0}
+
+
 def pkeys_take(pid: int, want: list[int]) -> list[int]:
-    """Allocate exactly the keys in want in pid's mm; returns the ones still missing."""
+    """Make every key in want allocated in pid's mm; returns the ones still missing. Keys the restored
+    mm already holds count as given back: the kernel allocates x86's execute-only key by itself when a
+    mapping is PROT_EXEC without PROT_READ, and pkey_alloc can never hand that one out."""
+    already = set(pkeys_held(pid))
+    want = [k for k in want if k not in already]
+    if not want:
+        return []
     got = inject(pid, [(_NR_PKEY_ALLOC, 0, 0, 0)] * (_NKEYS - 1))
     extra = [k for k in got if k > 0 and k not in want]
     if extra:
@@ -493,7 +518,7 @@ def pkeys_take(pid: int, want: list[int]) -> list[int]:
 
 def pkeys_record(img: str, host_pids: list[int]) -> dict:
     """On A after the dump (tree still stopped): {image pid: [keys]} into img/pkeys.json."""
-    rec, err = {}, []
+    rec, used, err = {}, {}, []
     for p in host_pids:
         try:
             st = open(f"/proc/{p}/status").read()
@@ -504,30 +529,41 @@ def pkeys_record(img: str, host_pids: list[int]) -> dict:
             keys = pkeys_held(p)
             if keys:
                 rec[nsp] = keys
+                u = sorted(pkeys_used(p))
+                if u:
+                    used[nsp] = u
         except (OSError, StopIteration) as e:
             err.append(f"{p}: {e}")
     with open(os.path.join(img, "pkeys.json"), "w") as f:
-        json.dump({"pkeys": rec, "errors": err}, f)
+        json.dump({"pkeys": rec, "used": used, "errors": err}, f)
     return {"processes_with_pkeys": len(rec), "errors": err}
 
 
 def pkeys_restore(img: str, host_of: dict) -> dict:
     """On B after the restore, tree stopped: give each process its keys back. host_of: image pid -> host
-    pid. A missing pkeys.json (older A) is not an error."""
+    pid. A missing pkeys.json (older A) is not an error. A key that cannot be given back fails the
+    restore only if a mapping carried it on A ("used"): otherwise it was allocated and never used, and
+    the program may never need it, so it is reported (pkeys_unrestored) instead."""
     try:
-        rec = json.load(open(os.path.join(img, "pkeys.json")))["pkeys"]
+        d = json.load(open(os.path.join(img, "pkeys.json")))
+        rec, used = d["pkeys"], d.get("used")
     except (OSError, ValueError, KeyError):
         return {"pkeys": "no record"}
-    missing = {}
+    missing, unrestored = {}, {}
     for ip, keys in rec.items():
         hp = host_of.get(int(ip))
-        if not hp:
-            missing[ip] = keys
+        m = pkeys_take(hp, keys) if hp else keys
+        if not m:
             continue
-        m = pkeys_take(hp, keys)
-        if m:
-            missing[ip] = m
-    return {"pkeys_restored": len(rec) - len(missing), "pkeys_missing": missing}
+        fatal = [k for k in m if used is None or k in used.get(ip, [])]
+        if fatal:
+            missing[ip] = fatal
+        if set(m) - set(fatal):
+            unrestored[ip] = sorted(set(m) - set(fatal))
+    out = {"pkeys_restored": len(rec) - len(missing), "pkeys_missing": missing}
+    if unrestored:
+        out["pkeys_unrestored"] = unrestored
+    return out
 
 
 def pkeys_wanted(img: str) -> bool:

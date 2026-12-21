@@ -105,16 +105,16 @@ def _signal(root: int, sig: int, init: int | None = None, start: int | None = No
     proc.signal_pids(pids if sig != signal.SIGCONT else list(reversed(pids)), sig)
 
 
-def kill_copy(rec: dict) -> None:
-    """B's restored copy: its unit, its root, and the pid ns init (killing that ends the whole ns)."""
-    if rec.get("unit"):
-        subprocess.run(["sudo", "-n", "systemctl", "kill", "-s", "KILL", rec["unit"]], capture_output=True)
+def kill_copy(rec: dict) -> bool:
+    """B's restored copy: its pid ns (via the init), its root, and its scope. True when nothing is left.
+    Only pids that are still the recorded processes are touched."""
+    from .mover import stop_unit
     init, pid = rec.get("init"), rec.get("pid")
-    # the init is ours if it is still a pid ns init started when we recorded it; killing it ends the ns
-    if init and proc.ns_pid(init) == 1 and proc.same(init, rec.get("init_start")):
-        subprocess.run(["sudo", "-n", "kill", "-9", str(init)], capture_output=True)
-    elif pid and proc.ours(pid, init, rec.get("start")):
-        subprocess.run(["sudo", "-n", "kill", "-9", str(pid)], capture_output=True)
+    if init and not (proc.ns_pid(init) == 1 and proc.same(init, rec.get("init_start"))):
+        init = None
+    if pid and not proc.ours(pid, init, rec.get("start")):
+        pid = None
+    return stop_unit(rec.get("unit"), pid or init)
 
 
 def b_restored(mid: str, rec: dict) -> bool:
@@ -162,7 +162,10 @@ def b_resolve(mid: str, decision: str) -> dict:
                 _signal(rec["pid"], signal.SIGCONT, rec.get("init"), rec.get("start"))  # the copy is stopped while undecided
                 rec["state"] = "committed"
             else:
-                kill_copy(rec)
+                if not kill_copy(rec):
+                    # still there: stay pending, A stays frozen and can ask again (seethis resolve)
+                    write(mid, rec)
+                    return {"state": "pending", "had_copy": True, "was": st, "error": "copy could not be removed"}
                 rec["state"] = "aborted"
             write(mid, rec)
             return {"state": rec["state"], "had_copy": True, "was": st}

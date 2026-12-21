@@ -298,6 +298,33 @@ def lock_sweep(dry_run: bool = False) -> dict:
         shutil.rmtree(d, ignore_errors=True)
 
 
+def scope_sweep(dry_run: bool = False) -> dict:
+    """Restored copies left in seethis-KIND-MID[-x].scope units after their move was aborted.
+
+    Only scopes whose move record here says "aborted" are stopped: that copy must not exist. A scope with
+    no record is listed, never touched: copies moved before the handover existed (before ~05:00
+    2026-12-21) have none and are legitimate running programs."""
+    import re
+    r = subprocess.run(["systemctl", "list-units", "--type=scope", "--all", "--plain", "--no-legend", "seethis-*"],
+                       capture_output=True, text=True)
+    out = {"ok": True, "stopped": [], "unknown": [], "kept": 0}
+    for line in r.stdout.splitlines():
+        name = line.split()[0] if line.split() else ""
+        m = re.match(r"seethis-[a-z]+-([0-9a-f]{8})(?:-[0-9a-f]{6})?\.scope$", name)
+        if not m:
+            continue
+        rec = handover.read(m.group(1))
+        if rec and rec.get("state") == "aborted":
+            if not dry_run:
+                stop_unit(name, None)
+            out["stopped"].append(name)
+        elif not rec:
+            out["unknown"].append(name)
+        else:
+            out["kept"] += 1
+    return out
+
+
 def rootop_unlock(spec: dict) -> None:
     d = workdir("unlock", uuid.uuid4().hex[:8])
     try:
@@ -349,6 +376,10 @@ def freeze_and_ship(link: Link, t: Target, info, carry: list[str], img: str, wd:
         link.close()
         raise LinkError("SEETHIS_FAULT=a-drop-after-image: dropped the link after the image, before B's answer (test)")
     res = link.recv_json()
+    if res.get("copy_left"):
+        # B's restore failed but its copy could not be removed: thawing here could make two. Go the
+        # lost-link way: ask B over a new ssh to discard it; A stays frozen until that is confirmed.
+        raise LinkError(f"restore on B failed and B could not remove its copy: {res.get('error')}")
     if not res.get("ok"):
         e = MoveError(f"restore on B failed: {res.get('error')}")
         e.retryable = True  # type: ignore[attr-defined]
@@ -560,6 +591,7 @@ def restore_here(plan: dict, prov, meta: dict, stage: str) -> dict:
     t0 = time.time()
     mid = plan["id"]
     t = Target.from_json(plan["target"])
+    started, r, spec = False, None, {}
     try:
         if fault("restore"):  # (pidns: see the plan step)
             raise RuntimeError("SEETHIS_FAULT=restore: failing the restore on purpose (test)")
@@ -579,9 +611,16 @@ def restore_here(plan: dict, prov, meta: dict, stage: str) -> dict:
                 # dirs (session: run/tmp, where Chrome's SingletonSocket is bound)
                 "adopt_tty": meta.get("adopt_tty"), "pidns": plan.get("pidns", True),
                 "mkdirs": plan.get("all_dirs", plan.get("dirs", [])), "uid": os.getuid(), "gid": os.getgid(), "devpts": plan.get("has_pty", False),
-                "unit": f"seethis-{t.kind}-{mid}"}
+                # unique per attempt: the scope of a failed attempt must never block the next one
+                "unit": f"seethis-{t.kind}-{mid}-{uuid.uuid4().hex[:6]}"}
+        started = True
         r = rootop("restore", spec, stage, scope=spec["unit"] if spec.get("pidns") else None)
         if not r.get("ok"):
+            # criu cleans up after itself, but rootops may have failed after it (pid lookup, keys):
+            # whatever runs in the scope goes
+            left = discard(mid, spec, r.get("pid"), plan, r.get("error", ""))
+            if left:
+                return left
             hook = getattr(prov, "failed_restore", None)
             if hook:
                 try:
@@ -594,13 +633,17 @@ def restore_here(plan: dict, prov, meta: dict, stage: str) -> dict:
                 # it would crash at its next pkey_mprotect (V8: SIGTRAP); A's original is the safe copy
                 raise RuntimeError(f"could not give the restored processes their memory protection keys back: "
                                    f"{r.get('pkeys_missing') or r.get('pkeys_error')}")
+            if fault("restore-after-criu"):
+                raise RuntimeError("SEETHIS_FAULT=restore-after-criu: failing after criu restored the tree (test)")
             prov.post_restore(meta, r["pid"])
             verify = getattr(prov, "verify_restore", None)
             if verify:
                 verify(meta, r["pid"])
         except Exception as e:
             # the restored copy is not healthy: remove it, so that A's thaw/retry is the only copy
-            stop_unit(spec["unit"], r["pid"])
+            left = discard(mid, spec, r["pid"], plan, str(e))
+            if left:
+                return left
             hook = getattr(prov, "failed_restore", None)
             if hook:
                 try:
@@ -620,12 +663,52 @@ def restore_here(plan: dict, prov, meta: dict, stage: str) -> dict:
             return {"ok": False, "error": "A gave this move up while the restore ran; the copy here was removed"}
         return r
     except Exception as e:
+        if started:
+            left = discard(mid, spec, (r or {}).get("pid") if isinstance(r, dict) else None, plan, str(e))
+            if left:
+                return left
         return {"ok": False, "error": f"{type(e).__name__}: {e}"}
 
 
-def stop_unit(unit: str, pid: int) -> None:
-    subprocess.run(["sudo", "-n", "systemctl", "kill", "-s", "KILL", unit], capture_output=True)
-    subprocess.run(["sudo", "-n", "kill", "-9", str(pid)], capture_output=True)
+def discard(mid: str, spec: dict, pid: int | None, plan: dict, why: str) -> dict | None:
+    """A restore failed after criu may have started the tree: remove every trace before saying so.
+    Returns None when nothing is left; else a reply that keeps A frozen (copy_left), with the copy
+    recorded as pending so that `resolve MID abort` can retry the removal."""
+    if stop_unit(spec.get("unit"), pid):
+        return None
+    handover.write(mid, {"id": mid, "target": plan["target"], "pid": pid, "init": pidns_init(pid) if pid else None,
+                         "unit": spec.get("unit"), "state": "pending", "at": time.time(), "why": why[:300]})
+    return {"ok": False, "copy_left": True,
+            "error": f"{why[:300]}; and the restored copy could not be removed (scope {spec.get('unit')})"}
+
+
+def stop_unit(unit: str | None, pid: int | None) -> bool:
+    """Remove a restored copy on B completely: its pid ns (killing the init ends every process in it),
+    its root, and its systemd scope. Returns True when nothing of it is left.
+
+    Before 2026-12-21 this ran `systemctl kill NAME` without ".scope": systemctl then means NAME.service,
+    which does not exist, so a failed restore left the whole restored tree running in its scope while A
+    thawed its original: two live copies (games-a7, batch 4)."""
+    init = pidns_init(pid) if pid else None
+    scope = (unit if unit.endswith(".scope") else f"{unit}.scope") if unit else None
+    if scope:
+        subprocess.run(["sudo", "-n", "systemctl", "kill", "-s", "KILL", scope], capture_output=True)
+    for p in (init, pid):
+        if p:
+            subprocess.run(["sudo", "-n", "kill", "-9", str(p)], capture_output=True)
+    for _ in range(50):
+        alive = bool(pid and os.path.exists(f"/proc/{pid}")) or bool(init and os.path.exists(f"/proc/{init}"))
+        active = scope and subprocess.run(["systemctl", "is-active", "--quiet", scope]).returncode == 0
+        if not alive and not active:
+            break
+        time.sleep(0.1)
+    else:
+        if scope:
+            subprocess.run(["sudo", "-n", "systemctl", "stop", scope], capture_output=True)
+        return False
+    if scope:
+        subprocess.run(["sudo", "-n", "systemctl", "reset-failed", scope], capture_output=True)
+    return True
 
 
 def carry_in(stage: str, mid: str, carry_dirs: list[str] = ()) -> list[str]:

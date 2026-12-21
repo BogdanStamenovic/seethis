@@ -355,8 +355,15 @@ def cmd_gc(a) -> int:
               f"({len(used)} in use by restored trees); {st['overlays']} overlay dirs")
         return 0
     r = staging.gc(cap=None if a.max_mb is None else int(a.max_mb * 1024 * 1024), dry_run=a.dry_run)
-    from .mover import lock_sweep
+    from .mover import lock_sweep, scope_sweep
     r["criu_locks"] = lock_sweep(a.dry_run)
+    r["scopes"] = scope_sweep(a.dry_run)
+    sc = r["scopes"]
+    if not a.json:
+        print(f"restored copies of aborted moves: {len(sc['stopped'])} {'found' if a.dry_run else 'stopped'}"
+              + (f" ({', '.join(sc['stopped'])})" if sc["stopped"] else "")
+              + (f"; {len(sc['unknown'])} seethis scopes without a move record left alone: {', '.join(sc['unknown'])}"
+                 if sc["unknown"] else ""))
     lk = r["criu_locks"]
     if not a.json:
         print(f"CRIU network lock rules: {lk.get('stale', '?')} stale "
