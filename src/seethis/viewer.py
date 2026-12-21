@@ -76,7 +76,10 @@ class RFB:
         nrect = struct.unpack(">H", self._n(2))[0]
         for _ in range(nrect):
             x, y, w, h, enc = struct.unpack(">HHHHi", self._n(12))
-            if enc == -223:  # DesktopSize
+            if enc in (-223, -308):  # DesktopSize, ExtendedDesktopSize (after resize())
+                if enc == -308:
+                    n = self._n(4)[0]
+                    self._n(16 * n)
                 self.w, self.h = w, h
                 fb = bytearray(w * h * 4)
                 continue
@@ -103,6 +106,12 @@ class RFB:
         self.s.sendall(struct.pack(">BBHH", 5, 0, x, y))
         self.s.sendall(struct.pack(">BBHH", 5, 1 << (button - 1), x, y))
         self.s.sendall(struct.pack(">BBHH", 5, 0, x, y))
+
+    def resize(self, w: int, h: int) -> None:
+        """Ask the server to resize the display, as a viewer does when its window is resized
+        (SetDesktopSize; Xvnc only accepts it from a client that announced ExtendedDesktopSize)."""
+        self.s.sendall(struct.pack(">BxHii", 2, 2, 0, -308))
+        self.s.sendall(struct.pack(">BxHHBx", 251, w, h, 1) + struct.pack(">IHHHHI", 0, 0, 0, w, h, 0))
 
     def close(self) -> None:
         self.s.close()

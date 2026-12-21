@@ -1,1 +1,2 @@
 cryptography>=44
+python-xlib>=0.33  # the in-session window manager (src/seethis/wm.py)

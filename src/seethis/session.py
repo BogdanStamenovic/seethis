@@ -515,7 +515,7 @@ def priv_start(spec: dict) -> dict:
         "id": sid, "k": k, "netns": ns, "veth": veth, "host_ip": host_ip, "ns_ip": ns_ip,
         "name": spec.get("name") or os.path.basename(spec["cmd"][0]), "cmd": spec["cmd"],
         "gui": spec.get("gui", False), "display": 100 + k if spec.get("gui") else None,
-        "geometry": spec.get("geometry", "1280x800"), "dbus": spec.get("dbus", False),
+        "geometry": spec.get("geometry", "1280x800"), "dbus": spec.get("dbus", False), "wm": spec.get("wm", True),
         "audio": spec.get("audio", False), "pulse_root": find_pulse_root() if spec.get("audio") else None,
         "uid": uid, "gid": gid, "user": spec["user"], "home": spec["home"], "cwd": spec.get("cwd"),
         "run_dir": rd, "vnc": os.path.join(rd, "vnc") if spec.get("gui") else None,
@@ -655,6 +655,22 @@ class Supervisor:
             time.sleep(0.05)
         raise RuntimeError("Xvnc did not come up:\n" + bytes(self.ring[-2000:]).decode(errors="replace"))
 
+    def start_wm(self) -> None:
+        """seethis-wm (wm.py) in the tree: main windows fill the display. It needs python-xlib from
+        seethis's venv; without it the session runs unmanaged and the log says why."""
+        py = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(HERE))), ".venv", "bin", "python")
+        if not os.access(py, os.X_OK):
+            self.log(f"seethis: no window manager: {py} missing\n".encode())
+            return
+        mark = len(self.ring)
+        self.spawn([py, "-I", os.path.join(os.path.dirname(HERE), "wm.py")], "wm")
+        for _ in range(60):  # up to 3 s, so the app's first window is already managed
+            tail = bytes(self.ring[max(0, mark - 64):])
+            if b"seethis-wm: ready" in tail or b"seethis-wm: not started" in tail or b"another window manager" in tail:
+                return
+            time.sleep(0.05)
+        self.log(b"seethis: window manager not ready after 3 s, starting the app anyway\n")
+
     def start_audio(self) -> None:
         """An in-tree PulseAudio: apps keep their streams with it across a move. Its only link out
         is a tunnel sink over TCP to the host side of the veth (the helper proxies that to the
@@ -767,6 +783,8 @@ load-module module-switch-on-connect
                 self.start_audio()
             if self.meta.get("gui"):
                 self.start_x()
+                if self.meta.get("wm", True):
+                    self.start_wm()
             self.main_pid = self.spawn(self.meta["cmd"], "main")
         except Exception as e:  # report through the control socket, then exit
             err = str(e)
@@ -847,14 +865,31 @@ def priv_cmd(*args: str) -> list[str]:
     return [*pre, "env", *keep, sys.executable, "-I", HERE, *args]
 
 
+def viewers(m: dict) -> int:
+    """How many VNC clients are connected to a GUI session: connected unix sockets at its VNC path in
+    the session's netns (any client counts: our viewer, vncviewer, an `ssh -L` forward)."""
+    try:
+        rows = open(f"/proc/{m['pid']}/net/unix").read().splitlines()[1:]
+    except OSError:
+        return -1
+    return sum(1 for r in rows if r.split()[-1] == m["vnc"] and r.split()[5] == "03")
+
+
+def _view_state(m: dict) -> str:
+    if not m.get("gui"):
+        return "no display"
+    n = viewers(m)
+    return "viewer?" if n < 0 else "no viewer" if n == 0 else f"{n} viewer" + ("s" if n > 1 else "")
+
+
 def start(cmd: list[str], gui: bool = False, name: str | None = None, env: dict | None = None,
-          geometry: str = "1280x800", dbus: bool = False, audio: bool = False) -> dict:
+          geometry: str = "1280x800", dbus: bool = False, audio: bool = False, wm: bool = True) -> dict:
     """Start CMD in a new movable session. Returns the meta record (id, pid, ns_ip, vnc, ...).
     Callable as any user with passwordless sudo; the tree runs as that user."""
     import pwd
     uid = int(os.environ.get("SUDO_UID", os.getuid())) if os.geteuid() == 0 else os.getuid()
     pw = pwd.getpwuid(uid)
-    spec = {"cmd": cmd, "gui": gui, "name": name, "env": env or {}, "geometry": geometry, "dbus": dbus, "audio": audio,
+    spec = {"cmd": cmd, "gui": gui, "name": name, "env": env or {}, "geometry": geometry, "dbus": dbus, "audio": audio, "wm": wm,
             "uid": uid, "gid": pw.pw_gid, "user": pw.pw_name, "home": pw.pw_dir, "cwd": os.getcwd()}
     r = subprocess.run(priv_cmd("_start", json.dumps(spec)), capture_output=True, text=True)
     if r.returncode != 0:
@@ -1139,6 +1174,7 @@ def cli(argv: list[str]) -> int:
     r.add_argument("--name")
     r.add_argument("--geometry", default="1280x800")
     r.add_argument("--dbus", action="store_true", help="private D-Bus session bus inside the session")
+    r.add_argument("--no-wm", action="store_true", help="no window manager: windows keep their own size and place")
     r.add_argument("--audio", action="store_true", help="in-session PulseAudio tunnelled to this machine's audio")
     r.add_argument("--env", action="append", default=[], metavar="K=V")
     r.add_argument("--view", action="store_true", help="open a viewer right away")
@@ -1164,7 +1200,7 @@ def cli(argv: list[str]) -> int:
             if not cmd:
                 ap.error("run: missing CMD")
             env = dict(x.split("=", 1) for x in a.env)
-            m = start(cmd, gui=a.gui, name=a.name, env=env, geometry=a.geometry, dbus=a.dbus, audio=a.audio)
+            m = start(cmd, gui=a.gui, name=a.name, env=env, geometry=a.geometry, dbus=a.dbus, audio=a.audio, wm=not a.no_wm)
             if a.json:
                 print(json.dumps(m))
             else:
@@ -1197,7 +1233,7 @@ def cli(argv: list[str]) -> int:
                 print("no sessions")
             for m in ms:
                 print(f"{m['id']}  {m['name']:<16} pid {m['pid']:<8} {m['ns_ip']:<15} "
-                      f"{('VNC ' + m['vnc']) if m['gui'] else 'no display':<22} up {_fmt_age(m['started'])}  "
+                      f"{_view_state(m):<12} up {_fmt_age(m['started'])}  "
                       + " ".join(m["cmd"])[:50])
             return 0
         if a.verb == "exec":
