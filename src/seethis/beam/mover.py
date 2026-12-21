@@ -44,12 +44,15 @@ def workdir(prefix: str, mid: str) -> str:
     return d
 
 
-def rootop(verb: str, spec: dict, wd: str) -> dict:
+def rootop(verb: str, spec: dict, wd: str, scope: str | None = None) -> dict:
     path = os.path.join(wd, f"{verb}.json")
     with open(path, "w") as f:
         json.dump(spec, f)
-    r = subprocess.run(["sudo", "-n", sys.executable, "-I", os.path.join(PKG_SRC, "seethis/beam/rootops.py"), verb, path],
-                       capture_output=True, text=True)
+    cmd = [sys.executable, "-I", os.path.join(PKG_SRC, "seethis/beam/rootops.py"), verb, path]
+    if scope and shutil.which("systemd-run") and os.path.isdir("/run/systemd/system"):
+        # the restored tree (and its pid ns init, a fork of rootops) lives in this scope, not in the ssh session
+        cmd = ["systemd-run", "--scope", "--quiet", "--collect", "-u", scope, *cmd]
+    r = subprocess.run(["sudo", "-n", *cmd], capture_output=True, text=True)
     try:
         return json.loads(r.stdout.strip().splitlines()[-1])
     except Exception:
@@ -57,10 +60,11 @@ def rootop(verb: str, spec: dict, wd: str) -> dict:
 
 
 def tids(pids: list[int]) -> list[int]:
+    """Every thread id CRIU will recreate, as the tree itself sees them (its innermost pid ns)."""
     out = []
     for p in pids:
         try:
-            out += [int(t) for t in os.listdir(f"/proc/{p}/task")]
+            out += [proc.ns_pid(int(t)) for t in os.listdir(f"/proc/{p}/task")]
         except OSError:
             pass
     return sorted(set(out))
@@ -191,7 +195,11 @@ def freeze_and_ship(link: Link, t: Target, info, carry: list[str], img: str, wd:
     tf = time.time()
     d = rootop("dump", {"pid": t.root_pid, "img": img, "uid": os.getuid(), "args": list(t.criu_dump_args),
                         "netns": t.meta.get("netns_path"),
-                        "mntns": f"/proc/{t.root_pid}/ns/mnt" if info.fsroot else None}, wd)
+                        "mntns": f"/proc/{t.root_pid}/ns/mnt" if info.fsroot else None,
+                        # restored earlier into a pid ns of its own: dump from inside it, by its ns pid,
+                        # so the ns is criu's own and not part of the image
+                        "pidns": f"/proc/{t.root_pid}/ns/pid" if info.pidns else None,
+                        "ns_root": proc.ns_pid(t.root_pid) if info.pidns else None}, wd)
     st["dump_s"] = d.get("dump_s")
     if not d["ok"]:
         e = MoveError(d["error"])
@@ -276,8 +284,11 @@ def serve(link: Link) -> int:
                     problems.append(f"no {t.kind} provider on {os.uname().nodename}: {e}")
                 if msg["uid"] != os.getuid():
                     problems.append(f"uid differs (A {msg['uid']}, B {os.getuid()})")
+                # restores always go into a fresh pid ns, where A's pids are free; only with that turned off
+                # (SEETHIS_NO_PIDNS, or a provider's meta pidns_ok=False) must they be free here
+                plan["pidns"] = not (t.meta.get("pidns_ok") is False or os.environ.get("SEETHIS_NO_PIDNS"))
                 busy = [p for p in msg["tids"] if os.path.exists(f"/proc/{p}")]
-                if busy:
+                if busy and not plan["pidns"]:
                     problems.append(f"pid(s) {busy[:5]} are in use on {os.uname().nodename}; CRIU restores the same pids")
                 if subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode:
                     problems.append(f"passwordless sudo is not set up on {os.uname().nodename}")
@@ -294,7 +305,8 @@ def serve(link: Link) -> int:
                 for p in differ:
                     staging.touch(msg["hashes"][p])
                 plan["differ"] = differ
-                link.send_json({"need": need, "cached": len(differ) - len(need), "problems": problems})
+                link.send_json({"need": need, "cached": len(differ) - len(need), "problems": problems,
+                                "pidns": plan["pidns"]})
             elif op == "stage":
                 link.recv_dir(stage)
                 staging.cas_put(os.path.join(stage, "root"), plan["hashes"])
@@ -339,7 +351,7 @@ def restore_here(plan: dict, prov, meta: dict, stage: str) -> dict:
     mid = plan["id"]
     t = Target.from_json(plan["target"])
     try:
-        if os.environ.get("SEETHIS_FAULT") == "restore":
+        if os.environ.get("SEETHIS_FAULT") == "restore":  # (pidns: see the plan step)
             raise RuntimeError("SEETHIS_FAULT=restore: failing the restore on purpose (test)")
         # provider first: it may create (root-owned) dirs that carried files land in
         extra = prov.prepare_restore(meta) or {}
@@ -351,10 +363,10 @@ def restore_here(plan: dict, prov, meta: dict, stage: str) -> dict:
                 "hide": extra.get("hide", []), "ovl": f"/dev/shm/seethis-ovl-{mid}-{uuid.uuid4().hex[:6]}",  # per attempt: a retry must not meet the last one's dirs
                 # again right before criu restore, as root: prepare_restore may have wiped and rebuilt its own
                 # dirs (session: run/tmp, where Chrome's SingletonSocket is bound)
-                "adopt_tty": meta.get("adopt_tty"),
+                "adopt_tty": meta.get("adopt_tty"), "pidns": plan.get("pidns", True),
                 "mkdirs": plan.get("all_dirs", plan.get("dirs", [])), "uid": os.getuid(), "gid": os.getgid(), "devpts": plan.get("has_pty", False),
                 "unit": f"seethis-{t.kind}-{mid}"}
-        r = rootop("restore", spec, stage)
+        r = rootop("restore", spec, stage, scope=spec["unit"] if spec.get("pidns") else None)
         if not r.get("ok"):
             hook = getattr(prov, "failed_restore", None)
             if hook:

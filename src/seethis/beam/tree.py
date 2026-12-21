@@ -99,7 +99,7 @@ class TreeProvider(BaseProvider):
         meta_extra: dict = {}
         if ti.ext_tty and ti.shell_job:
             # a job started in a terminal here: on B it gets a new terminal under a term holder
-            name = f"{label(argv, proc.comm(pid))}-{pid}"
+            name = f"{label(argv, proc.comm(pid))}-{proc.ns_pid(pid)}"  # the pid it sees itself as: same across moves
             sockdir = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}", "seethis-term")
             meta_extra = {"adopt_tty": os.path.join(sockdir, name + ".sock"),
                           "hint": f"it has a new terminal there: seethis term attach {name}"}

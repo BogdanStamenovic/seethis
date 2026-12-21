@@ -170,6 +170,12 @@ def sc_rollback(tcp: bool = False) -> bool:
     r = send("A", script, {"SEETHIS_FAULT": "restore", **({"SEETHIS_ROLLBACK": ROLLBACK} if tcp and ROLLBACK else {})})
     time.sleep(1.5)
     pid1 = pid_of(pat, "A")
+    # a local restore runs in a fresh pid ns: the program keeps its pid there, the host sees another
+    def inner_pid(p):
+        try:
+            return int([l for l in open(f"/proc/{p}/status") if l.startswith("NSpid:")][0].split()[-1])
+        except (OSError, IndexError, TypeError):
+            return None
     st = proc_state(pid1) if pid1 else "?"
     on_b = pid_of(pat, "B")
     leftovers = sh("ls -d /dev/shm/seethis-in-* 2>/dev/null | wc -l", "B").stdout.strip()
@@ -177,7 +183,7 @@ def sc_rollback(tcp: bool = False) -> bool:
     ns = [int(x[0]) for x in rows]
     contiguous = ns == list(range(1, len(ns) + 1))
     res = {"scenario": scen, "send_failed_as_planned": r.get("ok") is False and r.get("rc") == 1,
-           "rollback": (r.get("rollback") or {}).get("how"), "same_pid": pid0 == pid1, "state": st,
+           "rollback": (r.get("rollback") or {}).get("how"), "same_pid": pid0 == pid1 or inner_pid(pid1) == pid0, "state": st,
            "running": st in ("S", "R"), "not_on_B": on_b is None, "B_leftover_dirs": leftovers,
            "contiguous": contiguous, "lines": len(ns)}
     if tcp:
