@@ -1,3 +1,4 @@
-# Batch 16: one chrome-carry v2a rerun from chrome-a0's worktree (9bb675a: the start error says whether the
+# Batch 16: session-9d first_five.sh rerun (e57c19a) and one chrome-carry v2a rerun from chrome-a0's worktree (9bb675a: the start error says whether the
 # test's Xvnc stayed alive). Run with STOP_AT=07:35Z.
 /home/bodas/data/seethis-wt/chrome :: python3 tests/e2e/run.py --cases chrome-carry --dirs v2a --no-write
+/home/bodas/data/seethis-wt/session :: tests/session/first_five.sh seethis-vm /home/bodas/seethis-dev/beam-session 2>&1 | tee /mnt/offload/bg-e2e-logs/first-five-0800.txt; exit ${PIPESTATUS[0]}
