@@ -5,6 +5,14 @@ Each row is a fresh instance moved once with the real `seethis send HOST --pick 
 
 - seethis-vm is a virtme-ng guest on archserver (tests/e2e/vm.sh): own kernel instance and PID space, private /run and /dev/shm, but it sees the host's files, so every library is identical and the pre-staging of differing files ("pre-staged" column) is NOT exercised. Its pids are NOT offset (VM_PID_OFFSET unset): a fresh guest's low pids are taken on archserver, so the VM -> archserver rows exercise restore into a fresh pid ns. Data goes through the ssh tunnel (slirp), not direct TCP.
 
+**Smoke on final main 7b92305 (2026-12-21 10:45-11:05Z, laptop lock): 5/5 PASS.** game-aliens l2a 1.88 s,
+game-bsu l2a 2.23 s, rollback-restore-game-aliens l2a PASS (back on the laptop, meta pid live), cli-tree a2l2a
+0.55 s, chrome-carry a2l2a PASS (7.10 s). chrome-carry first failed twice in setup, before any move:
+`SyntaxError: Identifier 'n' has already been declared`. The cause was the environment, not seethis: the shared
+test site at 192.168.1.139:47301 was down, so Chrome showed its own error page and the form script's
+top-level `const n` clashed with that page's globals. It passed against a site started for the run on port 47410
+(E2E_CHROME_SITE). The misleading message is worth a probe of the site before the case starts.
+
 **Laptop round (2026-12-21 10:07-10:36Z, main ac4df86; archserver <-> laptop `arch`, real network, different
 Mesa (26.2.7 vs 26.3.1) and kernels, so pre-staging IS exercised): first pass 25 PASS / 6 FAIL, all 6 PASS on
 a rerun with two fixes that are not on beam-games but committed by their owners.**
