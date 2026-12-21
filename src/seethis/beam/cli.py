@@ -470,6 +470,11 @@ def main(argv=None) -> int:
     g.add_argument("--dry-run", action="store_true")
     g.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
+    if getattr(a, "host", None) is not None and not a.host.strip():
+        # `seethis send "" tk` used to go on with an empty host and take tk as the thing to move
+        print(f"seethis {a.verb}: HOST is empty", file=sys.stderr)
+        print(f"usage: seethis {a.verb} HOST" + (" [QUERY]" if a.verb == "send" else ""), file=sys.stderr)
+        return 2
     try:
         return {"send": cmd_send, "list": cmd_list, "receive": cmd_receive, "resolve": cmd_resolve, "restore-kept": cmd_restore_kept, "doctor": cmd_doctor, "term": cmd_term, "gc": cmd_gc}[a.verb](a)
     except KeyboardInterrupt:
