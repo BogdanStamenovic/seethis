@@ -59,11 +59,27 @@ def start(site):
     st["roots"].append(root)
     env, kp = keyring_up(root)
     st["procs"] += kp
+    # -nolisten unix as session.py: only the abstract socket, so no /tmp/.X11-unix is needed (batch 10/13: in
+    # the guest this Xvnc never came up and Chrome said "Missing X server or $DISPLAY")
+    xlog = os.path.join(root, "xvnc.log")
     x = subprocess.Popen(["Xvnc", f":{disp}", "-geometry", "1280x800", "-depth", "24", "-SecurityTypes", "None",
-                          "-rfbport", "-1", "-rfbunixpath", os.path.join(root, "vnc"), "-nolisten", "tcp"],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                          "-rfbport", "-1", "-rfbunixpath", os.path.join(root, "vnc"), "-nolisten", "tcp",
+                          "-nolisten", "unix", "-rendernode", "/nonexistent"],
+                         stdout=open(xlog, "w"), stderr=subprocess.STDOUT, env=env, start_new_session=True)
     st["procs"].append(x.pid)
-    time.sleep(1.5)
+    save(st)
+    for _ in range(100):  # up when it accepts on its abstract socket
+        if x.poll() is not None:
+            break
+        if f"@/tmp/.X11-unix/X{disp}" in open("/proc/net/unix").read():
+            break
+        time.sleep(0.1)
+    else:
+        x.poll()
+    if x.returncode is not None or f"@/tmp/.X11-unix/X{disp}" not in open("/proc/net/unix").read():
+        tail = open(xlog, errors="replace").read().strip().splitlines()[-4:]
+        raise AssertionError(f"Xvnc :{disp} did not come up ({'exited ' + str(x.returncode) if x.returncode is not None else 'no socket in 10 s'}): "
+                             + " / ".join(l[:200] for l in tail))
     prof = os.path.join(root, "profile")
     ch = subprocess.Popen([chrome.chrome_binary(), f"--user-data-dir={prof}", "--password-store=gnome-libsecret",
                            "--no-first-run", "--no-default-browser-check", f"--remote-debugging-port={PORT_A}",
