@@ -688,6 +688,17 @@ def local_restore(spec: dict) -> dict:
     if spec.get("netns"):
         cmd = ["nsenter", f"--net={spec['netns']}", *cmd]
     env = dict(os.environ, PATH=CRIU_PATH)
+    if spec.get("binds") or spec.get("hide"):
+        # the provider's own mounts, as B's restore gets them: a session's /tmp is a bind of its private
+        # run dir, and without it criu finds the host's /tmp (mode 1777, "bad mode") and the rollback of
+        # an already killed tree fails (2026-12-21)
+        os.unshare(os.CLONE_NEWNS)
+        sh(["mount", "--make-rprivate", "/"])
+        for src, dst in spec.get("binds", []):
+            sh(["mount", "--bind", src, dst])
+        for p in spec.get("hide", []):
+            if os.path.exists(p):
+                sh(["mount", "-t", "tmpfs", "-o", "size=4k,mode=755", "seethis-hide", p])
     if spec.get("pidns", True):
         if spec.get("netns"):
             fd = os.open(spec["netns"], os.O_RDONLY)
