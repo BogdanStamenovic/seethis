@@ -68,6 +68,61 @@ def _mkdir_owned(d: str, uid: int, gid: int = -1) -> None:
         os.chown(m, uid, gid)
 
 
+def adopt_orphan_sessions(img: str) -> int:
+    """Give every session whose leader is not in the image a new leader from inside it. Returns how many.
+
+    Chrome's crashpad handler (any daemon that double-forks with setsid in between) has a session whose
+    leader exited long ago. CRIU restores such a task under a temporary helper that plays the leader and
+    then exits; the task is orphaned at that moment, before CRIU has given the tree's root back its
+    PR_SET_CHILD_SUBREAPER, so it is adopted by the pid ns init (or by systemd without a pid ns) instead
+    of the root. It is then outside the tree, and the next move refuses (its unix socket points outside).
+    Here the topmost task of such a session becomes its leader (sid = pgid = its own pid, as if it had
+    called setsid itself; manager-27's shape): CRIU then restores it with setsid, needs no helper, and
+    nothing is orphaned. Its session stays its own, so a terminal's signals still do not reach it.
+    A dead process group leader inside a live session is the same story for pgid. The root's own session
+    is never touched (a shell job's session lives outside the tree on purpose, --shell-job handles it).
+    Uses crit (shipped with criu); without crit nothing changes and the old behaviour stays.
+    """
+    pst = os.path.join(img, "pstree.img")
+    env = dict(os.environ, PATH=CRIU_PATH)
+    if not (os.path.exists(pst) and shutil.which("crit", path=CRIU_PATH)):
+        return 0
+    r = subprocess.run(["crit", "decode", "-i", pst], capture_output=True, text=True, env=env)
+    if r.returncode:
+        return 0
+    d = json.loads(r.stdout)
+    ents = d["entries"]
+    by = {e["pid"]: e for e in ents}
+    root = next((e for e in ents if not e.get("ppid")), ents[0])
+
+    def topmost(key: str, val: int) -> dict:
+        # first task (parents come before children in pstree.img) whose parent is not in the same group
+        return next(e for e in ents if e[key] == val and by.get(e.get("ppid"), {}).get(key) != val)
+
+    n = 0
+    for sid in sorted({e["sid"] for e in ents} - set(by) - {root["sid"]}):
+        lead = topmost("sid", sid)["pid"]
+        for e in ents:
+            if e["sid"] == sid:
+                e["sid"] = lead
+                if e["pgid"] == sid or e["pgid"] not in by:
+                    e["pgid"] = lead
+        n += 1
+    for pg in sorted({e["pgid"] for e in ents} - set(by) - {root["pgid"]}):
+        lead = topmost("pgid", pg)
+        if lead["sid"] != root["sid"] or lead["sid"] in by:
+            for e in ents:
+                if e["pgid"] == pg and e["sid"] == lead["sid"]:
+                    e["pgid"] = lead["pid"]
+            n += 1
+    if n:
+        r = subprocess.run(["crit", "encode", "-o", pst + ".new"], input=json.dumps(d), capture_output=True, text=True, env=env)
+        if r.returncode:
+            return 0
+        os.replace(pst + ".new", pst)
+    return n
+
+
 def restore(spec: dict) -> dict:
     img, stage, log = spec["img"], spec["stage"], spec["img"] + "/restore.log"
     for d in spec.get("mkdirs", []):
@@ -107,6 +162,7 @@ def restore(spec: dict) -> dict:
         os.setns(fd, os.CLONE_NEWNET)
         os.close(fd)
     pidfile = img + "/restored.pid"
+    adopted = adopt_orphan_sessions(img)
     cmd = ["criu", "restore", "-d", "-D", img, "-o", log, "--pidfile", pidfile, *_no_plugins(), *spec.get("args", [])]
     # systemd-run only where systemd is init (its own documented check); a VM/container without it restores plainly
     if spec.get("unit") and shutil.which("systemd-run") and os.path.isdir("/run/systemd/system"):
@@ -128,7 +184,7 @@ def restore(spec: dict) -> dict:
         return {"ok": False, "error": f"criu restore failed ({r.returncode}): {r.stderr.strip()[-300:]}\n{log_errors(log)}"}
     # in a pid ns the pidfile holds the ns pid, which names another process on the host: never use it
     pid = host_pid if spec.get("pidns", True) else int(open(pidfile).read().strip())
-    out = {"ok": True, "pid": pid, "criu_s": round(time.time() - t0, 3), "binds": nb, "overlays": no}
+    out = {"ok": True, "pid": pid, "criu_s": round(time.time() - t0, 3), "binds": nb, "overlays": no, "sessions_adopted": adopted}
     if host_pid:
         out["pidns"] = True
         out["ns_pid"] = int(open(pidfile).read().strip())
@@ -364,6 +420,7 @@ def local_restore(spec: dict) -> dict:
     """Rollback on A: same machine, so no staging or mount ns needed."""
     img, log = spec["img"], spec["img"] + "/rollback.log"
     pidfile = img + "/rollback.pid"
+    adopt_orphan_sessions(img)
     cmd = ["criu", "restore", "-d", "-D", img, "-o", log, "--pidfile", pidfile, *_no_plugins(), *spec.get("args", [])]
     if spec.get("netns"):
         cmd = ["nsenter", f"--net={spec['netns']}", *cmd]
