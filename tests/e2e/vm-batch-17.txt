@@ -1,0 +1,2 @@
+# Batch 17: chrome-carry v2a once more, from chrome-a0's worktree (c53d433: Xvnc started as session.py's). STOP_AT=07:35Z.
+/home/bodas/data/seethis-wt/chrome :: python3 tests/e2e/run.py --cases chrome-carry --dirs v2a --no-write
