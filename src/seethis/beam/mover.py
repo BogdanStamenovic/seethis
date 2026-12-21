@@ -86,8 +86,14 @@ def send_criu(link: Link, t: Target, prov, dry_run: bool = False) -> dict:
         info = proc.inspect(t.root_pid, t.meta.get("pids"), own_netns=bool(t.meta.get("netns_path")))
         if info.blockers:
             raise MoveError("cannot move: " + "; ".join(info.blockers))
-        carry = sorted(p for p, o in info.open_files.items() if o["write"])
-        ro = info.mapped | {p for p, o in info.open_files.items() if not o["write"]}
+        cdirs = [d.rstrip("/") for d in t.meta.get("carry_dirs", [])]
+        def in_cdir(p: str) -> bool:
+            return any(p.startswith(d + "/") for d in cdirs)
+        # files under a carried dir change while the app runs (a browser's caches): never hash-stage them,
+        # ship them in the freeze, even when carry_exclude leaves their directory out (open files must exist)
+        carry = sorted({p for p, o in info.open_files.items() if o["write"] or in_cdir(p)}
+                       | {p for p in info.mapped if in_cdir(p)})
+        ro = {p for p in info.mapped | {p for p, o in info.open_files.items() if not o["write"]} if not in_cdir(p)}
         hashes = staging.hash_files(ro, info.fsroot)
         dirs = info.cwds | {os.path.dirname(p) for p in info.unix_binds} | {os.path.dirname(p) for p in carry}
         dirs |= {os.path.dirname(d.rstrip("/")) for d in t.meta.get("carry_dirs", [])}
@@ -411,16 +417,8 @@ def carry_in(stage: str, mid: str, carry_dirs: list[str] = ()) -> list[str]:
     differing copy is kept next to it as NAME.seethis-bak-ID)."""
     base = os.path.join(stage, "carry")
     out = []
-    for d, _, files in os.walk(base):
-        for f in files:
-            src = os.path.join(d, f)
-            dst = src[len(base):]
-            if os.path.exists(dst) and staging.sha256(dst) != staging.sha256(src):
-                os.replace(dst, f"{dst}.seethis-bak-{mid}")
-            os.makedirs(os.path.dirname(dst), exist_ok=True)
-            shutil.copy2(src, dst)
-            out.append(dst)
-    # whole directories (meta["carry_dirs"], e.g. a browser profile): B's old copy is set aside, not merged
+    # whole directories first (meta["carry_dirs"], e.g. a browser profile): B's old copy is set aside, not
+    # merged. Then single files, so an open file inside an excluded subdir (a cache index) lands in the dir.
     for d in carry_dirs:
         d = d.rstrip("/")
         src = os.path.join(stage, "carrydir") + d
@@ -431,4 +429,13 @@ def carry_in(stage: str, mid: str, carry_dirs: list[str] = ()) -> list[str]:
         os.makedirs(os.path.dirname(d), exist_ok=True)
         shutil.move(src, d)
         out.append(d + "/")
+    for d, _, files in os.walk(base):
+        for f in files:
+            src = os.path.join(d, f)
+            dst = src[len(base):]
+            if os.path.exists(dst) and staging.sha256(dst) != staging.sha256(src):
+                os.replace(dst, f"{dst}.seethis-bak-{mid}")
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.copy2(src, dst)
+            out.append(dst)
     return out
