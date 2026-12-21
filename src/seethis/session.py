@@ -80,8 +80,17 @@ def addrs(k: int) -> tuple[str, str]:
 
 
 def names(sid: str) -> tuple[str, str]:
-    """(netns name, host veth name). veth names are limited to 15 chars."""
+    """(netns name, host veth name). The record wins: a session keeps the names it was created
+    with even when this machine (or this caller) uses another prefix. veth names <= 15 chars."""
+    m = read_meta(sid)
+    if m and m.get("netns"):
+        return m["netns"], m.get("veth") or veth_for(m["netns"])
     return f"{PFX}-{sid}", f"{PFX}{sid}"[:15]
+
+
+def veth_for(netns: str) -> str:
+    pfx, sid = netns.rsplit("-", 1)
+    return f"{pfx}{sid}"[:15]
 
 
 def sess_dir(sid: str) -> str:
@@ -245,8 +254,9 @@ def net_up(sid: str, k: int) -> None:
         raise
 
 
-def net_down(sid: str) -> None:
-    ns, veth = names(sid)
+def net_down(sid: str, ns: str | None = None, veth: str | None = None) -> None:
+    if not ns:
+        ns, veth = names(sid)
     sh("ip", "link", "del", veth, check=False)
     sh("ip", "netns", "del", ns, check=False)
 
@@ -441,7 +451,8 @@ def child_env(meta: dict, extra: dict | None = None) -> dict:
         **NO_AUDIO_ENV,
     }
     lvp = "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json"
-    env["VK_DRIVER_FILES"] = lvp if os.path.exists(lvp) else "/nonexistent.json"
+    # no Vulkan GPU either (Chrome's Dawn grabbed the RTX over Vulkan after a restore)
+    env["VK_DRIVER_FILES"] = env["VK_ICD_FILENAMES"] = lvp if os.path.exists(lvp) else "/nonexistent.json"
     if meta.get("display"):
         env["DISPLAY"] = f":{meta['display']}"
     env.update(meta.get("env") or {})
@@ -734,10 +745,12 @@ def _target(m: dict):
             pass
     shown = " ".join(m["cmd"])[:60]
     detail = f"{'GUI ' if m['gui'] else ''}session {m['id']}: {shown} ({len(pids)} procs, {rss // 1024} MB)"
-    meta = {k: m[k] for k in ("id", "k", "netns", "cwd", "ns_ip", "host_ip", "name", "cmd", "gui", "display",
+    meta = {k: m[k] for k in ("id", "k", "netns", "started", "cwd", "ns_ip", "host_ip", "name", "cmd", "gui", "display",
                               "geometry", "dbus", "user", "home", "run_dir", "vnc", "env")}
     meta["pids"] = pids
-    meta["netns_path"] = f"/run/netns/{m['netns']}"  # core runs criu dump inside it, so the netns itself is not dumped
+    meta["netns_path"] = f"/run/netns/{m['netns']}"  # criu dump runs inside it, so the netns is not dumped
+    # created by prepare_restore (as root); the mover must not try to create them as the user
+    meta["provider_dirs"] = [sess_dir(m["id"])]
     meta["src_host"] = socket.gethostname()
     return Target(
         kind="session", id=f"session:{m['id']}", title=f"{m['name']} (seethis session)",
@@ -746,7 +759,8 @@ def _target(m: dict):
                  if bad else ""),
         root_pid=m["pid"],
         # --file-locks/--ghost-limit: Chrome profile locks and its unlinked 4 MB metrics file
-        criu_dump_args=["--tcp-established", "--file-locks", "--ghost-limit", "64M"],
+        # --skip-in-flight: a half-accepted connection on a listening socket (VNC, DevTools)
+        criu_dump_args=["--tcp-established", "--file-locks", "--ghost-limit", "64M", "--skip-in-flight"],
         # --tcp-close: connections to the outside cannot continue from another public address;
         # apps reconnect. (TCP over the session's own lo is closed too.)
         criu_restore_args=["--tcp-close", "--file-locks"],
@@ -761,6 +775,10 @@ class SessionProvider:
         return [_target(m) for m in all_meta() if alive(m.get("pid"))]
 
     def pre_dump(self, t) -> None:
+        # a viewer on A would only show "connection closed" once the session is gone
+        if t.meta.get("gui"):
+            from seethis import viewer
+            viewer.close_viewers(t.meta["ns_ip"])
         # hold A's plumbing while the move is in flight (helper waits for this marker)
         _priv_or_local("_mark", t.meta["id"], "set")
 
@@ -800,17 +818,28 @@ def _priv_or_local(*args: str) -> None:
 def priv_prepare(meta: dict) -> None:
     """Root, on B: same address, same netns name, DNS helper, run dir."""
     sid, k = meta["id"], meta["k"]
-    ns, veth = names(sid)
-    if ns != meta["netns"]:  # different prefix configured on B: keep A's names
-        pass
-    if read_meta(sid) and alive(read_meta(sid).get("pid")):
+    ns, veth = meta["netns"], veth_for(meta["netns"])
+    old = read_meta(sid)
+    if old and alive(old.get("pid")):
         raise RuntimeError(f"session {sid} is already running here")
+    # leftovers of this same session (e.g. it lived here before and moved away): remove them,
+    # but only if nothing runs in that netns any more
+    ino = netns_inode(f"/run/netns/{ns}")
+    if ino and procs_in_netns(ino):
+        raise RuntimeError(f"netns {ns} exists here and has processes in it")
+    net_down(sid, ns, veth)
+    subprocess.run(["rm", "-rf", "--one-file-system", sess_dir(sid)])
     if k in used_slots():
-        old = read_meta(sid)
-        if not (old and old["k"] == k):
-            raise RuntimeError(f"address {meta['ns_ip']} is in use here by another session")
-    teardown(sid)
-    net_up_named(meta)
+        raise RuntimeError(f"address {meta['ns_ip']} is in use here by another session")
+    rec = dict(meta)
+    rec.pop("pids", None)
+    rec.update(veth=veth, pid=None, helper_pid=None)
+    write_meta(rec)  # names() now resolve to A's names
+    try:
+        net_up(sid, k)
+    except Exception:
+        subprocess.run(["rm", "-rf", "--one-file-system", sess_dir(sid)])
+        raise
     rd = meta["run_dir"]
     os.makedirs(os.path.join(rd, "tmp"), exist_ok=True)
     import pwd
@@ -820,23 +849,12 @@ def priv_prepare(meta: dict) -> None:
         os.chmod(p, 0o700)
     rec = dict(meta)
     rec.pop("pids", None)
-    rec.update(uid=pw.pw_uid, gid=pw.pw_gid, pid=None, host=socket.gethostname(), started=time.time(),
-               veth=veth)
+    rec.update(uid=pw.pw_uid, gid=pw.pw_gid, pid=None, host=socket.gethostname(),
+               started=meta.get("started") or time.time(), veth=veth)
     write_meta(rec)
     _mark(sid, "set")  # the helper must not reap the empty netns before criu restores into it
     rec["helper_pid"] = start_helper(sid)
     write_meta(rec)
-
-
-def net_up_named(meta: dict) -> None:
-    """net_up with the netns name from A (so a prefix difference between machines is harmless)."""
-    global PFX
-    pfx = meta["netns"].rsplit("-", 1)[0]
-    old, PFX = PFX, pfx
-    try:
-        net_up(meta["id"], meta["k"])
-    finally:
-        PFX = old
 
 
 def priv_restored(meta: dict, pid: int) -> None:
