@@ -181,8 +181,9 @@ def send_criu(link: Link, t: Target, prov, dry_run: bool = False, host: str = ""
                 log(f"retrying with a fresh dump ({attempt + 1}/{attempts})")
         st["remote"] = res
         phase = "restored"
-        rec = {"id": mid, "host": host, "pids": list(info.pids), "root": t.root_pid, "tcp": bool(info.tcp),
-               "target": t.to_json()}
+        # one builder for every record: a hand-built copy here once lacked "unlock" and "starts", and
+        # every committed move of a program with TCP failed A's cleanup with KeyError (batch 7)
+        rec = rec_for(mid, host, t, info)
         if fault("a-drop-after-restored"):
             link.close()
             raise LinkError("SEETHIS_FAULT=a-drop-after-restored: dropped the link before deciding (test)")
@@ -206,7 +207,7 @@ def send_criu(link: Link, t: Target, prov, dry_run: bool = False, host: str = ""
             st["after_commit"] = ack["after_commit"]  # e.g. view_hint from the provider's post_commit on B
         if fault("a-raise-after-commit"):
             raise RuntimeError("SEETHIS_FAULT=a-raise-after-commit: failing after B confirmed (test)")
-        finish_on_a(t, prov, rec, wd)
+        st.setdefault("warnings", []).extend(finish_on_a(t, prov, rec, wd))
         retired = True
         try:
             if fault("a-drop-before-done"):
@@ -226,7 +227,7 @@ def send_criu(link: Link, t: Target, prov, dry_run: bool = False, host: str = ""
             if not retired:
                 # A's frozen copy must still go, or a stopped second copy stays behind here
                 try:
-                    finish_on_a(t, prov, rec, wd)
+                    st["warnings"].extend(finish_on_a(t, prov, rec, wd))
                 except Exception as fe:
                     st["warnings"].append(f"retiring A's copy: {type(fe).__name__}: {fe}")
             return st
@@ -243,7 +244,7 @@ def send_criu(link: Link, t: Target, prov, dry_run: bool = False, host: str = ""
             log(f"handover: {r['how']}")
             frozen = False
             if r["owner"] == "B":
-                finish_on_a(t, prov, None, wd, kill=False)
+                st.setdefault("warnings", []).extend(finish_on_a(t, prov, None, wd, kill=False))
                 st["remote"] = st.get("remote") or {"host": host, "resolved": True}
                 st["note"] = "link lost after the commit; resolved over a new ssh"
                 return st
@@ -281,18 +282,32 @@ def rec_for(mid: str, host: str, t: Target, info) -> dict:
             "target": t.to_json()}
 
 
-def finish_on_a(t: Target, prov, rec: dict | None, wd: str, kill: bool = True) -> None:
-    """B owns the program: retire A's stopped copy (unless a_apply already did), run post_send."""
+def finish_on_a(t: Target, prov, rec: dict | None, wd: str, kill: bool = True) -> list[str]:
+    """B owns the program: retire A's stopped copy (unless a_apply already did), run post_send.
+    Each step runs even when an earlier one failed (a session's teardown must not be skipped because an
+    unlock failed); failures come back as warnings, since the move itself has succeeded."""
+    warn = []
+
+    def step(what, fn):
+        try:
+            fn()
+        except Exception as e:
+            msg = f"{what}: {type(e).__name__}: {e}"
+            log(f"after the move, {msg}")
+            warn.append(msg)
+
     if kill and rec:
-        proc.signal_pids(list(reversed(rec["pids"])), signal.SIGKILL, rec.get("starts"))
-        if rec["tcp"]:
-            rootop_unlock(rec["unlock"])  # A's copy is gone, but its connections' DROP rules are not
+        step("killing A's copy", lambda: proc.signal_pids(list(reversed(rec["pids"])), signal.SIGKILL, rec.get("starts")))
+        if rec.get("tcp"):
+            # A's copy is gone, but its connections' DROP rules are not
+            if rec.get("unlock"):
+                step("removing CRIU's lock rules", lambda: rootop_unlock(rec["unlock"]))
+            else:
+                warn.append("no unlock spec in the move record (older record?): run `seethis gc` for CRIU's lock rules")
     hook = getattr(prov, "post_send", None)
     if hook:
-        try:
-            hook(t)
-        except Exception as e:
-            log(f"{t.kind} post_send hook failed (the move itself succeeded): {e}")
+        step(f"{t.kind} post_send", lambda: hook(t))
+    return warn
 
 
 def unlock_spec(info, root: int, netns: str | None) -> dict:
