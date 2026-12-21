@@ -516,7 +516,7 @@ def priv_start(spec: dict) -> dict:
         "name": spec.get("name") or os.path.basename(spec["cmd"][0]), "cmd": spec["cmd"],
         "gui": spec.get("gui", False), "display": 100 + k if spec.get("gui") else None,
         "geometry": spec.get("geometry", "1280x800"), "dbus": spec.get("dbus", False), "wm": spec.get("wm", True),
-        "audio": spec.get("audio", False), "pulse_root": find_pulse_root() if spec.get("audio") else None,
+        "audio": spec.get("audio", False), "audio_sink": spec.get("audio_sink"), "pulse_root": find_pulse_root() if spec.get("audio") else None,
         "uid": uid, "gid": gid, "user": spec["user"], "home": spec["home"], "cwd": spec.get("cwd"),
         "run_dir": rd, "vnc": os.path.join(rd, "vnc") if spec.get("gui") else None,
         "started": time.time(), "host": socket.gethostname(), "env": spec.get("env", {}),
@@ -682,7 +682,7 @@ class Supervisor:
         with open(conf, "w") as f:
             f.write(f"""load-module module-native-protocol-unix socket={rd}/pulse/native auth-anonymous=1
 load-module module-null-sink sink_name=seethis_null sink_properties=device.description=seethis-null
-load-module module-tunnel-sink-new server=tcp:{m['host_ip']}:{AUDIO_PORT} sink_name=seethis_out reconnect_interval_ms=500
+load-module module-tunnel-sink-new server=tcp:{m['host_ip']}:{AUDIO_PORT} sink_name=seethis_out reconnect_interval_ms=500{(" sink=" + m["audio_sink"]) if m.get("audio_sink") else ""}
 load-module module-switch-on-connect
 """)
         lib = f"{root}/usr/lib" if root != "/" else "/usr/lib"
@@ -891,13 +891,14 @@ def _view_state(m: dict) -> str:
 
 
 def start(cmd: list[str], gui: bool = False, name: str | None = None, env: dict | None = None,
-          geometry: str = "1280x800", dbus: bool = False, audio: bool = False, wm: bool = True) -> dict:
+          geometry: str = "1280x800", dbus: bool = False, audio: bool = False, wm: bool = True,
+          audio_sink: str | None = None) -> dict:
     """Start CMD in a new movable session. Returns the meta record (id, pid, ns_ip, vnc, ...).
     Callable as any user with passwordless sudo; the tree runs as that user."""
     import pwd
     uid = int(os.environ.get("SUDO_UID", os.getuid())) if os.geteuid() == 0 else os.getuid()
     pw = pwd.getpwuid(uid)
-    spec = {"cmd": cmd, "gui": gui, "name": name, "env": env or {}, "geometry": geometry, "dbus": dbus, "audio": audio, "wm": wm,
+    spec = {"cmd": cmd, "gui": gui, "name": name, "env": env or {}, "geometry": geometry, "dbus": dbus, "audio": audio, "wm": wm, "audio_sink": audio_sink,
             "uid": uid, "gid": pw.pw_gid, "user": pw.pw_name, "home": pw.pw_dir, "cwd": os.getcwd()}
     r = subprocess.run(priv_cmd("_start", json.dumps(spec)), capture_output=True, text=True)
     if r.returncode != 0:
@@ -1192,6 +1193,7 @@ def cli(argv: list[str]) -> int:
     r.add_argument("--dbus", action="store_true", help="private D-Bus session bus inside the session")
     r.add_argument("--no-wm", action="store_true", help="no window manager: windows keep their own size and place")
     r.add_argument("--audio", action="store_true", help="in-session PulseAudio tunnelled to this machine's audio")
+    r.add_argument("--audio-sink", metavar="NAME", help="with --audio: play to this sink of the machine instead of its default (tests use a null sink)")
     r.add_argument("--env", action="append", default=[], metavar="K=V")
     r.add_argument("--view", action="store_true", help="open a viewer right away")
     r.add_argument("--json", action="store_true")
@@ -1216,7 +1218,8 @@ def cli(argv: list[str]) -> int:
             if not cmd:
                 ap.error("run: missing CMD")
             env = dict(x.split("=", 1) for x in a.env)
-            m = start(cmd, gui=a.gui, name=a.name, env=env, geometry=a.geometry, dbus=a.dbus, audio=a.audio, wm=not a.no_wm)
+            m = start(cmd, gui=a.gui, name=a.name, env=env, geometry=a.geometry, dbus=a.dbus, audio=a.audio, wm=not a.no_wm,
+                      audio_sink=a.audio_sink)
             if a.json:
                 print(json.dumps(m))
             else:

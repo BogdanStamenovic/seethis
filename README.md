@@ -24,7 +24,11 @@ seethis term [NAME]           start a shell that can be moved; `seethis term att
 seethis run [--gui] -- CMD    start CMD in a movable session (`seethis sessions`, `view`, `exec`, `stop`, `logs`)
 seethis chrome [URL...]       start Chrome in a movable session
 seethis gc [--status]         trim the RAM store of pre-staged libraries (also runs after every move)
+seethis doctor HOST           check that a move to HOST can work, before freezing anything
+seethis resolve HOST ID       after a connection died mid-handover: ask HOST which copy won
 ```
+
+First time between two machines: `seethis doctor HOST` checks ssh key login, that both run the same seethis protocol, sudo, criu, memory, and Xvnc/gtk-vnc on HOST; each problem prints the command that fixes it. An older install on HOST is refused before anything is frozen, with the fix (`ssh HOST ownbox update seethis --yes`). Both machines need the same version: after updating one, update the other.
 
 HOST is an IP, hostname, ssh alias or `ssh://host:port`. Scripts and tests: `--pick ID`, `--yes`, `--dry-run`, `--json`; `--no-view` keeps a GUI session from opening a window on HOST.
 
@@ -56,7 +60,7 @@ Games are sessions: a game started with `seethis run --gui` moves like any other
 2. Before the freeze, the files the program maps (executable, libraries) are hashed on both machines, and only the ones that differ are sent. B keeps them in a RAM store by hash, so later moves send none.
 3. CRIU freezes the program. The image and the files it has open for writing travel.
 4. B restores it in a private mount namespace (A's copies of differing libraries bound over its own, so the two machines' packages need not match) and in a fresh PID namespace (so A's PIDs need not be free on B). Kind-specific hooks run: a session's network and X server, Chrome's page state.
-5. Only when B reports it running is the original killed. If anything fails after the freeze, the stopped original is thawed and the move retried with a fresh freeze, up to 3 times.
+5. B restores the program stopped and reports back (a Chrome session runs briefly first, while B checks every tab answers, then is paused). A records its decision and sends commit; B resumes its copy (and opens the window, for a GUI session), then A kills its frozen original, so at most one copy runs at any moment. If the image never arrived or B's restore fails, the original is thawed and the move retried with a fresh freeze, up to 3 times. If the connection dies after the image was sent, nothing runs twice: A asks B over a new ssh which copy won; if B cannot be reached, the program stays frozen on A until `seethis resolve HOST ID` (the failed send prints that line).
 
 Design and the provider contract: `docs/BEAM.md`. Working notes, dead ends included: `docs/NOTES-beam-core.md`, `docs/SESSION.md`, `docs/NOTES-chrome.md`, `tests/e2e/NOTES.md`.
 
@@ -182,7 +186,7 @@ Moving (`send`):
 - The window that opens on B was tested on a use-computer virtual desktop, not on a real GNOME login; there it may open behind the focused window.
 - Same user id, same CPU architecture, compatible kernels (7.3.4 <-> 7.3.8 worked).
 - **Most of the newest code is untested against a real second machine.** The laptop has been offline since about 03:50 on 2026-12-21; the PID-namespace restore, in-session TCP, the unix-socket VNC, Chrome, games and the following window were measured against seethis-vm only, which shares the host's files and so never exercises library pre-staging. The VM's file share also served stale copies of the code for a while (03:55-04:12); runs drop its page cache first now.
-- A move whose destination dies right after restoring can confuse the rollback on A (reported, being fixed in beam-core); a move to a machine that is switched off mid-way can lose a program that had already arrived there.
+- A move whose destination is switched off right after the commit loses the program: it was already running only there. A connection lost before the commit leaves it frozen on A until `seethis resolve` (or a thaw by hand) decides.
 - The picker shows only process trees started near where you run it (under your cwd or on your terminal); others need a QUERY or `--all`. Your everyday Chrome profile is only carried when picked by exact id or interactively, never by a search.
 - Restored programs keep the other machine's differing libraries pinned in a RAM store (`/dev/shm/seethis-cas`, capped at 1 GiB, least recently used evicted, `seethis gc`).
 
