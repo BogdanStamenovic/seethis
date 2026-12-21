@@ -75,12 +75,15 @@ def start(site):
     P = PORT_A
     if not cdp.wait_up(P, 60):  # 60: a cold start in the 2.4 GB VM is slow
         try:
-            tail = open(os.path.join(root, "chromeA.log"), errors="replace").read().strip().splitlines()[-6:]
+            lines = open(os.path.join(root, "chromeA.log"), errors="replace").read().strip().splitlines()
         except OSError:
-            tail = []
+            lines = []
+        # the runner keeps ~500 chars: Chrome's ERROR/FATAL lines first, without their [pid:tid:time:LEVEL:file] prefix
+        bad = [l.split("] ", 1)[-1] for l in lines if any(k in l for k in (":ERROR:", ":FATAL:", "Missing", "cannot", "Failed"))]
+        tail = (bad or lines)[-4:]
         alive = ch.poll() is None
         raise AssertionError(f"chrome A did not open DevTools in 60 s ({'still running' if alive else f'exited {ch.returncode}'});"
-                             f" its log: {' / '.join(x[:160] for x in tail) or '(empty)'}")
+                             f" its log: {' / '.join(x[:200] for x in tail) or '(empty)'}")
     first = cdp.pages(P)[0]["id"]
     t = cdp.open_tab(P, site + "/login?user=alice"); time.sleep(0.8)
     for n in (1, 2, 3):
