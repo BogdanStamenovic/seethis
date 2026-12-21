@@ -41,19 +41,28 @@ class Link:
         self.tx_n = self.rx_n = 0
         self.bytes_out = self.bytes_in = 0
         self.end_attempted = False
+        # seconds spent per stage of a directory stream, to tell the link from our own CPU (see send_dir)
+        self.tm = {"encrypt": 0.0, "write": 0.0, "read": 0.0, "decrypt": 0.0, "compress": 0.0, "decompress": 0.0}
 
     # ---- frames
     def send(self, typ: bytes, payload: bytes = b"") -> None:
         nonce = self.tx_tag + struct.pack("!Q", self.tx_n)
         self.tx_n += 1
+        t0 = time.perf_counter()
         ct = self.aead.encrypt(nonce, typ + payload, None)
+        t1 = time.perf_counter()
         self.w.write(struct.pack("!I", len(ct)) + ct)
+        t2 = time.perf_counter()
+        self.tm["encrypt"] += t1 - t0
+        self.tm["write"] += t2 - t1
         self.bytes_out += 4 + len(ct)
         if typ != b"D":
             self.w.flush()
 
     def flush(self) -> None:
+        t0 = time.perf_counter()
         self.w.flush()
+        self.tm["write"] += time.perf_counter() - t0
 
     def _read(self, n: int) -> bytes:
         b = bytearray()
@@ -65,16 +74,20 @@ class Link:
         return bytes(b)
 
     def recv(self) -> tuple[bytes, bytes]:
+        t0 = time.perf_counter()
         (n,) = struct.unpack("!I", self._read(4))
         if n > MAX_FRAME + 64:
             raise LinkError(f"frame too large ({n})")
         ct = self._read(n)
         nonce = self.rx_tag + struct.pack("!Q", self.rx_n)
         self.rx_n += 1
+        t1 = time.perf_counter()
         try:
             pt = self.aead.decrypt(nonce, ct, None)
         except Exception:
             raise LinkError("frame failed authentication (wrong key, tampering or lost frame)") from None
+        self.tm["read"] += t1 - t0
+        self.tm["decrypt"] += time.perf_counter() - t1
         self.bytes_in += 4 + n
         return pt[:1], pt[1:]
 
@@ -101,6 +114,7 @@ class Link:
         """entries: (local path, name in the archive). exclude: glob patterns matched against each
         member's basename (e.g. "Cache"), whole subtrees skipped. Returns stats incl. the peer's ack."""
         t0 = time.time()
+        tm0 = dict(self.tm)
         w = _FrameWriter(self, level)
         flt = None
         if exclude:
@@ -117,17 +131,26 @@ class Link:
         # whether the peer acted on it (the mover's handover then asks out of band)
         self.end_attempted = True
         self.send(b"E", json.dumps({"raw": w.raw, "wire": w.wire}).encode())
+        t_end = time.time()
         ack = self.recv_json(b"A")
-        return {"raw": w.raw, "wire": w.wire, "seconds": round(time.time() - t0, 3), "ack": ack}
+        parts = {k: round(self.tm[k] - tm0[k], 3) for k in ("compress", "encrypt", "write")}
+        # write = blocked on the socket (link or a slow receiver); tar = reading files + tarfile itself
+        parts["tar"] = round(t_end - t0 - sum(parts.values()), 3)
+        parts["ack_wait"] = round(time.time() - t_end, 3)
+        return {"raw": w.raw, "wire": w.wire, "seconds": round(time.time() - t0, 3), "ack": ack, "parts": parts}
 
     def recv_dir(self, dst: str) -> dict:
         t0 = time.time()
+        tm0 = dict(self.tm)
         os.makedirs(dst, exist_ok=True)
         rd = _FrameReader(self)
         with tarfile.open(fileobj=rd, mode="r|") as tf:
             tf.extractall(dst, filter="fully_trusted")
         rd.drain()
-        st = {"raw": rd.raw, "wire": rd.wire, "seconds": round(time.time() - t0, 3)}
+        parts = {k: round(self.tm[k] - tm0[k], 3) for k in ("read", "decrypt", "decompress")}
+        # read = waiting on the socket (the link or a slow sender); extract = tarfile + writing files
+        parts["extract"] = round(time.time() - t0 - sum(parts.values()), 3)
+        st = {"raw": rd.raw, "wire": rd.wire, "seconds": round(time.time() - t0, 3), "parts": parts}
         self.send(b"A", json.dumps(st).encode())
         return st
 
@@ -154,7 +177,9 @@ class _FrameWriter:
 
     def write(self, data) -> int:
         self.raw += len(data)
+        t0 = time.perf_counter()
         self.buf += self.c.compress(bytes(data))
+        self.link.tm["compress"] += time.perf_counter() - t0
         while len(self.buf) >= CHUNK:
             self._emit(bytes(self.buf[:CHUNK]))
             del self.buf[:CHUNK]
@@ -189,7 +214,9 @@ class _FrameReader:
         t, p = self.link.recv()
         if t == b"D":
             self.wire += len(p)
+            t0 = time.perf_counter()
             out = self.d.decompress(p)
+            self.link.tm["decompress"] += time.perf_counter() - t0
             self.raw += len(out)
             self.buf += out
         elif t == b"E":

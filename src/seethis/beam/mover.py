@@ -539,6 +539,7 @@ def freeze_and_ship(link: Link, t: Target, info, carry: list[str], img: str, wd:
     excl = set(t.meta.get("carry_exclude", []))
     s = link.send_dir([(img, "img")] + carry_entries(t, info, carry), exclude=excl)
     st["image_raw"], st["image_wire"], st["transfer_s"] = s["raw"], s["wire"], round(time.time() - t2, 3)
+    st["transfer_parts"] = {"a": s.get("parts"), "b": (s.get("ack") or {}).get("parts")}
     say(f"frozen in {st.get('dump_s') or 0:.2f} s; sent {s['wire'] / 1e6:.1f} MB in {st['transfer_s']:.2f} s"
         f" ({s['wire'] / 1e6 / max(st['transfer_s'], 0.001):.0f} MB/s); restoring there")
     if fault("a-drop-after-image"):
