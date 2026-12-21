@@ -18,6 +18,7 @@ import subprocess
 import sys
 import time
 
+from . import version
 from .wire import Link, LinkError, tcp_link
 
 OWNBOX_PATH = "$HOME/.local/share/ownbox/tools/seethis/bin/seethis"
@@ -68,6 +69,12 @@ def fingerprint(host: str) -> str:
     return " ".join(l.split(None, 2)[-1] for l in r.stdout.splitlines() if not l.startswith("#"))[:200]
 
 
+class VersionMismatch(LinkError):
+    def __init__(self, msg: str, host: str):
+        super().__init__(msg)
+        self.host = host
+
+
 class Remote:
     """A's handle on B: the ssh process plus the Link."""
 
@@ -77,11 +84,21 @@ class Remote:
         self.key = os.urandom(32)
         self.p = subprocess.Popen(ssh_base(host) + [remote_seethis_cmd(args)], stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE, stderr=sys.stderr, bufsize=0)
-        self._line({"hello": 1, "key": self.key.hex(), "from": os.uname().nodename})
+        self._line({"hello": 1, "key": self.key.hex(), "from": os.uname().nodename, **version.mine()})
         info = self._read_line(timeout=30)
         if not known:
             log(f"new host {host}: key accepted and remembered ({fingerprint(host) or 'fingerprint unavailable'})")
         self.info = info
+        theirs = info.get("proto", 1)
+        if theirs != version.PROTO:
+            self._line({"tunnel": True})  # let B's handshake finish; it then gets EOF and exits
+            self.p.stdin.close()
+            raise VersionMismatch(
+                f"seethis on {host} speaks protocol {theirs}, this one {version.PROTO} "
+                f"({info.get('commit', 'old install')} there, {version.commit()} here); update it: {version.fix_for(host)}",
+                host)
+        if info.get("commit") and info["commit"] != version.commit():
+            log(f"note: {host} runs seethis {info['commit']}, this machine {version.commit()} (same protocol)")
         self.link = self._connect(info)
 
     def _line(self, obj) -> None:
@@ -98,7 +115,20 @@ class Remote:
             d = os.read(fd, 1)
             if not d:
                 rc = self.p.wait(timeout=5)
-                raise LinkError(f"ssh to {self.host} ended (exit {rc}) before seethis answered; see the message above")
+                if rc == 127:
+                    e = LinkError(f"seethis is not installed on {self.host}; install it there: "
+                                  f"ssh {self.host} ownbox install seethis --yes")
+                elif rc == 2:
+                    # seethis there predates `receive` (exits 2 = usage): the install from before beam
+                    e = VersionMismatch(f"seethis on {self.host} is too old to receive a move (it has no `receive`); "
+                                        f"update it: {version.fix_for(self.host)}", self.host)
+                elif rc == 255:
+                    e = LinkError(f"cannot ssh to {self.host} without a password (or it is unreachable); "
+                                  f"seethis doctor {self.host} says which")
+                else:
+                    e = LinkError(f"ssh to {self.host} ended (exit {rc}) before seethis answered; see the message above")
+                e.rc = rc  # type: ignore[attr-defined]
+                raise e
             buf += d
         return json.loads(buf)
 
@@ -145,7 +175,7 @@ def serve_stdio() -> tuple[Link, dict]:
         except OSError:
             continue
     info = {"addr": addr, "port": ls.getsockname()[1] if ls else None, "host": os.uname().nodename,
-            "kernel": os.uname().release}
+            "kernel": os.uname().release, **version.mine()}
     stdout.write((json.dumps(info) + "\n").encode())
     stdout.flush()
     ans = json.loads(_readline_raw(stdin.fileno()))
@@ -159,6 +189,12 @@ def serve_stdio() -> tuple[Link, dict]:
         if ls:
             ls.close()
         link = Link(stdin, stdout, key, "B", kind="ssh")
+    if hello.get("proto", 1) != version.PROTO:
+        # an older A would never send "commit": our restored copy would wait stopped forever. Refuse now,
+        # before A freezes anything (A's next step, the plan, then fails on the closed link)
+        log(f"refusing a move from {hello.get('from', 'A')}: its seethis speaks protocol {hello.get('proto', 1)}, "
+            f"this one {version.PROTO}. Update seethis there: ownbox update seethis --yes")
+        sys.exit(3)
     return link, hello
 
 

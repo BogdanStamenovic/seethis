@@ -119,7 +119,7 @@ def send_criu(link: Link, t: Target, prov, dry_run: bool = False, host: str = ""
         est = sum(proc.anon_bytes(p) for p in info.pids) + sum(
             os.path.getsize(info.fs(p)) for p in carry if os.path.isfile(info.fs(p)))
         st["est_image"] = est
-        say(f"preflight: {len(info.pids)} processes, about {est / 1e6:.0f} MB to move")
+        say(f"preflight: {len(info.pids)} process{'es' if len(info.pids) != 1 else ''}, about {est / 1e6:.0f} MB to move")
         link.send_json({"op": "plan", "id": mid, "target": t.to_json(), "hashes": hashes, "dirs": dirs, "est_bytes": est,
                         "tids": tids(info.pids), "uid": os.getuid(), "all_dirs": all_dirs, "has_pty": info.has_pty, "dry_run": dry_run})
         plan = link.recv_json()
@@ -131,6 +131,9 @@ def send_criu(link: Link, t: Target, prov, dry_run: bool = False, host: str = ""
             link.send_json({"op": "bye"})
             return st
         t1 = time.time()
+        if plan["need"]:
+            nb = sum(os.path.getsize(info.fs(p)) for p in plan["need"] if os.path.exists(info.fs(p)))
+            say(f"copying {len(plan['need'])} files {host} lacks ({nb / 1e6:.1f} MB) before the freeze")
         link.send_json({"op": "stage"})
         s = link.send_dir([(info.fs(p), "root" + p) for p in plan["need"] if os.path.exists(info.fs(p))])
         st["prestage_raw"], st["prestage_wire"], st["prestage_s"] = s["raw"], s["wire"], round(time.time() - t1, 3)
@@ -185,6 +188,7 @@ def send_criu(link: Link, t: Target, prov, dry_run: bool = False, host: str = ""
             raise LinkError("SEETHIS_FAULT=a-drop-after-restored: dropped the link before deciding (test)")
         if fault("a-stall-after-restored"):
             time.sleep(8)  # longer than B's shortened wait: B must stop/keep its copy, then take the commit
+        say(f"restored on {host} in {(res.get('criu_s') or 0):.2f} s; handing over")
         handover.a_decide(mid, rec)
         phase = "decided"
         link.send_json({"op": "commit"})
@@ -293,6 +297,7 @@ def freeze_and_ship(link: Link, t: Target, info, carry: list[str], img: str, wd:
     """One freeze: dump (A's tree stays stopped), stream, wait for B. Raises MoveError
     (with .retryable when B got the image but could not run it)."""
     tf = time.time()
+    say("freezing")
     d = rootop("dump", {"pid": t.root_pid, "img": img, "uid": os.getuid(), "args": list(t.criu_dump_args),
                         "netns": t.meta.get("netns_path"),
                         "mntns": f"/proc/{t.root_pid}/ns/mnt" if info.fsroot else None,
@@ -316,6 +321,8 @@ def freeze_and_ship(link: Link, t: Target, info, carry: list[str], img: str, wd:
     excl = set(t.meta.get("carry_exclude", []))
     s = link.send_dir([(img, "img")] + carry_entries(t, info, carry), exclude=excl)
     st["image_raw"], st["image_wire"], st["transfer_s"] = s["raw"], s["wire"], round(time.time() - t2, 3)
+    say(f"frozen in {st.get('dump_s') or 0:.2f} s; sent {s['wire'] / 1e6:.1f} MB in {st['transfer_s']:.2f} s"
+        f" ({s['wire'] / 1e6 / max(st['transfer_s'], 0.001):.0f} MB/s); restoring there")
     if fault("a-drop-after-image"):
         link.close()
         raise LinkError("SEETHIS_FAULT=a-drop-after-image: dropped the link after the image, before B's answer (test)")
