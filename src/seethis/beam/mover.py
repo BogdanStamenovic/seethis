@@ -275,6 +275,74 @@ def send_criu(link: Link, t: Target, prov, dry_run: bool = False, host: str = ""
         shutil.rmtree(wd, ignore_errors=True)
 
 
+KEPT = "/dev/shm/seethis-kept-"
+
+
+def keep_image(t: Target, img: str, args: list, why: str) -> dict:
+    kid = uuid.uuid4().hex[:8]
+    dst = KEPT + kid
+    try:
+        os.rename(img, dst)
+        with open(os.path.join(dst, "kept.json"), "w") as f:
+            json.dump({"id": kid, "target": t.to_json(), "args": args, "at": time.time(), "why": why[:2000]}, f)
+    except OSError as e:
+        return {"kept": None, "keep_error": f"could not keep the image: {e}"}
+    say(f"THE PROGRAM IS NOT RUNNING: putting it back failed. Its image is kept in {dst}; "
+        f"retry with: seethis restore-kept {kid}")
+    return {"kept": dst, "retry": f"seethis restore-kept {kid}"}
+
+
+def kept_list() -> list[dict]:
+    out = []
+    for d in sorted(os.listdir("/dev/shm")):
+        if d.startswith(os.path.basename(KEPT)):
+            try:
+                k = json.load(open(f"/dev/shm/{d}/kept.json"))
+            except (OSError, ValueError):
+                k = {"id": d[len(os.path.basename(KEPT)):], "broken": True}
+            k["path"] = f"/dev/shm/{d}"
+            out.append(k)
+    return out
+
+
+def restore_kept(kid: str) -> dict:
+    """Restore a kept image here: the provider rebuilds what the program lives in (a session's netns
+    and run dir, as on B), then a local restore with the same mounts. The image goes only on success."""
+    d = KEPT + kid
+    k = json.load(open(os.path.join(d, "kept.json")))
+    t = Target.from_json(k["target"])
+    prov = providers.get(t.kind)
+    netns, mounts = t.meta.get("netns_path"), {}
+    if hasattr(prov, "prepare_restore"):
+        extra = prov.prepare_restore(t.meta) or {}
+        netns = extra.get("netns") or netns
+        mounts = extra
+    elif hasattr(prov, "restore_mounts"):
+        mounts = prov.restore_mounts(t.meta) or {}
+    wd = workdir("kept", kid)
+    try:
+        r = rootop("local_restore", {"img": d, "args": k.get("args", []), "netns": netns,
+                                     "binds": mounts.get("binds", []), "hide": mounts.get("hide", [])}, wd)
+    finally:
+        shutil.rmtree(wd, ignore_errors=True)
+    if not r.get("ok"):
+        hook = getattr(prov, "failed_restore", None)
+        if hook:
+            try:
+                hook(t.meta)
+            except Exception:
+                pass
+        return {"ok": False, "error": r.get("error"), "kept": d}
+    hook = getattr(prov, "post_restore", None)
+    if hook:
+        try:
+            hook(t.meta, r["pid"])
+        except Exception as e:
+            r["warning"] = f"post_restore: {e}"
+    subprocess.run(["sudo", "-n", "rm", "-rf", "--one-file-system", d])
+    return {"ok": True, "pid": r["pid"], **({"warning": r["warning"]} if r.get("warning") else {})}
+
+
 def rec_for(mid: str, host: str, t: Target, info) -> dict:
     return {"id": mid, "host": host, "pids": list(info.pids) if info else [], "root": t.root_pid,
             "starts": proc.starts(info.pids) if info else {},
@@ -467,9 +535,16 @@ def rollback(t: Target, info, img: str, wd: str, prov=None) -> dict:
             mounts = prov.restore_mounts(t.meta) or {}
         except Exception as e:
             log(f"{t.kind} restore_mounts: {e}")
-    r = rootop("local_restore", {"img": img, "args": args, "netns": t.meta.get("netns_path"),
-                                 "binds": mounts.get("binds", []), "hide": mounts.get("hide", [])}, wd)
+    if fault("a-rollback-fails"):
+        r = {"ok": False, "error": "SEETHIS_FAULT=a-rollback-fails: the local restore failed (test)"}
+    else:
+        r = rootop("local_restore", {"img": img, "args": args, "netns": t.meta.get("netns_path"),
+                                     "binds": mounts.get("binds", []), "hide": mounts.get("hide", [])}, wd)
     r["how"] = "kill + local criu restore"
+    if not r.get("ok"):
+        # A's tree is already killed: the image is now the only copy of the program. Never let the
+        # work dir cleanup delete it (before 2026-12-21 it did).
+        r.update(keep_image(t, img, args, r.get("error", "")))
     # new host pids now: the provider's abort hook, which runs after every rollback, re-reads them
     # (session: _relocate, beam-session d315d0f)
     # no unlock here: criu restore removes the dump's DROP rules itself (measured: 2 after the dump, 0

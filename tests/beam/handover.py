@@ -20,7 +20,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
 B = os.environ.get("E2E_B", "seethis-vm")
 B_DIR = os.environ.get("E2E_B_DIR", "$HOME/seethis-dev/beam-core")
-WD = "/dev/shm/bc-ho"
+# per run: two runs at once (a VM batch and a local one, 2026-12-21) shared one dir and one kill
+# pattern, so each cleanup() killed the other's counter mid-dump ("Unable to detach from PID")
+WD = f"/dev/shm/bc-ho-{os.getpid()}"
 PAT = f"^/usr/bin/python3 {WD}/(counter|tcploop).py"
 
 # fault -> who must own the program afterwards
@@ -44,6 +46,9 @@ CASES = {
     # "tcp": the program holds a loopback TCP connection (tcploop.py), so a commit runs CRIU's unlock on
     # A. Every committed move with TCP failed A's cleanup with KeyError 'unlock' in batch 7; no case
     # committed one before.
+    # rollback by local restore, and that restore fails too: the image must be kept and
+    # `seethis restore-kept` must bring the program back here (before 2026-12-21 the image was deleted)
+    "restore,a-rollback-fails": "kept",
     "tcp": "B",
     "tcp,a-raise-after-commit": "B",
     "tcp,a-drop-after-commit": "B",           # resolved over a new ssh: a_apply's unlock path
@@ -97,6 +102,8 @@ def run(case: str, expect: str) -> dict:
     env = f"SEETHIS_REMOTE={B_DIR}/bin/seethis SEETHIS_BEAM_PORTS=47100-47199 SEETHIS_ATTEMPTS=1"
     if faults:
         env += f" SEETHIS_FAULT={','.join(faults)}"
+    if "a-rollback-fails" in faults:
+        env += " SEETHIS_ROLLBACK=restore"
     t0 = time.time()
     r = sh(f"cd {REPO} && {env} bin/seethis send {B} --pick tree:{pid} --yes --json", timeout=300)
     took = round(time.time() - t0, 2)
@@ -124,6 +131,25 @@ def run(case: str, expect: str) -> dict:
         expect = out["resolve"].get("owner", "?")
         want_owner = "B" if case.startswith("a-drop-after-commit") else "A"
         out["resolve_owner_ok"] = expect == want_owner
+    if expect == "kept":
+        rb = res.get("rollback") or {}
+        out["kept"] = rb.get("kept")
+        out["nothing_running"] = a["running"] + b["running"] == 0 and a["stopped"] + b["stopped"] == 0
+        n0 = last_n(None)
+        kid = (rb.get("retry") or "").split()[-1:] or ["?"]
+        rk = sh(f"cd {REPO} && bin/seethis restore-kept {kid[0]} --json", timeout=200)
+        try:
+            out["restore_kept"] = json.loads(rk.stdout.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            out["restore_kept"] = {"ok": False, "error": rk.stderr[-300:]}
+        time.sleep(1.5)
+        a, b = copies(None), copies(B)
+        out["after_restore_kept"] = {"A": a, "B": b}
+        out["image_gone_after"] = bool(out["kept"]) and not os.path.exists(out["kept"])
+        out["resumed_from"] = n0
+        out["kept_ok"] = bool(out["kept"] and out["nothing_running"] and out["restore_kept"].get("ok")
+                              and out["image_gone_after"] and last_n(None) > n0 > 0)
+        expect = "A"
     owner_host = None if expect == "A" else B
     n1 = last_n(owner_host)
     time.sleep(1.5)
@@ -142,7 +168,7 @@ def run(case: str, expect: str) -> dict:
     out["warnings"] = [w for w in res.get("warnings") or [] if "SEETHIS_FAULT" not in w]
     out["clean_retire"] = not out["warnings"]
     out["ok"] = bool(out["send_ok_ok"] and out["clean_retire"] and out["exactly_one"] and out["owner_ok"] and out["counting"] and out["no_leaked_locks"]
-                     and out.get("frozen_ok", True) and out.get("resolve_owner_ok", True))
+                     and out.get("frozen_ok", True) and out.get("resolve_owner_ok", True) and out.get("kept_ok", True))
     return out
 
 
