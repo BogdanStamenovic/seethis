@@ -348,6 +348,17 @@ def table(rows):
     return "\n".join(out)
 
 
+def caveats() -> str:
+    out = []
+    if any(d in ("a2v", "v2a") for d in ARGS.dirs.split(",")):
+        out.append("seethis-vm is a virtme-ng guest on archserver (tests/e2e/vm.sh): own kernel instance and PID space, "
+                   "private /run and /dev/shm, but it sees the host's files, so every library is identical and the "
+                   "pre-staging of differing files (\"pre-staged\" column) is NOT exercised; its pids start at 3,000,000 "
+                   "so they do not collide with archserver's (a rig workaround; sessions get their own pid ns as the "
+                   "real fix). Data goes through the ssh tunnel (slirp), not direct TCP.")
+    return "".join(f"- {c}\n" for c in out) + ("\n" if out else "")
+
+
 def sync_laptop():
     subprocess.run(["rsync", "-a", "--delete", "--exclude", ".venv", "--exclude", "spike/.venv", "--exclude", "spike/*/bin",
                     "--exclude", "spike/*/work*", "--exclude", "tests/e2e/RESULTS.*", REPO + "/", f"arch:seethis-dev/{BRANCH}/"], check=True)
@@ -389,7 +400,7 @@ def main():
         with open(os.path.join(HERE, "RESULTS.md"), "w") as f:
             f.write(f"# seethis e2e results\n\nRun {stamp}, branch {BRANCH} at {rev}, `tests/e2e/run.py "
                     f"{' '.join(sys.argv[1:])}`.\nEach row is a fresh instance moved once with the real "
-                    f"`seethis send HOST --pick ID --yes`; checks are by program (see run.py).\n\n{t}\n")
+                    f"`seethis send HOST --pick ID --yes`; checks are by program (see run.py).\n\n{caveats()}{t}\n")
         with open(os.path.join(HERE, "RESULTS.json"), "w") as f:
             json.dump(rows, f, indent=1)
     return 0 if all(r["ok"] for r in rows) else 1
