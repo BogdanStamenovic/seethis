@@ -231,7 +231,43 @@ def case_unlock() -> dict:
     return res
 
 
-CASES = {"ttyjob": case_ttyjob, "daemon": case_daemon, "refuse": case_refuse, "unlock": case_unlock}
+PK = """import ctypes, mmap, sys, time
+libc = ctypes.CDLL(None, use_errno=True); libc.syscall.restype = ctypes.c_long
+key = libc.syscall(330, 0, 0)  # pkey_alloc, as V8 does at start
+m = mmap.mmap(-1, 4096); addr = ctypes.addressof(ctypes.c_char.from_buffer(m))
+while True:
+    r = libc.syscall(329, ctypes.c_void_p(addr), 4096, 3, key)  # pkey_mprotect RW with that key
+    open(sys.argv[1], "a").write(f"{key} {r} {ctypes.get_errno() if r else 0}\\n"); time.sleep(0.2)
+"""
+
+
+def case_pkeys() -> dict:
+    """A process holding a protection key keeps it across dump + restore (CRIU alone loses it: EINVAL)."""
+    open(f"{W}/pk.py", "w").write(PK)
+    pid = start_bg("pk.py", f"{W}/pk.out")
+    os.makedirs(f"{W}/pk/stage", exist_ok=True)
+    spec = {"img": f"{W}/pk/img", "pid": pid, "uid": os.getuid(), "args": [], "tree": [pid]}
+    json.dump(spec, open(f"{W}/pk.dump.json", "w"))
+    d = json.loads(sh(f"sudo -n {PY} -I {REPO}/src/seethis/beam/rootops.py dump {W}/pk.dump.json").stdout or "{}")
+    res = {"case": "pkeys", "dumped": d.get("ok"), "recorded": d.get("processes_with_pkeys")}
+    sh(f"sudo -n kill -9 {pid}")
+    time.sleep(0.3)
+    r = restore("pk", [])
+    res["restored"] = r.get("ok")
+    res["pkeys_restored"] = r.get("pkeys_restored")
+    n0 = len(open(f"{W}/pk.out").read().splitlines())
+    time.sleep(1.5)
+    after = [l.split() for l in open(f"{W}/pk.out").read().splitlines()[n0:]]
+    res["calls_after"] = len(after)
+    res["einval_after"] = sum(1 for l in after if l[2] == "22")
+    if r.get("pid"):
+        kill_ns(r["pid"])
+    res["ok"] = bool(res["dumped"] and res["recorded"] == 1 and res["restored"] and res["pkeys_restored"] == 1
+                     and res["calls_after"] >= 4 and res["einval_after"] == 0)
+    return res
+
+
+CASES = {"pkeys": case_pkeys, "ttyjob": case_ttyjob, "daemon": case_daemon, "refuse": case_refuse, "unlock": case_unlock}
 
 
 def cleanup() -> None:
