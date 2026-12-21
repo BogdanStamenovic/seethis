@@ -45,7 +45,7 @@ netns; they exit (and are reaped) before any dump.
 9. CLI tree passed both ways to the laptop (freeze -> running 0.56 s / 0.49 s).
 10. A transient helper still in the tree as a zombie made the mover refuse ("pid N () belongs to another
    user"). gctl now waits until the helper's pid is reaped.
-11. **The laptop went offline at ~04:24** (LAN and tailscale both; likely GNOME idle suspend). Built the VM.
+11. **The laptop went offline at ~03:48** (LAN and tailscale both; likely GNOME idle suspend). Built the VM.
 12. VM, first boot with 4 GB: OOM-killed at 03:58 (swap full on archserver). Now 2.5 GB, booted only for runs.
 13. **Incident**: booting the VM with `--systemd` started the host's enabled units inside it (hotlined,
    watchers, cron) with the host's tokens, ~3 min. Powered off, reported; operator checked: no double posts.
@@ -66,3 +66,8 @@ virtme-ng guest on the host kernel: own kernel instance, own PID space, private 
 stack, reachable as `ssh seethis-vm`. Its root is the host fs (read-only, overlays on /home /etc /var /tmp),
 so every file is identical: **staging of differing libraries is never exercised against it** — only the
 laptop does that. pids are offset (see 14). Data goes over the ssh tunnel when direct TCP fails (slirp).
+16. **The VM served stale sources**: through the /home overlay the guest kept an old proc.py/session.py
+   (md5 differed from the host; ~03:55-04:12), so VM-side code was old in those runs. vm.sh now mounts the
+   checkouts and the games dir read-only and direct (--rodir). Also matched the guest's /home/bodas owner and
+   mode to the host (CRIU: "File home/bodas has bad mode 040700 (expect 040755)").
+17. 04:16: full suite vs seethis-vm on current code: 16/16 PASS both directions (RESULTS.md).

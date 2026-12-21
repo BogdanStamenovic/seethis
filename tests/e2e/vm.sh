@@ -12,6 +12,9 @@
 # read-only, with tmpfs overlays on /home, /etc, /var, /tmp). So every binary and library is identical
 # and the mover's pre-staging of differing files is never exercised against it; the laptop does that.
 # Writes in the guest go to its overlays and vanish at `down`.
+# The seethis checkouts and the games dir are mounted read-only and DIRECT (--rodir), not through the
+# /home overlay: an overlay over a lower dir that keeps changing showed the guest stale files (the VM ran
+# an older proc.py/session.py than the host, 2026-12-21 ~03:55-04:12).
 # The data link: the guest cannot reach A's chosen data port directly through slirp in every direction,
 # so the mover falls back to tunnelling the data through ssh where direct TCP fails (it says so).
 set -u
@@ -69,6 +72,9 @@ prepare() {
   # RIG WORKAROUND, not a fix: a fresh guest hands out low pids that archserver already uses, and CRIU
   # restores identical pids, so guest -> archserver moves collide. Start the guest's pids at 3,000,000.
   # The real fix (sessions in their own pid namespace) belongs to the session runtime.
+  # the /home/bodas overlay shows the dir as 0755 where the host has 0700; CRIU checks a cwd's mode on
+  # restore ("File home/bodas has bad mode 040700 (expect 040755)"), so match the host
+  vssh "sudo -n chown $(stat -c %u:%g $HOME) $HOME && sudo -n chmod $(stat -c %a $HOME) $HOME"
   vssh 'sudo -n sysctl -qw kernel.pid_max=4194304
     [ $(cat /proc/sys/kernel/ns_last_pid) -lt 3000000 ] && echo 3000000 | sudo -n tee /proc/sys/kernel/ns_last_pid >/dev/null
     sudo -n mkdir -p /run/seethis && sudo -n chmod 755 /run/seethis
@@ -91,7 +97,8 @@ up)
     # --overlay-rwdir: guest writes land in a tmpfs overlay, never in the host's directories
     tmux new-session -d -s $SESS -x 200 -y 50 "PATH=$(dirname $VNG):\$PATH $VNG --run /boot/vmlinuz-linux --busybox $BB \
       --disable-microvm -m ${VM_MEM:-2560M} -p 4 --name seethis-vm --ssh $PORT --ssh-tcp \
-      --overlay-rwdir /home/bodas --overlay-rwdir /var 2>&1 | tee $LOG"
+      --overlay-rwdir /home/bodas --overlay-rwdir /var \
+      --rodir /home/bodas/data/seethis-wt --rodir /home/bodas/data/seethis --rodir /home/bodas/.cache/seethis-games 2>&1 | tee $LOG"
   fi
   for i in $(seq 90); do vssh true 2>/dev/null && break; sleep 1; done
   vssh true || { echo "vm.sh: guest did not come up"; tail -20 $LOG; exit 1; }

@@ -105,6 +105,28 @@ def ns(pid: int, kind: str) -> str:
         return ""
 
 
+def ns_pid(pid: int) -> int:
+    """pid as seen inside its innermost pid ns."""
+    m = re.search(r"^NSpid:\s+(.*)$", read(f"/proc/{pid}/status"), re.M)
+    return int(m.group(1).split()[-1]) if m else pid
+
+
+def seethis_pidns(pid: int) -> bool:
+    """True if pid lives in a pid ns that seethis made on restore (its init is rootops' reaper)."""
+    myp = ns(os.getpid(), "pid")
+    if not ns(pid, "pid") or ns(pid, "pid") == myp:
+        return False
+    p = pid
+    while p > 1:
+        par = ppid(p)
+        # the init's own parent (rootops' intermediate fork) has exited, so it hangs off host pid 1
+        if par <= 1 or ns(par, "pid") == myp:  # par is outside the ns, so p is the ns init
+            a = cmdline(p)
+            return any(x.endswith("seethis/beam/rootops.py") for x in a) and any("restore" in x for x in a)
+        p = par
+    return False
+
+
 def nspid_depth(pid: int) -> int:
     m = re.search(r"^NSpid:\s+(.*)$", read(f"/proc/{pid}/status"), re.M)
     return len(m.group(1).split()) if m else 1
@@ -242,6 +264,7 @@ class TreeInfo:
     shell_job: bool = False      # root is not its own session leader
     rss_kb: int = 0
     fsroot: str = ""             # "/proc/ROOT/root" when the tree lives in another mount ns (a restored tree)
+    pidns: bool = False          # the tree lives in a pid ns seethis made on restore: dump from inside it
 
     def fs(self, path: str) -> str:
         """path as this tree sees it, readable from here."""
@@ -258,6 +281,9 @@ def inspect(root: int, pids: list[int] | None = None, own_netns: bool = False) -
         myns["net"] = ns(root, "net")
     if ns(root, "mnt") and ns(root, "mnt") != myns["mnt"]:
         ti.fsroot = f"/proc/{root}/root"
+    if seethis_pidns(root):
+        ti.pidns = True
+        myns["pid"] = ns(root, "pid")
     unix = inet = None
     inos: dict[int, int] = {}
     ptmx_owned = False

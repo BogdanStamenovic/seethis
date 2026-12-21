@@ -112,15 +112,124 @@ def restore(spec: dict) -> dict:
         cmd = ["systemd-run", "--scope", "--quiet", "--collect", "-u", spec["unit"], *cmd]
     env = dict(os.environ, PATH=CRIU_PATH, **spec.get("env", {}))
     t0 = time.time()
-    if spec.get("adopt_tty"):
+    host_pid = None
+    if spec.get("pidns", True):
+        # always: CRIU recreates A's pids, which are free in a fresh pid ns whatever runs on B
+        rc, err, host_pid = restore_in_new_pidns(_criu_only(cmd), env, pidfile, spec.get("adopt_tty"),
+                                                 int(spec.get("uid", 0)), int(spec.get("gid", -1)))
+        r = subprocess.CompletedProcess(cmd, rc, "", err)
+    elif spec.get("adopt_tty"):
         rc, err = restore_onto_new_pty(cmd, env, spec["adopt_tty"], int(spec["uid"]), int(spec["gid"]))
         r = subprocess.CompletedProcess(cmd, rc, "", err)
     else:
         r = subprocess.run(cmd, capture_output=True, text=True, env=env)
     if r.returncode:
         return {"ok": False, "error": f"criu restore failed ({r.returncode}): {r.stderr.strip()[-300:]}\n{log_errors(log)}"}
-    pid = int(open(pidfile).read().strip())
-    return {"ok": True, "pid": pid, "criu_s": round(time.time() - t0, 3), "binds": nb, "overlays": no}
+    pid = host_pid or int(open(pidfile).read().strip())
+    out = {"ok": True, "pid": pid, "criu_s": round(time.time() - t0, 3), "binds": nb, "overlays": no}
+    if host_pid:
+        out["pidns"] = True
+        out["ns_pid"] = int(open(pidfile).read().strip())
+    return out
+
+
+def _criu_only(cmd: list[str]) -> list[str]:
+    """Drop a systemd-run --scope wrapper: in pid ns mode the whole rootops call runs in the scope."""
+    return cmd[cmd.index("criu"):] if "criu" in cmd else cmd
+
+
+def restore_in_new_pidns(cmd: list[str], env: dict, pidfile: str, adopt_tty: str | None = None,
+                         uid: int = 0, gid: int = -1) -> tuple[int, str, int | None]:
+    """Restore into a fresh PID namespace, for when some of the tree's PIDs are taken here. Inside it the
+    tree keeps A's PIDs; its init is a small reaper that lives as long as the tree. Measured first by hand:
+    a counter restored this way while its original still held the PID ran on (2026-12-21)."""
+    hostproc = os.open("/proc", os.O_RDONLY | os.O_DIRECTORY)  # /proc is remounted for the new ns below
+    rfd, wfd = os.pipe()
+    mid = os.fork()
+    if mid == 0:  # intermediate: unshare, fork the ns init, report its host pid, exit
+        try:
+            os.close(rfd)
+            os.unshare(os.CLONE_NEWPID)
+            init = os.fork()
+            if init == 0:
+                try:
+                    os.setsid()
+                    # own mount ns before mounting /proc: a local (rollback) restore runs in the host mount ns,
+                    # whose /proc must not be replaced
+                    os.unshare(os.CLONE_NEWNS)
+                    subprocess.run(["mount", "--make-rprivate", "/"], check=True, capture_output=True)
+                    subprocess.run(["mount", "-t", "proc", "proc", "/proc"], check=True, capture_output=True)
+                    if adopt_tty:
+                        # the pty holder is a child of this init (which stays the reaper) and runs criu itself
+                        rc, err = restore_onto_new_pty(cmd, env, adopt_tty, uid, gid)
+                    else:
+                        p = subprocess.run(cmd, capture_output=True, text=True, env=env)
+                        rc, err = p.returncode, p.stderr[-300:]
+                    os.write(wfd, f"{rc}\n{err}".encode())
+                    os.close(wfd)
+                    if rc:
+                        os._exit(1)
+                    dn = os.open(os.devnull, os.O_RDWR)
+                    for f in (0, 1, 2):
+                        os.dup2(dn, f)
+                    while True:  # pid 1: reap orphans until the tree is gone
+                        try:
+                            os.wait()
+                        except ChildProcessError:
+                            os._exit(0)
+                        except InterruptedError:
+                            pass
+                except BaseException as e:
+                    os.write(wfd, f"97\npid ns init: {e}".encode())
+                    os._exit(97)
+            os.write(wfd, f"INIT {init}\n".encode())
+            os._exit(0)
+        except BaseException as e:
+            os.write(wfd, f"96\npid ns setup: {e}".encode())
+            os._exit(96)
+    os.close(wfd)
+    os.waitpid(mid, 0)
+    buf = b""
+    while True:
+        d = os.read(rfd, 4096)
+        if not d:
+            break
+        buf += d
+    os.close(rfd)
+    txt = buf.decode(errors="replace")
+    init = None
+    if txt.startswith("INIT "):
+        first, _, txt = txt.partition("\n")
+        init = int(first.split()[1])
+    rc_s, _, err = txt.partition("\n")
+    try:
+        rc = int(rc_s)
+    except ValueError:
+        rc = 95
+    if rc or not init:
+        return rc or 95, err, None
+    ns_pid = int(open(pidfile).read().strip())
+    host = None
+    for _ in range(50):  # the restored root is reparented to the init once criu exits
+        try:
+            with open(f"{init}/task/{init}/children", opener=lambda p, f: os.open(p, f, dir_fd=hostproc)) as fh:
+                kids = [int(x) for x in fh.read().split()]
+        except OSError:
+            kids = []
+        for k in kids:
+            try:
+                with open(f"{k}/status", opener=lambda p, f: os.open(p, f, dir_fd=hostproc)) as fh:
+                    st = fh.read()
+            except OSError:
+                continue
+            nsp = next((l.split()[1:] for l in st.splitlines() if l.startswith("NSpid:")), [])
+            if nsp and int(nsp[-1]) == ns_pid:
+                host = k
+        if host:
+            break
+        time.sleep(0.02)
+    os.close(hostproc)
+    return 0, "", host
 
 
 def restore_onto_new_pty(cmd: list[str], env: dict, sock: str, uid: int, gid: int) -> tuple[int, str]:
@@ -192,16 +301,21 @@ def restore_onto_new_pty(cmd: list[str], env: dict, sock: str, uid: int, gid: in
 def dump(spec: dict) -> dict:
     img, log = spec["img"], spec["img"] + "/dump.log"
     os.makedirs(img, exist_ok=True)
-    cmd = ["criu", "dump", "-t", str(spec["pid"]), "-D", img, "-o", log, "--leave-stopped", *spec.get("args", [])]
+    cmd = ["criu", "dump", "-t", str(spec.get("ns_root") or spec["pid"]), "-D", img, "-o", log, "--leave-stopped",
+           *spec.get("args", [])]
     if "--skip-in-flight" not in cmd:
         cmd.append("--skip-in-flight")  # a half-accepted connection on a listening socket otherwise fails the dump
-    if spec.get("netns"):
-        # nsenter, never `ip netns exec`: that also makes a new mount ns, and the dump then trips over host mounts
-        cmd = ["nsenter", f"--net={spec['netns']}", *cmd]
-    if spec.get("mntns"):
-        # a tree restored here earlier lives in its own mount ns (A's files bound in): dump from inside it,
-        # with -D still pointing at our tmpfs (the private ns was cloned from ours, /dev/shm is shared)
-        cmd = ["nsenter", f"--mount={spec['mntns']}", *cmd]
+    # One nsenter for all namespaces: it opens every ns file before entering any. Chained nsenters broke:
+    # inside the tree's mount ns /proc belongs to its pid ns, so the next one's /proc/HOSTPID was missing.
+    #  net: nsenter, never `ip netns exec` (that also makes a new mount ns and the dump trips over host mounts)
+    #  mount: a tree restored here earlier lives in its own mount ns (A's files bound in); -D still points at
+    #         our tmpfs, shared because that ns was cloned from ours
+    #  pid: nsenter forks after setns(pid), so criu runs as a member of the tree's pid ns and dumps by ns pid
+    ns_args = [f"--net={spec['netns']}"] if spec.get("netns") else []
+    ns_args += [f"--mount={spec['mntns']}"] if spec.get("mntns") else []
+    ns_args += [f"--pid={spec['pidns']}"] if spec.get("pidns") else []
+    if ns_args:
+        cmd = ["nsenter", *ns_args, *cmd]
     t0 = time.time()
     r = subprocess.run(cmd, capture_output=True, text=True, env=dict(os.environ, PATH=CRIU_PATH))
     t1 = time.time()
@@ -222,7 +336,18 @@ def local_restore(spec: dict) -> dict:
     cmd = ["criu", "restore", "-d", "-D", img, "-o", log, "--pidfile", pidfile, *spec.get("args", [])]
     if spec.get("netns"):
         cmd = ["nsenter", f"--net={spec['netns']}", *cmd]
-    r = subprocess.run(cmd, capture_output=True, text=True, env=dict(os.environ, PATH=CRIU_PATH))
+    env = dict(os.environ, PATH=CRIU_PATH)
+    if spec.get("pidns", True):
+        if spec.get("netns"):
+            fd = os.open(spec["netns"], os.O_RDONLY)
+            os.setns(fd, os.CLONE_NEWNET)
+            os.close(fd)
+        rc, err, host = restore_in_new_pidns(_criu_only([c for c in cmd if c != "nsenter" and not c.startswith("--net=")]),
+                                             env, pidfile)
+        if rc:
+            return {"ok": False, "error": f"local criu restore failed: {err} {log_errors(log)}"}
+        return {"ok": True, "pid": host, "pidns": True}
+    r = subprocess.run(cmd, capture_output=True, text=True, env=env)
     if r.returncode:
         return {"ok": False, "error": f"local criu restore failed: {log_errors(log)}"}
     return {"ok": True, "pid": int(open(pidfile).read().strip())}

@@ -1,0 +1,702 @@
+[
+ {
+  "case": "cli-tree",
+  "dir": "archserver -> seethis-vm",
+  "ok": true,
+  "detail": "n 20->150->165 on seethis-vm",
+  "send": {
+   "target": "tree:3780181",
+   "host": "seethis-vm",
+   "link": "ssh",
+   "id": "09a60e29",
+   "kind": "tree",
+   "hash_s": 0.002,
+   "pids": 1,
+   "files_mapped": 26,
+   "files_differ": 0,
+   "files_cached_on_b": 0,
+   "prestage_raw": 10240,
+   "prestage_wire": 18,
+   "prestage_s": 0.002,
+   "attempts": [
+    {
+     "ok": true
+    }
+   ],
+   "dump_s": 0.023,
+   "image_raw": 7147520,
+   "image_wire": 1479437,
+   "transfer_s": 0.043,
+   "freeze_to_running_s": 0.274,
+   "remote": {
+    "ok": true,
+    "pid": 3780181,
+    "criu_s": 0.026,
+    "binds": 0,
+    "overlays": 0,
+    "carried": [],
+    "restore_total_s": 0.158,
+    "host": "seethis-vm"
+   },
+   "ok": true,
+   "wall_s": 6.53,
+   "rc": 0,
+   "cmd": "SEETHIS_REMOTE='/home/bodas/data/seethis-wt/games/bin/seethis' SEETHIS_NS_PREFIX=bg  /home/bodas/data/seethis-wt/games/bin/seethis send seethis-vm --pick tree:3780181 --yes --json",
+   "stderr": "seethis: new host seethis-vm: key accepted and remembered (fingerprint unavailable)\nseethis: direct TCP to 10.0.2.15:34101 failed (timed out); tunneling the data through ssh"
+  }
+ },
+ {
+  "case": "cli-tree",
+  "dir": "seethis-vm -> archserver",
+  "ok": true,
+  "detail": "n 22->42->54 on archserver",
+  "send": {
+   "target": "tree:3000488",
+   "host": "archserver",
+   "link": "ssh",
+   "id": "0c60196f",
+   "kind": "tree",
+   "hash_s": 0.029,
+   "pids": 1,
+   "files_mapped": 27,
+   "files_differ": 0,
+   "files_cached_on_b": 0,
+   "prestage_raw": 10240,
+   "prestage_wire": 18,
+   "prestage_s": 0.005,
+   "attempts": [
+    {
+     "ok": true
+    }
+   ],
+   "dump_s": 0.083,
+   "image_raw": 7147520,
+   "image_wire": 1473234,
+   "transfer_s": 0.054,
+   "freeze_to_running_s": 0.385,
+   "remote": {
+    "ok": true,
+    "pid": 3000488,
+    "criu_s": 0.027,
+    "binds": 0,
+    "overlays": 0,
+    "carried": [],
+    "restore_total_s": 0.078,
+    "host": "archserver"
+   },
+   "ok": true,
+   "wall_s": 1.1,
+   "rc": 0,
+   "cmd": "SEETHIS_REMOTE='/home/bodas/data/seethis-wt/games/bin/seethis' SEETHIS_NS_PREFIX=bg  /home/bodas/data/seethis-wt/games/bin/seethis send archserver --pick tree:3000488 --yes --json",
+   "stderr": "seethis: new host archserver: key accepted and remembered (fingerprint unavailable)\nseethis: direct TCP to 127.0.0.1:45459 failed ([Errno 111] Connection refused); tunneling the data through ssh"
+  }
+ },
+ {
+  "case": "term",
+  "dir": "archserver -> seethis-vm",
+  "ok": true,
+  "detail": "partial line replayed and finished: V, x, cwd kept, ran on seethis-vm",
+  "send": {
+   "target": "term:bgt15042",
+   "host": "seethis-vm",
+   "link": "ssh",
+   "id": "b8b84f5b",
+   "kind": "term",
+   "hash_s": 0.021,
+   "pids": 2,
+   "files_mapped": 16,
+   "files_differ": 0,
+   "files_cached_on_b": 0,
+   "prestage_raw": 10240,
+   "prestage_wire": 18,
+   "prestage_s": 0.002,
+   "attempts": [
+    {
+     "ok": true
+    }
+   ],
+   "dump_s": 0.026,
+   "image_raw": 6727680,
+   "image_wire": 1254903,
+   "transfer_s": 0.039,
+   "freeze_to_running_s": 0.221,
+   "remote": {
+    "ok": true,
+    "pid": 2547764,
+    "criu_s": 0.019,
+    "binds": 0,
+    "overlays": 0,
+    "carried": [],
+    "restore_total_s": 0.106,
+    "host": "seethis-vm"
+   },
+   "ok": true,
+   "wall_s": 6.39,
+   "rc": 0,
+   "cmd": "SEETHIS_REMOTE='/home/bodas/data/seethis-wt/games/bin/seethis' SEETHIS_NS_PREFIX=bg  /home/bodas/data/seethis-wt/games/bin/seethis send seethis-vm --pick term:bgt15042 --yes --json",
+   "stderr": "seethis: new host seethis-vm: key accepted and remembered (fingerprint unavailable)\nseethis: direct TCP to 10.0.2.15:33381 failed (timed out); tunneling the data through ssh"
+  }
+ },
+ {
+  "case": "term",
+  "dir": "seethis-vm -> archserver",
+  "ok": true,
+  "detail": "partial line replayed and finished: V, x, cwd kept, ran on archserver",
+  "send": {
+   "target": "term:bgt22314",
+   "host": "archserver",
+   "link": "ssh",
+   "id": "8422217c",
+   "kind": "term",
+   "hash_s": 0.012,
+   "pids": 2,
+   "files_mapped": 17,
+   "files_differ": 0,
+   "files_cached_on_b": 0,
+   "prestage_raw": 10240,
+   "prestage_wire": 18,
+   "prestage_s": 0.001,
+   "attempts": [
+    {
+     "ok": true
+    }
+   ],
+   "dump_s": 0.027,
+   "image_raw": 6666240,
+   "image_wire": 1239355,
+   "transfer_s": 0.038,
+   "freeze_to_running_s": 0.206,
+   "remote": {
+    "ok": true,
+    "pid": 3000604,
+    "criu_s": 0.026,
+    "binds": 0,
+    "overlays": 0,
+    "carried": [],
+    "restore_total_s": 0.075,
+    "host": "archserver"
+   },
+   "ok": true,
+   "wall_s": 0.8,
+   "rc": 0,
+   "cmd": "SEETHIS_REMOTE='/home/bodas/data/seethis-wt/games/bin/seethis' SEETHIS_NS_PREFIX=bg  /home/bodas/data/seethis-wt/games/bin/seethis send archserver --pick term:bgt22314 --yes --json",
+   "stderr": "seethis: new host archserver: key accepted and remembered (fingerprint unavailable)\nseethis: direct TCP to 127.0.0.1:35949 failed ([Errno 111] Connection refused); tunneling the data through ssh"
+  }
+ },
+ {
+  "case": "game-aliens",
+  "dir": "archserver -> seethis-vm",
+  "ok": true,
+  "detail": "score 1->2, frames 251->488->547, player_x 275->395",
+  "send": {
+   "target": "session:73edfe",
+   "host": "seethis-vm",
+   "link": "ssh",
+   "id": "b66f4854",
+   "kind": "session",
+   "hash_s": 0.03,
+   "pids": 3,
+   "files_mapped": 175,
+   "files_differ": 0,
+   "files_cached_on_b": 0,
+   "prestage_raw": 10240,
+   "prestage_wire": 18,
+   "prestage_s": 0.001,
+   "attempts": [
+    {
+     "ok": true
+    }
+   ],
+   "dump_s": 0.128,
+   "image_raw": 96593920,
+   "image_wire": 10678468,
+   "transfer_s": 0.316,
+   "freeze_to_running_s": 0.988,
+   "remote": {
+    "ok": true,
+    "pid": 2738100,
+    "criu_s": 0.105,
+    "binds": 0,
+    "overlays": 0,
+    "carried": [],
+    "restore_total_s": 0.486,
+    "host": "seethis-vm"
+   },
+   "ok": true,
+   "wall_s": 7.04,
+   "rc": 0,
+   "cmd": "SEETHIS_REMOTE='/home/bodas/data/seethis-wt/games/bin/seethis' SEETHIS_NS_PREFIX=bg  /home/bodas/data/seethis-wt/games/bin/seethis send seethis-vm --pick session:73edfe --yes --json",
+   "stderr": "seethis: new host seethis-vm: key accepted and remembered (fingerprint unavailable)\nseethis: direct TCP to 10.0.2.15:41589 failed (timed out); tunneling the data through ssh"
+  }
+ },
+ {
+  "case": "game-aliens",
+  "dir": "seethis-vm -> archserver",
+  "ok": true,
+  "detail": "score 1->1, frames 265->342->385, player_x 275->405",
+  "send": {
+   "target": "session:6c9d4e",
+   "host": "archserver",
+   "link": "ssh",
+   "id": "4bf240cd",
+   "kind": "session",
+   "hash_s": 0.298,
+   "pids": 3,
+   "files_mapped": 175,
+   "files_differ": 0,
+   "files_cached_on_b": 0,
+   "prestage_raw": 10240,
+   "prestage_wire": 18,
+   "prestage_s": 0.002,
+   "attempts": [
+    {
+     "ok": true
+    }
+   ],
+   "dump_s": 0.161,
+   "image_raw": 99123200,
+   "image_wire": 10663057,
+   "transfer_s": 0.397,
+   "freeze_to_running_s": 0.963,
+   "remote": {
+    "ok": true,
+    "pid": 2368539,
+    "criu_s": 0.088,
+    "binds": 0,
+    "overlays": 0,
+    "carried": [],
+    "restore_total_s": 0.342,
+    "host": "archserver"
+   },
+   "ok": true,
+   "wall_s": 2.67,
+   "rc": 0,
+   "cmd": "SEETHIS_REMOTE='/home/bodas/data/seethis-wt/games/bin/seethis' SEETHIS_NS_PREFIX=bg  /home/bodas/data/seethis-wt/games/bin/seethis send archserver --pick session:6c9d4e --yes --json",
+   "stderr": "seethis: new host archserver: key accepted and remembered (fingerprint unavailable)\nseethis: direct TCP to 127.0.0.1:44155 failed ([Errno 111] Connection refused); tunneling the data through ssh"
+  }
+ },
+ {
+  "case": "game-bsu",
+  "dir": "archserver -> seethis-vm",
+  "ok": true,
+  "detail": "frame diff pre/post 0.0019 (noise 0.0023), after play 0.0246",
+  "send": {
+   "target": "session:a88021",
+   "host": "seethis-vm",
+   "link": "ssh",
+   "id": "de72a80b",
+   "kind": "session",
+   "hash_s": 0.028,
+   "pids": 3,
+   "files_mapped": 141,
+   "files_differ": 0,
+   "files_cached_on_b": 0,
+   "prestage_raw": 10240,
+   "prestage_wire": 18,
+   "prestage_s": 0.001,
+   "attempts": [
+    {
+     "ok": true
+    }
+   ],
+   "dump_s": 0.092,
+   "image_raw": 79892480,
+   "image_wire": 10702142,
+   "transfer_s": 0.256,
+   "freeze_to_running_s": 0.824,
+   "remote": {
+    "ok": true,
+    "pid": 2164180,
+    "criu_s": 0.076,
+    "binds": 0,
+    "overlays": 0,
+    "carried": [],
+    "restore_total_s": 0.43,
+    "host": "seethis-vm"
+   },
+   "ok": true,
+   "wall_s": 6.96,
+   "rc": 0,
+   "cmd": "SEETHIS_REMOTE='/home/bodas/data/seethis-wt/games/bin/seethis' SEETHIS_NS_PREFIX=bg  /home/bodas/data/seethis-wt/games/bin/seethis send seethis-vm --pick session:a88021 --yes --json",
+   "stderr": "seethis: new host seethis-vm: key accepted and remembered (fingerprint unavailable)\nseethis: direct TCP to 10.0.2.15:36297 failed (timed out); tunneling the data through ssh"
+  }
+ },
+ {
+  "case": "game-bsu",
+  "dir": "seethis-vm -> archserver",
+  "ok": true,
+  "detail": "frame diff pre/post 0.0033 (noise 0.0040), after play 0.0255",
+  "send": {
+   "target": "session:312fcc",
+   "host": "archserver",
+   "link": "ssh",
+   "id": "d070e7dc",
+   "kind": "session",
+   "hash_s": 0.071,
+   "pids": 3,
+   "files_mapped": 141,
+   "files_differ": 0,
+   "files_cached_on_b": 0,
+   "prestage_raw": 10240,
+   "prestage_wire": 18,
+   "prestage_s": 0.002,
+   "attempts": [
+    {
+     "ok": true
+    }
+   ],
+   "dump_s": 0.149,
+   "image_raw": 82984960,
+   "image_wire": 10244698,
+   "transfer_s": 0.359,
+   "freeze_to_running_s": 1.073,
+   "remote": {
+    "ok": true,
+    "pid": 2746252,
+    "criu_s": 0.128,
+    "binds": 0,
+    "overlays": 0,
+    "carried": [],
+    "restore_total_s": 0.384,
+    "host": "archserver"
+   },
+   "ok": true,
+   "wall_s": 2.9,
+   "rc": 0,
+   "cmd": "SEETHIS_REMOTE='/home/bodas/data/seethis-wt/games/bin/seethis' SEETHIS_NS_PREFIX=bg  /home/bodas/data/seethis-wt/games/bin/seethis send archserver --pick session:312fcc --yes --json",
+   "stderr": "seethis: new host archserver: key accepted and remembered (fingerprint unavailable)\nseethis: direct TCP to 127.0.0.1:36949 failed ([Errno 111] Connection refused); tunneling the data through ssh"
+  }
+ },
+ {
+  "case": "game-nethack",
+  "dir": "archserver -> seethis-vm",
+  "ok": true,
+  "detail": "turn 11->11->21",
+  "send": {
+   "target": "session:9cb5a1",
+   "host": "seethis-vm",
+   "link": "ssh",
+   "id": "487be869",
+   "kind": "session",
+   "hash_s": 0.097,
+   "pids": 4,
+   "files_mapped": 52,
+   "files_differ": 1,
+   "files_cached_on_b": 0,
+   "prestage_raw": 1495040,
+   "prestage_wire": 458806,
+   "prestage_s": 0.024,
+   "attempts": [
+    {
+     "ok": true
+    }
+   ],
+   "dump_s": 0.043,
+   "image_raw": 13967360,
+   "image_wire": 2556929,
+   "transfer_s": 0.104,
+   "freeze_to_running_s": 0.574,
+   "remote": {
+    "ok": true,
+    "pid": 2494248,
+    "criu_s": 0.027,
+    "binds": 0,
+    "overlays": 1,
+    "carried": [],
+    "restore_total_s": 0.374,
+    "host": "seethis-vm"
+   },
+   "ok": true,
+   "wall_s": 7.13,
+   "rc": 0,
+   "cmd": "SEETHIS_REMOTE='/home/bodas/data/seethis-wt/games/bin/seethis' SEETHIS_NS_PREFIX=bg  /home/bodas/data/seethis-wt/games/bin/seethis send seethis-vm --pick session:9cb5a1 --yes --json",
+   "stderr": "seethis: new host seethis-vm: key accepted and remembered (fingerprint unavailable)\nseethis: direct TCP to 10.0.2.15:36443 failed (timed out); tunneling the data through ssh"
+  }
+ },
+ {
+  "case": "game-nethack",
+  "dir": "seethis-vm -> archserver",
+  "ok": true,
+  "detail": "turn 11->11->21",
+  "send": {
+   "target": "session:f81090",
+   "host": "archserver",
+   "link": "ssh",
+   "id": "877e64c2",
+   "kind": "session",
+   "hash_s": 0.04,
+   "pids": 4,
+   "files_mapped": 52,
+   "files_differ": 1,
+   "files_cached_on_b": 1,
+   "prestage_raw": 10240,
+   "prestage_wire": 18,
+   "prestage_s": 0.001,
+   "attempts": [
+    {
+     "ok": true
+    }
+   ],
+   "dump_s": 0.073,
+   "image_raw": 13967360,
+   "image_wire": 2556324,
+   "transfer_s": 0.069,
+   "freeze_to_running_s": 0.482,
+   "remote": {
+    "ok": true,
+    "pid": 2909645,
+    "criu_s": 0.034,
+    "binds": 0,
+    "overlays": 1,
+    "carried": [],
+    "restore_total_s": 0.271,
+    "host": "archserver"
+   },
+   "ok": true,
+   "wall_s": 1.31,
+   "rc": 0,
+   "cmd": "SEETHIS_REMOTE='/home/bodas/data/seethis-wt/games/bin/seethis' SEETHIS_NS_PREFIX=bg  /home/bodas/data/seethis-wt/games/bin/seethis send archserver --pick session:f81090 --yes --json",
+   "stderr": "seethis: new host archserver: key accepted and remembered (fingerprint unavailable)\nseethis: direct TCP to 127.0.0.1:40487 failed ([Errno 111] Connection refused); tunneling the data through ssh"
+  }
+ },
+ {
+  "case": "rollback-restore-cli-tree",
+  "dir": "archserver -> seethis-vm",
+  "ok": true,
+  "detail": "send failed as injected (restore on B failed: RuntimeError: SEETHIS_FAULT=restore: failing the restore on); back on archserver: n 21->138->148 on archserver; nothing left on seethis-vm",
+  "send": {
+   "target": "tree:2500079",
+   "host": "seethis-vm",
+   "link": "ssh",
+   "id": "cb2ba5c3",
+   "kind": "tree",
+   "hash_s": 0.002,
+   "pids": 1,
+   "files_mapped": 26,
+   "files_differ": 0,
+   "files_cached_on_b": 0,
+   "prestage_raw": 10240,
+   "prestage_wire": 18,
+   "prestage_s": 0.001,
+   "attempts": [
+    {
+     "ok": false,
+     "error": "restore on B failed: RuntimeError: SEETHIS_FAULT=restore: failing the restore on purpose (test)"
+    }
+   ],
+   "dump_s": 0.021,
+   "image_raw": 7147520,
+   "image_wire": 1476808,
+   "transfer_s": 0.035,
+   "rollback": {
+    "ok": true,
+    "how": "thaw"
+   },
+   "ok": false,
+   "error": "restore on B failed: RuntimeError: SEETHIS_FAULT=restore: failing the restore on purpose (test)",
+   "wall_s": 5.87,
+   "rc": 1,
+   "cmd": "SEETHIS_REMOTE='/home/bodas/data/seethis-wt/games/bin/seethis' SEETHIS_NS_PREFIX=bg SEETHIS_FAULT=restore SEETHIS_ATTEMPTS=1 /home/bodas/data/seethis-wt/games/bin/seethis send seethis-vm --pick tree:2500079 --yes --json",
+   "stderr": "seethis: new host seethis-vm: key accepted and remembered (fingerprint unavailable)\nseethis: direct TCP to 10.0.2.15:40399 failed (timed out); tunneling the data through ssh\nseethis: attempt 1 failed after the freeze: restore on B failed: RuntimeError: SEETHIS_FAULT=restore: failing the restore on purpose (test)\nseethis: rollback: ok, running again here (thaw)\nseethis: receive: peer failed: A aborted: restore on B failed: RuntimeError: SEETHIS_FAULT=restore: failing the restore on purpose (test)"
+  }
+ },
+ {
+  "case": "rollback-restore-cli-tree",
+  "dir": "seethis-vm -> archserver",
+  "ok": true,
+  "detail": "send failed as injected (restore on B failed: RuntimeError: SEETHIS_FAULT=restore: failing the restore on); back on seethis-vm: n 29->67->82 on seethis-vm; nothing left on archserver",
+  "send": {
+   "target": "tree:2910031",
+   "host": "archserver",
+   "link": "ssh",
+   "id": "52629bad",
+   "kind": "tree",
+   "hash_s": 0.003,
+   "pids": 1,
+   "files_mapped": 27,
+   "files_differ": 0,
+   "files_cached_on_b": 0,
+   "prestage_raw": 10240,
+   "prestage_wire": 18,
+   "prestage_s": 0.002,
+   "attempts": [
+    {
+     "ok": false,
+     "error": "restore on B failed: RuntimeError: SEETHIS_FAULT=restore: failing the restore on purpose (test)"
+    }
+   ],
+   "dump_s": 0.113,
+   "image_raw": 7137280,
+   "image_wire": 1474916,
+   "transfer_s": 0.11,
+   "rollback": {
+    "ok": true,
+    "how": "thaw"
+   },
+   "ok": false,
+   "error": "restore on B failed: RuntimeError: SEETHIS_FAULT=restore: failing the restore on purpose (test)",
+   "wall_s": 1.86,
+   "rc": 1,
+   "cmd": "SEETHIS_REMOTE='/home/bodas/data/seethis-wt/games/bin/seethis' SEETHIS_NS_PREFIX=bg SEETHIS_FAULT=restore SEETHIS_ATTEMPTS=1 /home/bodas/data/seethis-wt/games/bin/seethis send archserver --pick tree:2910031 --yes --json",
+   "stderr": "seethis: new host archserver: key accepted and remembered (fingerprint unavailable)\nseethis: direct TCP to 127.0.0.1:38061 failed ([Errno 111] Connection refused); tunneling the data through ssh\nseethis: attempt 1 failed after the freeze: restore on B failed: RuntimeError: SEETHIS_FAULT=restore: failing the restore on purpose (test)\nseethis: rollback: ok, running again here (thaw)\nseethis: receive: peer failed: A aborted: restore on B failed: RuntimeError: SEETHIS_FAULT=restore: failing the restore on purpose (test)"
+  }
+ },
+ {
+  "case": "rollback-restore-game-aliens",
+  "dir": "archserver -> seethis-vm",
+  "ok": true,
+  "detail": "send failed as injected (restore on B failed: RuntimeError: SEETHIS_FAULT=restore: failing the restore on); back on archserver: score 1->2, frames 249->486->530, player_x 275->405; nothing left on seethis-vm",
+  "send": {
+   "target": "session:9a2bc1",
+   "host": "seethis-vm",
+   "link": "ssh",
+   "id": "c37e32b0",
+   "kind": "session",
+   "hash_s": 0.027,
+   "pids": 3,
+   "files_mapped": 175,
+   "files_differ": 0,
+   "files_cached_on_b": 0,
+   "prestage_raw": 10240,
+   "prestage_wire": 18,
+   "prestage_s": 0.001,
+   "attempts": [
+    {
+     "ok": false,
+     "error": "restore on B failed: RuntimeError: SEETHIS_FAULT=restore: failing the restore on purpose (test)"
+    }
+   ],
+   "dump_s": 0.115,
+   "image_raw": 96030720,
+   "image_wire": 10611853,
+   "transfer_s": 0.296,
+   "rollback": {
+    "ok": true,
+    "how": "thaw"
+   },
+   "ok": false,
+   "error": "restore on B failed: RuntimeError: SEETHIS_FAULT=restore: failing the restore on purpose (test)",
+   "wall_s": 6.73,
+   "rc": 1,
+   "cmd": "SEETHIS_REMOTE='/home/bodas/data/seethis-wt/games/bin/seethis' SEETHIS_NS_PREFIX=bg SEETHIS_FAULT=restore SEETHIS_ATTEMPTS=1 /home/bodas/data/seethis-wt/games/bin/seethis send seethis-vm --pick session:9a2bc1 --yes --json",
+   "stderr": "seethis: new host seethis-vm: key accepted and remembered (fingerprint unavailable)\nseethis: direct TCP to 10.0.2.15:34451 failed (timed out); tunneling the data through ssh\nseethis: attempt 1 failed after the freeze: restore on B failed: RuntimeError: SEETHIS_FAULT=restore: failing the restore on purpose (test)\nseethis: rollback: ok, running again here (thaw)\nseethis: receive: peer failed: A aborted: restore on B failed: RuntimeError: SEETHIS_FAULT=restore: failing the restore on purpose (test)"
+  }
+ },
+ {
+  "case": "rollback-restore-game-aliens",
+  "dir": "seethis-vm -> archserver",
+  "ok": true,
+  "detail": "send failed as injected (restore on B failed: RuntimeError: SEETHIS_FAULT=restore: failing the restore on); back on seethis-vm: score 1->1, frames 256->334->394, player_x 275->395; nothing left on archserver",
+  "send": {
+   "target": "session:e5b9f3",
+   "host": "archserver",
+   "link": "ssh",
+   "id": "f29d43bf",
+   "kind": "session",
+   "hash_s": 0.036,
+   "pids": 3,
+   "files_mapped": 175,
+   "files_differ": 0,
+   "files_cached_on_b": 0,
+   "prestage_raw": 10240,
+   "prestage_wire": 18,
+   "prestage_s": 0.002,
+   "attempts": [
+    {
+     "ok": false,
+     "error": "restore on B failed: RuntimeError: SEETHIS_FAULT=restore: failing the restore on purpose (test)"
+    }
+   ],
+   "dump_s": 0.235,
+   "image_raw": 98355200,
+   "image_wire": 10594624,
+   "transfer_s": 0.335,
+   "rollback": {
+    "ok": true,
+    "how": "thaw"
+   },
+   "ok": false,
+   "error": "restore on B failed: RuntimeError: SEETHIS_FAULT=restore: failing the restore on purpose (test)",
+   "wall_s": 2.29,
+   "rc": 1,
+   "cmd": "SEETHIS_REMOTE='/home/bodas/data/seethis-wt/games/bin/seethis' SEETHIS_NS_PREFIX=bg SEETHIS_FAULT=restore SEETHIS_ATTEMPTS=1 /home/bodas/data/seethis-wt/games/bin/seethis send archserver --pick session:e5b9f3 --yes --json",
+   "stderr": "seethis: new host archserver: key accepted and remembered (fingerprint unavailable)\nseethis: direct TCP to 127.0.0.1:42365 failed ([Errno 111] Connection refused); tunneling the data through ssh\nseethis: attempt 1 failed after the freeze: restore on B failed: RuntimeError: SEETHIS_FAULT=restore: failing the restore on purpose (test)\nseethis: rollback: ok, running again here (thaw)\nseethis: receive: peer failed: A aborted: restore on B failed: RuntimeError: SEETHIS_FAULT=restore: failing the restore on purpose (test)"
+  }
+ },
+ {
+  "case": "rollback-transfer-game-aliens",
+  "dir": "archserver -> seethis-vm",
+  "ok": true,
+  "detail": "send failed as injected (SEETHIS_FAULT=transfer: dropped the link mid-image on purpose (test)); back on archserver: score 1->2, frames 254->491->535, player_x 275->395; nothing left on seethis-vm",
+  "send": {
+   "target": "session:1119bc",
+   "host": "seethis-vm",
+   "link": "ssh",
+   "id": "9de2afce",
+   "kind": "session",
+   "hash_s": 0.028,
+   "pids": 3,
+   "files_mapped": 175,
+   "files_differ": 0,
+   "files_cached_on_b": 0,
+   "prestage_raw": 10240,
+   "prestage_wire": 18,
+   "prestage_s": 0.001,
+   "attempts": [
+    {
+     "ok": false,
+     "error": "SEETHIS_FAULT=transfer: dropped the link mid-image on purpose (test)"
+    }
+   ],
+   "dump_s": 0.106,
+   "rollback": {
+    "ok": true,
+    "how": "thaw"
+   },
+   "ok": false,
+   "error": "SEETHIS_FAULT=transfer: dropped the link mid-image on purpose (test)",
+   "wall_s": 6.09,
+   "rc": 1,
+   "cmd": "SEETHIS_REMOTE='/home/bodas/data/seethis-wt/games/bin/seethis' SEETHIS_NS_PREFIX=bg SEETHIS_FAULT=transfer SEETHIS_ATTEMPTS=1 /home/bodas/data/seethis-wt/games/bin/seethis send seethis-vm --pick session:1119bc --yes --json",
+   "stderr": "seethis: new host seethis-vm: key accepted and remembered (fingerprint unavailable)\nseethis: direct TCP to 10.0.2.15:38389 failed (timed out); tunneling the data through ssh\nseethis: attempt 1 failed after the freeze: SEETHIS_FAULT=transfer: dropped the link mid-image on purpose (test)\nseethis: rollback: ok, running again here (thaw)\nseethis: B (seethis-vm) failed: ZstdError: Unable to decompress Zstandard data: Unknown frame descriptor"
+  }
+ },
+ {
+  "case": "rollback-transfer-game-aliens",
+  "dir": "seethis-vm -> archserver",
+  "ok": true,
+  "detail": "send failed as injected (SEETHIS_FAULT=transfer: dropped the link mid-image on purpose (test)); back on seethis-vm: score 0->0, frames 268->327->375, player_x 545->275; nothing left on archserver",
+  "send": {
+   "target": "session:a24b09",
+   "host": "archserver",
+   "link": "ssh",
+   "id": "217bd2a8",
+   "kind": "session",
+   "hash_s": 0.036,
+   "pids": 3,
+   "files_mapped": 175,
+   "files_differ": 0,
+   "files_cached_on_b": 0,
+   "prestage_raw": 10240,
+   "prestage_wire": 18,
+   "prestage_s": 0.001,
+   "attempts": [
+    {
+     "ok": false,
+     "error": "SEETHIS_FAULT=transfer: dropped the link mid-image on purpose (test)"
+    }
+   ],
+   "dump_s": 0.172,
+   "rollback": {
+    "ok": true,
+    "how": "thaw"
+   },
+   "ok": false,
+   "error": "SEETHIS_FAULT=transfer: dropped the link mid-image on purpose (test)",
+   "wall_s": 1.29,
+   "rc": 1,
+   "cmd": "SEETHIS_REMOTE='/home/bodas/data/seethis-wt/games/bin/seethis' SEETHIS_NS_PREFIX=bg SEETHIS_FAULT=transfer SEETHIS_ATTEMPTS=1 /home/bodas/data/seethis-wt/games/bin/seethis send archserver --pick session:a24b09 --yes --json",
+   "stderr": "seethis: new host archserver: key accepted and remembered (fingerprint unavailable)\nseethis: direct TCP to 127.0.0.1:45957 failed ([Errno 111] Connection refused); tunneling the data through ssh\nseethis: attempt 1 failed after the freeze: SEETHIS_FAULT=transfer: dropped the link mid-image on purpose (test)\nseethis: rollback: ok, running again here (thaw)\nseethis: B (archserver) failed: ZstdError: Unable to decompress Zstandard data: Unknown frame descriptor"
+  }
+ }
+]
