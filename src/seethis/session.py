@@ -1002,9 +1002,21 @@ def host_pid(m: dict, pid: int) -> int:
     raise RuntimeError(f"pid {pid} of session {m['id']} not found in its pid namespace")
 
 
-def stop(ref: str | None) -> None:
+def stop(ref: str | None, wait: float = 10) -> bool:
+    """End the session and remove its plumbing before returning (netns, helper, record). The helper would
+    do that too, but only ~10 s after the netns empties: a test checking `seethis gc` right after stop
+    then saw a half-alive session (record naming the dead root, processes still exiting).
+    Returns False if the tree had not gone within wait s; the helper then cleans up when it does."""
     m = find(ref)
     ctl_call(os.path.join(m["run_dir"], "ctl"), {"op": "stop"})
+    ino = netns_inode(f"/run/netns/{m['netns']}") if m.get("netns") else None
+    t0 = time.time()
+    while time.time() - t0 < wait:
+        if not live_root(m) and not (ino and procs_in_netns(ino)):
+            _priv_or_local("_mark", m["id"], "gone")
+            return True
+        time.sleep(0.1)
+    return False
 
 
 def logs(ref: str | None, tail: int = RING) -> str:
@@ -1271,13 +1283,13 @@ def _mark(sid: str, how: str) -> None:
             pass
     elif how == "gone":
         m = read_meta(sid)
+        if m and live_root(m):
+            return  # still running here: not ours to remove, and its helper stays
         if m and m.get("helper_pid") and is_helper(m["helper_pid"], sid):
             try:
                 os.kill(m["helper_pid"], signal.SIGTERM)
             except OSError:
                 pass
-        if m and live_root(m):
-            return  # still running here: not ours to remove
         teardown(sid)
 
 
@@ -1366,7 +1378,8 @@ def cli(argv: list[str]) -> int:
             print(exec_in(a.ref, cmd))
             return 0
         if a.verb == "stop":
-            stop(a.ref)
+            if not stop(a.ref):
+                print("seethis: the session is still exiting; its helper removes the rest once it has", file=sys.stderr)
             return 0
         if a.verb == "logs":
             sys.stdout.write(logs(a.ref))
