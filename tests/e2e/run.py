@@ -58,7 +58,9 @@ class Host:
 A = Host("a", "archserver", None, REPO, "archserver")
 L_HOME = os.environ.get("E2E_LAPTOP_HOME", "/home/bodas")
 L = Host("l", "laptop", "arch", f"{L_HOME}/seethis-dev/{BRANCH}", "arch")
-DIRS = {"a2l": (A, L), "l2a": (L, A)}
+# the test VM (tests/e2e/vm.sh): sees the host's files, so it runs this very checkout
+V = Host("v", "seethis-vm", "seethis-vm", REPO, "seethis-vm")
+DIRS = {"a2l": (A, L), "l2a": (L, A), "a2v": (A, V), "v2a": (V, A)}
 
 
 class CaseError(Exception):
@@ -287,7 +289,7 @@ def main():
     if ARGS.cases:
         want = ARGS.cases.split(",")
         cases = [c for c in cases if c.name in want]
-    if not ARGS.no_sync:
+    if not ARGS.no_sync and any(d in ("a2l", "l2a") for d in ARGS.dirs.split(",")):
         sync_laptop()
     rows = []
     for c in cases:

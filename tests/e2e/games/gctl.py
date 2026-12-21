@@ -84,7 +84,7 @@ def in_session(sid, argv, timeout=20):
     out = os.path.join(run_dir(sid), f"gx-{tag}.out")
     # the wrapper renames when done, so a half-written file is never read
     cmd = ["/bin/sh", "-c", '"$@" >"$0.tmp" 2>&1; echo "rc=$?" >>"$0.tmp"; mv "$0.tmp" "$0"', out] + argv
-    seethis("exec", sid, "--", *cmd)
+    hpid = int(seethis("exec", sid, "--", *cmd).split()[-1])
     t0 = time.time()
     while not os.path.exists(out):
         if time.time() - t0 > timeout:
@@ -92,8 +92,10 @@ def in_session(sid, argv, timeout=20):
         time.sleep(0.05)
     data = open(out).read()
     os.unlink(out)
-    # wait until the helper process is gone: nothing transient may be in the tree at dump time
-    while find_pid(sid, f"gx-{tag}"):
+    # wait until the helper is reaped, not just exited: a zombie still in the tree at inspect time makes
+    # the mover refuse the move ("pid N () belongs to another user")
+    t0 = time.time()
+    while os.path.exists(f"/proc/{hpid}") and time.time() - t0 < 10:
         time.sleep(0.05)
     if not data.rstrip().endswith("rc=0"):
         raise SystemExit(f"in-session helper failed: {argv}\n{data}")
