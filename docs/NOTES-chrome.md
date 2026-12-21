@@ -179,6 +179,20 @@ cookies equal, every playing video at >= its frozen time and advancing.
     (QEMU/KVM, own kernel, same files). The VM showed stale host files ~03:55-04:12; my VM runs use a copy
     rsynced into the guest (`E2E_VM_REPO`).
 
+## Laptop round (ready to run when `arch` is back)
+
+From /home/bodas/data/seethis-wt/chrome on archserver; run.py rsyncs to arch:~/seethis-dev/beam-chrome, builds
+its .venv from requirements-beam.txt, and never touches the ownbox install. One Chrome at a time (RAM).
+
+| # | command | what it shows |
+|---|---|---|
+| 1 | `python3 tests/e2e/run.py --cases chrome-session-local,chrome-carry --dirs a2l,l2a --no-write` | session move and carry, both ways, stock Chrome (PKU on) |
+| 2 | `E2E_CHROME_JIT=nopku python3 tests/e2e/run.py --cases chrome-session-local --dirs a2l,l2a --no-sync --no-write` | fallback flag, only if 1 fails on the laptop (Intel CPU: PKU present?) |
+| 3 | `python3 tests/e2e/run.py --cases chrome-session --dirs a2l2a --no-sync --no-write` | there and back with YouTube |
+
+First check on the laptop: `grep -c pku /proc/cpuinfo` (0 means no PKU, and V8 never allocates a key there;
+moving a key holder from archserver to a box without PKU must then fail at restore and leave A running).
+
 ## Limitations
 
 - **Audio**: a session Chrome plays to a null sink unless started with `seethis chrome --audio` (session-9d's
