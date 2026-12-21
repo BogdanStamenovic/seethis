@@ -84,7 +84,7 @@ def in_session(sid, argv, timeout=20):
     out = os.path.join(run_dir(sid), f"gx-{tag}.out")
     # the wrapper renames when done, so a half-written file is never read
     cmd = ["/bin/sh", "-c", '"$@" >"$0.tmp" 2>&1; echo "rc=$?" >>"$0.tmp"; mv "$0.tmp" "$0"', out] + argv
-    seethis("exec", sid, "--", *cmd)
+    hpid = int(seethis("exec", sid, "--", *cmd).split()[-1])
     t0 = time.time()
     while not os.path.exists(out):
         if time.time() - t0 > timeout:
@@ -92,8 +92,10 @@ def in_session(sid, argv, timeout=20):
         time.sleep(0.05)
     data = open(out).read()
     os.unlink(out)
-    # wait until the helper process is gone: nothing transient may be in the tree at dump time
-    while find_pid(sid, f"gx-{tag}"):
+    # wait until the helper is reaped, not just exited: a zombie still in the tree at inspect time makes
+    # the mover refuse the move ("pid N () belongs to another user")
+    t0 = time.time()
+    while os.path.exists(f"/proc/{hpid}") and time.time() - t0 < 10:
         time.sleep(0.05)
     if not data.rstrip().endswith("rc=0"):
         raise SystemExit(f"in-session helper failed: {argv}\n{data}")
@@ -115,11 +117,16 @@ def tmux(sid, *args):
 
 # ------------------------------------------------------------------ per game
 
+# llvmpipe maps its per-user disk shader cache writable and keeps writing it; the mover stages mapped files
+# as immutable content, so a changing cache index fails the move. Until the session env does this itself:
+NO_SHADER_CACHE = ["--env", "MESA_SHADER_CACHE_DISABLE=true"]
+
+
 def start(game):
     if game == "aliens":
-        argv = ["--gui", "--geometry", "800x600", "--name", "bg-aliens", "--", PY, "-I", os.path.join(G, "bin", "aliens_host.py")]
+        argv = ["--gui", "--geometry", "800x600", "--name", "bg-aliens", *NO_SHADER_CACHE, "--", PY, "-I", os.path.join(G, "bin", "aliens_host.py")]
     elif game == "bsu":
-        argv = ["--gui", "--geometry", "1024x768", "--name", "bg-bsu",
+        argv = ["--gui", "--geometry", "1024x768", "--name", "bg-bsu", *NO_SHADER_CACHE,
                 "--env", f"LD_LIBRARY_PATH={G}/root/usr/lib", "--env", f"CHROMIUM_BSU_DATA={G}/root/usr/share/chromium-bsu/",
                 "--", os.path.join(G, "root", "usr", "bin", "chromium-bsu")]
     elif game == "nethack":

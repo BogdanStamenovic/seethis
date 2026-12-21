@@ -1,0 +1,107 @@
+#!/bin/bash
+# A second machine on archserver for seethis tests: a virtme-ng QEMU/KVM guest on the host's kernel,
+# with its own kernel instance (own PID space, own /run, /dev/shm, netns, mounts) reachable as
+# `ssh seethis-vm`. 2.5 GB RAM (VM_MEM; 4G got OOM-killed on archserver at 03:58 with swap full), 4 vCPUs, slirp user networking, ssh forwarded to 127.0.0.1:47422.
+#
+#   tests/e2e/vm.sh up       boot it (tmux session bg-vm) and prepare it; idempotent
+#   tests/e2e/vm.sh status   is it up, ssh works, what it runs
+#   tests/e2e/vm.sh ssh ...  run a command in it
+#   tests/e2e/vm.sh down     power it off
+#
+# What it is NOT (say so in results): the guest sees the HOST's files (root is the host fs over virtiofs,
+# read-only, with tmpfs overlays on /home, /etc, /var, /tmp). So every binary and library is identical
+# and the mover's pre-staging of differing files is never exercised against it; the laptop does that.
+# Writes in the guest go to its overlays and vanish at `down`.
+# The data link: the guest cannot reach A's chosen data port directly through slirp in every direction,
+# so the mover falls back to tunnelling the data through ssh where direct TCP fails (it says so).
+set -u
+VNG=${VNG:-/home/bodas/data/seethis/spike/.venv/bin/vng}
+BB=${BUSYBOX:-$HOME/.cache/seethis-vm/busybox}
+PORT=47422; SESS=bg-vm; LOG=/dev/shm/bg-vm.log
+SSHO=(-o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=5 -p $PORT)
+vssh() { ssh "${SSHO[@]}" bodas@127.0.0.1 "$@"; }
+
+host_key() {
+  # the guest logs into the host with its own key, accepted only from loopback (slirp connects from there)
+  local K=$HOME/.cache/seethis-vm/id_vm
+  [ -f $K ] || ssh-keygen -q -t ed25519 -N '' -C seethis-vm-to-archserver -f $K
+  grep -q seethis-vm-to-archserver ~/.ssh/authorized_keys || { cp ~/.ssh/authorized_keys ~/.ssh/authorized_keys.bak-seethis-vm-$(date +%Y%m%d%H%M)
+    echo "from=\"127.0.0.1,::1\" $(cat $K.pub)" >> ~/.ssh/authorized_keys; }
+}
+
+ssh_config() {
+  # a stable name for everyone: `ssh seethis-vm` (the block is added once, after a backup of the config)
+  grep -q "^Host seethis-vm$" ~/.ssh/config 2>/dev/null && return
+  cp ~/.ssh/config ~/.ssh/config.bak-seethis-vm-$(date +%Y%m%d%H%M)
+  cat >> ~/.ssh/config <<EOF
+
+# seethis test VM (tests/e2e/vm.sh in BogdanStamenovic/seethis); host keys change at every boot
+Host seethis-vm
+    HostName 127.0.0.1
+    Port $PORT
+    User bodas
+    StrictHostKeyChecking no
+    UserKnownHostsFile /dev/null
+    LogLevel ERROR
+EOF
+}
+
+hide_secrets() {
+  # Operator's rule (2026-12-21): the guest must not SEE secrets. Its root is the host fs, so cover them
+  # first thing after boot: empty tmpfs over secret dirs, /dev/null over secret files. Guest-only mounts.
+  { find $HOME/data /mnt/offload -maxdepth 5 \( -name node_modules -o -name .git -o -name .venv \) -prune -o \
+      \( -name ".env" -o -name ".env.*" -o -name "*.env" -o -name "*.pem" -o -name "*.key" -o -name "credentials*.json" \) -type f -print 2>/dev/null
+    for f in $HOME/.ssh/*; do case $f in *.pub|*/known_hosts*|*/config*|*/authorized_keys*) ;; *) [ -f "$f" ] && echo "$f";; esac; done
+    for f in .netrc .git-credentials .pgpass .msmtprc .docker/config.json; do [ -f "$HOME/$f" ] && echo "$HOME/$f"; done
+  } > /dev/shm/bg-vm-hide.txt
+  vssh 'set -e; for d in $HOME/data/hotline $HOME/.config $HOME/.claude $HOME/.local/share/keyrings $HOME/.gnupg $HOME/.password-store $HOME/.aws $HOME/.kube; do
+      [ -d "$d" ] && ! mountpoint -q "$d" && sudo -n mount -t tmpfs -o size=1m,mode=0700 seethis-vm-hidden "$d"; done
+    n=0; while read -r f; do [ -f "$f" ] || continue; sudo -n mount --bind /dev/null "$f" && n=$((n+1)); done; echo "seethis-vm: hid $n secret files"' < /dev/shm/bg-vm-hide.txt
+  rm -f /dev/shm/bg-vm-hide.txt
+  vssh 'test ! -s $HOME/data/hotline/.env && test -z "$(ls -A $HOME/.claude 2>/dev/null)"' || { echo "vm.sh: secrets still visible in the guest, powering it off"; vssh 'sudo -n poweroff -f'; exit 1; }
+}
+
+prepare() {
+  # inside the guest, all into its overlays (never the host's files):
+  # - pid_max like the host's, so restored PIDs (archserver hands out ~2.3M) fit
+  # - `ssh archserver` from the guest goes to the host (10.0.2.2:2200); /etc/hosts maps archserver to the
+  #   guest's own loopback otherwise
+  # RIG WORKAROUND, not a fix: a fresh guest hands out low pids that archserver already uses, and CRIU
+  # restores identical pids, so guest -> archserver moves collide. Start the guest's pids at 3,000,000.
+  # The real fix (sessions in their own pid namespace) belongs to the session runtime.
+  vssh 'sudo -n sysctl -qw kernel.pid_max=4194304
+    [ $(cat /proc/sys/kernel/ns_last_pid) -lt 3000000 ] && echo 3000000 | sudo -n tee /proc/sys/kernel/ns_last_pid >/dev/null
+    sudo -n mkdir -p /run/seethis && sudo -n chmod 755 /run/seethis
+    grep -q "^Host archserver$" ~/.ssh/config || printf "\n# guest-only (overlay)\nHost archserver\n    HostName 10.0.2.2\n    Port 2200\n    IdentityFile ~/.cache/seethis-vm/id_vm\n    StrictHostKeyChecking no\n    UserKnownHostsFile /dev/null\n    LogLevel ERROR\n" >> ~/.ssh/config
+    # NO systemd in the guest, on purpose: the root is the host fs, so a --systemd boot starts the HOST'"'"'s
+    # enabled units (hotlined, mail and wake watchers, cron) inside the VM with the host'"'"'s tokens (happened
+    # 2026-12-21 03:56). seethis restores under `systemd-run --scope`; a guest-only shim runs the command plainly.
+    if ! grep -q seethis-vm-shim /usr/bin/systemd-run 2>/dev/null; then
+      printf "#!/bin/sh\n# seethis-vm-shim: no systemd here; drop the options, run the command\nwhile [ \$# -gt 0 ]; do case \$1 in -u|--unit|-p|--property|--slice|--uid|--gid) shift 2;; -*) shift;; *) break;; esac; done\nexec \"\$@\"\n" | sudo -n tee /run/systemd-run-shim >/dev/null
+      sudo -n chmod 755 /run/systemd-run-shim; sudo -n mount --bind /run/systemd-run-shim /usr/bin/systemd-run
+    fi
+    sudo -n modprobe -a nf_tables nft_nat nft_masq veth wireguard 2>/dev/null; true'
+}
+
+case ${1:-status} in
+up)
+  if ! tmux has-session -t $SESS 2>/dev/null; then
+    [ -x "$BB" ] || { mkdir -p "$(dirname "$BB")"; cp /home/bodas/data/seethis/spike/bin/busybox "$BB"; }
+    rm -f $LOG
+    # --overlay-rwdir: guest writes land in a tmpfs overlay, never in the host's directories
+    tmux new-session -d -s $SESS -x 200 -y 50 "PATH=$(dirname $VNG):\$PATH $VNG --run /boot/vmlinuz-linux --busybox $BB \
+      --disable-microvm -m ${VM_MEM:-2560M} -p 4 --name seethis-vm --ssh $PORT --ssh-tcp \
+      --overlay-rwdir /home/bodas --overlay-rwdir /var 2>&1 | tee $LOG"
+  fi
+  for i in $(seq 90); do vssh true 2>/dev/null && break; sleep 1; done
+  vssh true || { echo "vm.sh: guest did not come up"; tail -20 $LOG; exit 1; }
+  hide_secrets; host_key; prepare; ssh_config
+  echo "seethis-vm up: $(vssh 'echo $(uname -n) kernel $(uname -r), $(nproc) cpus, $(free -m | awk "/Mem/{print \$2}") MB, boot $(cat /proc/sys/kernel/random/boot_id)')" ;;
+down)
+  vssh 'sudo -n poweroff -f' 2>/dev/null; sleep 2; tmux kill-session -t $SESS 2>/dev/null; echo "seethis-vm down" ;;
+ssh) shift; vssh "$@" ;;
+status)
+  tmux has-session -t $SESS 2>/dev/null || { echo "seethis-vm: not running"; exit 1; }
+  vssh 'echo "seethis-vm: up $(cut -d. -f1 /proc/uptime) s, $(uname -n), sessions: $(ls /run/seethis/sessions 2>/dev/null | tr "\n" " ")"' || { echo "seethis-vm: qemu running but ssh fails"; exit 1; } ;;
+*) sed -n 2,14p "$0"; exit 2 ;;
+esac

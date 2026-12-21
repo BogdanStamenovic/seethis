@@ -329,6 +329,12 @@ def serve(link: Link) -> int:
     except LinkError as e:
         log(f"receive: {e}")
         return 1
+    except Exception as e:
+        # tell A why, instead of leaving it a broken pipe (A then rolls back)
+        msg = f"B ({os.uname().nodename}) failed: {type(e).__name__}: {e}"
+        log(msg)
+        link.send_error(msg)
+        return 1
     finally:
         if stage:
             shutil.rmtree(stage, ignore_errors=True)

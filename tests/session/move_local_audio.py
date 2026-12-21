@@ -6,6 +6,8 @@ import json, os, socket, subprocess, sys, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "src"))
 from seethis import session as S
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _cycle as C
 IMG = "/dev/shm/bs-img-audio"
 def st(ip):
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(0.3)
@@ -22,17 +24,15 @@ a = st(ip); la = level()
 prov = S.SessionProvider(); t = [x for x in prov.discover() if x.meta["id"] == m["id"]][0]
 prov.pre_dump(t); subprocess.run(["rm", "-rf", IMG]); os.makedirs(IMG)
 t0 = time.time()
-r = subprocess.run(["nsenter", f"--net={t.meta['netns_path']}", "criu", "dump", "-t", str(t.root_pid), "-D", IMG,
-                    "-o", "d.log", "-v4", *t.criu_dump_args])
+r = C.dump(t, IMG)
 print(f"dump rc={r.returncode} {time.time() - t0:.3f}s")
-if r.returncode: os.system(f"grep Error {IMG}/d.log | tail -5"); sys.exit(1)
+if r.returncode: os.system(f"grep Error {IMG}/dump.log | tail -5"); sys.exit(1)
 silent = level(0.5)
 S.teardown(m["id"]); time.sleep(0.3)
 extra = prov.prepare_restore(json.loads(json.dumps(t.meta)))
-r = subprocess.run(["nsenter", f"--net={extra['netns']}", "criu", "restore", "-d", "-D", IMG, "-o", "r.log", "-v4",
-                    *t.criu_restore_args])
+r = C.restore(t, extra, IMG)
 t1 = time.time(); print(f"restore rc={r.returncode}")
-if r.returncode: os.system(f"grep Error {IMG}/r.log | tail -5"); sys.exit(1)
+if r.returncode: os.system(f"grep Error {IMG}/restore.log | tail -5"); sys.exit(1)
 prov.post_restore(t.meta, t.root_pid)
 b = st(ip)
 heard = None

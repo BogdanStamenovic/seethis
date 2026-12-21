@@ -4,7 +4,10 @@ dump it with CRIU, tear A's plumbing down, recreate it through the provider's pr
 Usage: sudo SEETHIS_NS_PREFIX=bs python3 tests/session/move_local.py [IMGDIR]"""
 import json, os, socket, subprocess, sys, time
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "src"))
-from seethis import session as S, viewer as V
+from seethis import session as S
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _cycle as C
+from seethis import viewer as V
 
 IMG = sys.argv[1] if len(sys.argv) > 1 else "/dev/shm/bs-img"
 here = os.path.dirname(os.path.abspath(__file__))
@@ -43,8 +46,7 @@ w, fbA = shot(ip); stA = udp_state(ip)
 prov.pre_dump(t)
 subprocess.run(["rm", "-rf", IMG]); os.makedirs(IMG)
 t0 = time.time()
-r = subprocess.run(["nsenter", f"--net=/run/netns/{t.meta['netns']}", "criu", "dump", "-t", str(t.root_pid),
-                    "-D", IMG, "-o", "dump.log", "-v4", *t.criu_dump_args])
+r = C.dump(t, IMG)
 t1 = time.time()
 size = sum(os.path.getsize(os.path.join(IMG, f)) for f in os.listdir(IMG))
 print(f"dump rc={r.returncode} {t1 - t0:.3f}s image {size / 1e6:.1f} MB")
@@ -54,8 +56,7 @@ S.teardown(m["id"]); time.sleep(0.3)
 assert not os.path.exists(f"/run/netns/{t.meta['netns']}")
 meta = json.loads(json.dumps(t.meta))
 t2 = time.time(); extra = prov.prepare_restore(meta); t3 = time.time()
-r = subprocess.run(["nsenter", f"--net={extra['netns']}", "criu", "restore", "-d", "-D", IMG,
-                    "-o", "restore.log", "-v4", *t.criu_restore_args, *extra.get("restore_args", [])])
+r = C.restore(t, extra, IMG)
 t4 = time.time()
 print(f"prepare {t3 - t2:.3f}s restore rc={r.returncode} {t4 - t3:.3f}s")
 if r.returncode: os.system(f"grep -E 'Error' {IMG}/restore.log | tail"); sys.exit(1)

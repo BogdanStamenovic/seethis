@@ -59,8 +59,11 @@ SOFT_GL_ENV = {
     "__GLX_VENDOR_LIBRARY_NAME": "mesa",
     "__EGL_VENDOR_LIBRARY_FILENAMES": "/usr/share/glvnd/egl_vendor.d/50_mesa.json",
     "CUDA_VISIBLE_DEVICES": "",
+    # Mesa maps its per-user disk shader cache shared+writable: a file that diverges during a
+    # move and that the other machine does not have
+    "MESA_SHADER_CACHE_DISABLE": "true",
 }
-# No audio path survives a move yet: apps get a null sink instead of failing to connect.
+# Without --audio, apps get a null sink instead of failing to connect.
 NO_AUDIO_ENV = {"SDL_AUDIODRIVER": "dummy", "ALSOFT_DRIVERS": "null", "PULSE_SERVER": "unix:/nonexistent"}
 GPU_FD_PREFIXES = ("/dev/dri/", "/dev/nvidia", "/dev/kfd")
 
@@ -439,6 +442,44 @@ def teardown(sid: str) -> None:
     subprocess.run(["rm", "-rf", "--one-file-system", sess_dir(sid)])
 
 
+# The session's own mount namespace: /tmp is the run dir's tmp (private, and the same directory
+# TMPDIR names), GPU devices are masked. CRIU never dumps this namespace: the mover runs criu
+# inside it, and B's restore mount namespace gets the same mounts from mount_spec().
+MOUNT_SCRIPT = """set -e
+rd=$1; shift
+mount --bind "$rd/tmp" /tmp
+[ -d /dev/dri ] && mount -t tmpfs -o size=4k,mode=755 none /dev/dri
+for f in /dev/nvidia*; do [ -c "$f" ] && mount --bind /dev/null "$f"; done
+set +e
+"""
+
+
+def high_pids() -> None:
+    """CRIU restores the same pids, so the destination must have them free. A busy machine has
+    its low pids taken by daemons; a freshly booted one hands out low pids to new sessions.
+    Starting each session at a random point in the upper half of pid_max makes a clash on the
+    destination unlikely. The host's pid counter simply continues from there. (A pid namespace
+    per session would remove the problem, but needs CRIU to dump the session's mount namespace.)"""
+    try:
+        pid_max = int(open("/proc/sys/kernel/pid_max").read())
+        if pid_max < 1 << 20:
+            return  # small pid space: do not jump around in it
+        with open("/proc/sys/kernel/ns_last_pid", "w") as f:
+            f.write(str(pid_max // 2 + secrets.randbelow(pid_max * 2 // 5)))
+    except OSError:
+        pass
+
+
+def mount_spec(meta: dict) -> dict:
+    """The same mounts for the restore mount namespace on B (beam-core applies binds and hide)."""
+    rd = meta["run_dir"]
+    import stat as st_
+    nv = sorted(f"/dev/{n}" for n in os.listdir("/dev")
+                if n.startswith("nvidia") and st_.S_ISCHR(os.stat(f"/dev/{n}").st_mode))
+    return {"binds": [[os.path.join(rd, "tmp"), "/tmp"]] + [["/dev/null", f] for f in nv],
+            "hide": ["/dev/dri"]}
+
+
 # ---------------------------------------------------------------- root side: start a session
 
 def priv_start(spec: dict) -> dict:
@@ -478,9 +519,11 @@ def priv_start(spec: dict) -> dict:
     write_meta(meta)
     meta["helper_pid"] = start_helper(sid)
     blob = base64.b64encode(json.dumps(meta).encode()).decode()
+    high_pids()
     # setsid -f: the supervisor's parent becomes init, so the dumped tree is exactly the session.
     r = subprocess.run(
-        ["nsenter", f"--net=/run/netns/{ns}", "unshare", "--ipc", "setsid", "-f",
+        ["nsenter", f"--net=/run/netns/{ns}", "unshare", "--ipc", "--mount", "--propagation", "private",
+         "sh", "-c", MOUNT_SCRIPT + ' exec setsid -f "$@"', "sh", rd,
          "setpriv", f"--reuid={uid}", f"--regid={gid}", "--init-groups",
          "env", "-i", "PATH=/usr/local/bin:/usr/bin:/bin",
          sys.executable, "-I", HERE, "_root", blob],
@@ -870,6 +913,9 @@ def _target(m: dict):
     # created by prepare_restore (as root); the mover must not try to create them as the user
     meta["provider_dirs"] = [sess_dir(m["id"])]
     meta["src_host"] = socket.gethostname()
+    # a failed move thaws the stopped tree on A: a local criu restore would not recreate the
+    # session's mount namespace (private /tmp)
+    meta["rollback"] = "thaw"
     app = _app(m)
     if app and hasattr(app, "session_target_meta"):
         app.session_target_meta(m, meta)
@@ -914,7 +960,7 @@ class SessionProvider:
         r = subprocess.run(priv_cmd("_prepare", json.dumps(meta)), capture_output=True, text=True)
         if r.returncode != 0:
             raise RuntimeError(f"session prepare_restore: {r.stderr.strip()}")
-        return {"netns": f"/run/netns/{meta['netns']}", "hide": ["/dev/dri"]}
+        return {"netns": f"/run/netns/{meta['netns']}", **mount_spec(meta)}
 
     def post_restore(self, meta: dict, pid: int) -> None:
         r = subprocess.run(priv_cmd("_restored", json.dumps(meta), str(pid)), capture_output=True, text=True)
