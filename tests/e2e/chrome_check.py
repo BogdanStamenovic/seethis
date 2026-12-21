@@ -18,6 +18,8 @@ def main(a, b, c):
         r = {}
         if not tb:
             r["missing"] = True
+        elif tb.get("error"):
+            r["error"] = tb["error"][:160]
         else:
             pa, pb = ta.get("page") or {}, tb.get("page") or {}
             r["fields"] = pa.get("fields") == pb.get("fields")

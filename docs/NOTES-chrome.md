@@ -1,0 +1,156 @@
+# Chrome in seethis beam: notes (chrome worker, 2026-12-21)
+
+Two ways to move a Chrome, both behind `seethis send`:
+
+| kind | what moves | how |
+|---|---|---|
+| `session` (started with `seethis chrome [URL]`) | the whole running browser: every process, JS heap, form contents, playing media, sockets | CRIU of the seethis session; Chrome hooks in `src/seethis/adapters/chrome.py` |
+| `chrome-carry` | a normal desktop Chrome (GPU, sandbox, Wayland: cannot be frozen) | DevTools capture, graceful close, pruned profile + cookie key carried, `--restore-last-session` on B, page state re-applied over DevTools |
+
+Everything below was checked by program (DevTools snapshots before/after, `tests/e2e/chrome_check.py`,
+`tests/e2e/chrome_carry_check.py`), not by eye.
+
+## How it works
+
+### Chrome in a session
+
+`seethis chrome [URL...] [-- FLAGS]` starts Chrome inside a seethis session (session runtime: own netns
+with NAT, IPC ns, mount ns, Xvnc, subreaper supervisor). The session env carries `SEETHIS_APP=chrome`, and
+the session provider calls this module's hooks (`session.py` `_app`):
+
+| hook | where | what |
+|---|---|---|
+| `session_target_meta` | A, discovery | `carry_dirs` = the session's Chrome dir (profile + crashpad dir), `carry_exclude` = caches, `rollback = thaw` |
+| `session_pre_dump` | A, before the freeze | per-tab state over DevTools (fields, scroll, focus+caret, media time, history) into `t.meta["chrome_state"]` (0.14-0.28 s) |
+| `session_verify` (via `verify_restore`) | B, after restore | every captured tab must answer a real main-thread evaluate; a hung tab is replaced by a new tab on the same URL with its state re-applied; raises only if DevTools never comes back, which makes core roll back and retry with a fresh dump |
+
+Flags, and why each is needed:
+
+| flag / env | why |
+|---|---|
+| `--no-sandbox` | the sandbox's zygote lives in a nested pid namespace; CRIU cannot dump those. A real security cost, documented in the spike |
+| `--disable-gpu`, `VK_ICD_FILENAMES=/nonexistent.json`, `--disable-features=OptimizationGuideOnDeviceModel,...,WebGPUService` | no GPU fd in the tree. In the prototype a Chrome utility process picked the RTX 4060 over Vulkan after a restore (Dawn, on-device model service) |
+| `--ozone-platform=x11` | the session's display is Xvnc |
+| `--password-store=basic` | v10 cookies (fixed key): the profile needs no keyring on B |
+| `--remote-debugging-port=9222` | the hooks use it; it lives inside the session's own netns, so sessions never collide |
+| `CHROME_CONFIG_HOME=<session chrome dir>/config` | crashpad otherwise writes to `~/.config/google-chrome/Crash Reports` (the user's real profile dir) even with `--user-data-dir` |
+| `GSETTINGS_BACKEND=memory` | dconf maps `$XDG_RUNTIME_DIR/dconf/user` into the process |
+| `GTK_IM_MODULE=gtk-im-context-simple`, `XMODIFIERS=@im=none`, `QT_IM_MODULE=compose` | the ibus client keeps an inotify watch on `~/.config/ibus/bus`; criu cannot restore a watch on a path missing on B (hit on the VM) |
+| `--disable-session-crashed-bubble`, `--hide-crash-restore-bubble` | no "didn't shut down correctly" bubble |
+
+### chrome-carry
+
+`ChromeCarryProvider` (criu = False). Discovery lists browser processes of the user, skipping automation
+browsers (`--headless`, `--remote-debugging-pipe`, `--enable-automation`, Playwright/puppeteer temp profiles,
+a node/pytest ancestor) and Chromes inside sessions. The everyday profile (`~/.config/google-chrome` etc.)
+is only carried when picked by exact id or interactively (`SEETHIS_PICKED`, set by the CLI); never via a
+search query.
+
+A (`send`): DevTools capture of every tab (only if the Chrome has a debugging port; without one, only what
+Chrome's own session restore keeps: tabs, history, cookies, storage), the keyring secret ("Chrome Safe
+Storage", `secret-tool lookup application chrome`) when the store is not basic, graceful close
+(`Browser.close` over DevTools, else SIGTERM, which Chrome treats as a normal quit), profile copied to
+/dev/shm without caches, sent over the mover's encrypted link. If anything fails, A relaunches its own Chrome
+with `--restore-last-session`.
+
+B (`receive` → `carry_in`): profile placed at A's path, or under `~/.local/state/seethis/chrome/carried-*`
+if that path holds something already (never overwrites a profile). Then the cookie key:
+
+| B is | key handling |
+|---|---|
+| a desktop (a compositor process of the user exists) and has no Chrome secret | A's secret stored in B's keyring (Chrome's own schema) |
+| a desktop with a different secret | every v11 value (Cookies, Login Data, Web Data) decrypted with A's key and re-encrypted with B's |
+| headless (no compositor): Chrome goes into a movable session | v11 → v10 (the fixed "peanuts" key) and `--password-store=basic`, since a session has no keyring |
+
+Chrome starts with `--restore-last-session`, then restored tabs are matched by URL and the captured state is
+re-applied (`cdp.APPLY_JS`: fields with input/change events, media time + play state, focus with
+preventScroll, caret, then scroll last).
+
+## Results
+
+### Chrome in a session
+
+| run | B | result | numbers |
+|---|---|---|---|
+| prototype, local webm, 4 runs | archserver (local dump/restore) | 4/4: currentTime advancing, not paused | |
+| prototype, YouTube, 4 runs | archserver | 2/4 clean, 1/4 image unrestorable (criu: `skqueue: Failed to send packet: Bad file descriptor`, an fd in flight in a unix socket queue), 1/4 restored with a hung video tab | dump 1.3 s, 867 MB raw |
+| provider-hook cycle (`tests/e2e/chrome_local_cycle.py`), video + form + history (+YouTube not loaded, background tab) | archserver | PASS: video 10.41 → 13.19 s playing, JS token, localStorage, sessionStorage equal | pre_dump 0.195 s, dump 1.03 s, 694 MB raw, restore 0.29 s, verify 0.07 s |
+| `seethis send seethis-vm` (video, form, history) | VM (own kernel) | PASS (checked in the VM): video 21.7 s playing, 9 fields, focus+caret, scroll, JS token, storage, history | dump 0.73 s, 530 MB raw / 91 MB wire, transfer 2.4 s, freeze → running 5.2 s |
+
+### chrome-carry
+
+| run | B | result | numbers |
+|---|---|---|---|
+| in-process, B = session, ×3 | archserver | 3/3 PASS: v11 → v10, server-side login "alice" from B, fields/focus/scroll/history, video advancing | close 0.10-0.16 s, profile 8.5 MB → pruned 4.5 MB → 1.19-1.25 MB wire, B up 0.33-0.50 s, wall 1.25-2.3 s |
+| in-process, B = "desktop" (Xvnc stand-in) with a test keyring holding a different secret | archserver | PASS: v11 re-encrypted for B's key (2 cookie rows), login "alice" | wall 1.53 s, 1.25 MB wire |
+| `seethis send seethis-vm --pick chrome-carry:PID` | VM | PASS: login "alice", all tabs equal, video playing | |
+
+## Dead ends and findings, in the order hit
+
+1. `ip netns exec` creates a new mount namespace: a tree launched that way failed to dump on an unrelated
+   host mount (`~/.kinreply ... unreachable sharing`). Launch with `nsenter --net`.
+2. Xvnc opened `/dev/dri/renderD128` even with `-extension GLX`; `-rendernode /nonexistent` fixed it
+   (games-a7 found the second open via libEGL_nvidia; the session runtime sets both).
+3. `criu dump` failed on "In-flight connection" (a half-accepted DevTools connection): `--skip-in-flight`.
+4. After a local restore, a utility process selected the NVIDIA GPU over Vulkan: Vulkan ICD env + feature flags.
+5. Video tabs hung after restore in one prototype run with `--disable-audio-output` and
+   `--disable-dev-shm-usage`; neither flag alone reproduced it, and without both 4/4 passed. Not understood;
+   the verify/repair loop covers a hung tab whatever the cause.
+6. YouTube: 1 in 4 images unrestorable (fd in flight in a unix socket queue). Restoring the same image again
+   cannot help, so core retries with a fresh dump, and a failed Chrome move thaws the stopped original
+   (`rollback = thaw`) instead of restoring that image on A.
+7. Chrome defers media loading in background tabs: a video opened and then backgrounded before it loaded
+   stays at readyState 0 forever. Not a seethis problem, but the test setup brings the video tab to the front.
+8. The session's `prepare_restore` wiped the run dir, deleting Chrome's SingletonSocket dir in TMPDIR
+   (`unix: Can't bind ...SingletonSocket: No such file or directory`); session-9d and core-98 fixed it
+   (dirs recreated right before restore).
+9. dconf's mapped file in the run dir: `GSETTINGS_BACKEND=memory`.
+10. Mover: files under a carried dir were hash-staged and changed before B checked them (a cache file);
+    `/proc/self/statm` (Chrome keeps it open) was staged as a regular file; a retry's `.seethis-bak` rename
+    hit the previous attempt's copy. Fixed on beam-chrome, taken into beam-core.
+11. After a rollback by local criu restore, Chrome's crashpad handler had systemd --user as parent, so the
+    next dump refused it ("connected to a process outside the tree"). core-98 now restores into a fresh pid
+    ns and Chrome sessions roll back by thaw.
+12. ibus inotify watch on `~/.config/ibus/bus`, missing on the VM: simple input method in sessions.
+13. `seethis list` showed ~20 "Chrome (your profile)" carry targets that were not the user's browser: Chrome's
+    zygotes rewrite their cmdline into one space-joined string, so `--type=` and `--user-data-dir=` were not
+    seen. Fixed in `_cmdline`.
+15. 04:40, runner a2v to the VM: `criu dump` failed in criu's CUDA plugin
+    (`cuCheckpointProcessGetRestoreThreadId ... CUDA_ERROR_OPERATING_SYSTEM`, then "Unable to detach ... No
+    such process"): the plugin probes every process, and a Chrome renderer that exits during the dump aborts
+    it. Reported to core-98 (suggestion: run criu without plugins for trees with no /dev/nvidia* fds).
+16. Rerun a2v (after the VM was powered off under the first run by another worker's script): the session
+    arrived on the VM, but the per-tab snapshot then hung: video tab answered (t = 250 s, still playing),
+    the form tab's DevTools socket closed on connect (EOF), page/2 refused the connection. Not explained yet;
+    the move was not judged. `cdp.snapshot` now bounds every tab (tries + 10 s socket timeout) and records an
+    "error" instead of blocking the whole runner.
+17. `tests/e2e/chrome_local_cycle.py` is now stale: it runs criu with `nsenter --net` only, but sessions have
+    their own mount ns since session-9d's change, so the dump fails on a host mount (`~/.kinreply ...
+    unsupported id`). The real path is `seethis send`, whose rootops enters the session's mount ns.
+14. The laptop went offline at ~03:58 (idle suspend, probably), so the cross-machine runs used seethis-vm
+    (QEMU/KVM, own kernel, same files). The VM showed stale host files ~03:55-04:12; my VM runs use a copy
+    rsynced into the guest (`E2E_VM_REPO`).
+
+## Limitations
+
+- **Audio**: a session Chrome plays to a null sink unless started with `seethis chrome --audio` (session-9d's
+  in-session PulseAudio). `--audio` is wired but NOT exercised yet: no run has checked sound before or after a move. The carry restarts Chrome on B, so sound follows B's own setup.
+- **No sandbox** for Chrome in a session (CRIU cannot dump nested pid namespaces). Chrome shows the
+  "--no-sandbox" warning bar.
+- **No GPU** for Chrome in a session: software compositing and video decode. Fine for video at 640x360; heavy
+  WebGL pages will be slow.
+- **Established connections** to the outside are closed on restore (`--tcp-close` / `ss -K`); pages reconnect.
+  YouTube's player re-fetches; a WebSocket app sees a reconnect.
+- **YouTube** images are sometimes unrestorable (see 6). The mover retries with a fresh dump; each attempt
+  freezes the browser again for ~1-3 s.
+- **chrome-carry is not a freeze**: JS heap state (in-memory variables, unsaved app state that is not in a form
+  field) is lost; the page reloads. Form fields, scroll, focus+caret, media time and play state are re-applied,
+  but only for a Chrome that has a DevTools port. Without one, only what Chrome's session restore keeps.
+  Tab history is restored by Chrome's session restore; sessionStorage too.
+- **chrome-carry into a session** converts cookies to v10 (fixed key). Anyone who can read the profile can
+  read those cookies, which is also true of `--password-store=basic` in general.
+- **Cross-machine e2e runs are incomplete**: one manual `seethis send` session move and one carry to the VM
+  passed; the runner's a2v/v2a for chrome-session-local and chrome-carry has not completed a clean run (see 15, 16).
+  v2a (VM -> archserver) has not run at all. YouTube has only been moved locally.
+- Not yet run against the laptop (offline). The carry from a headed Chrome on a real GNOME/Wayland display
+  with a GPU is untested; the A side there is the same code path (DevTools + SIGTERM/Browser.close).
