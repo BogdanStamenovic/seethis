@@ -28,6 +28,17 @@ seethis gc [--status]         trim the RAM store of pre-staged libraries (also r
 
 HOST is an IP, hostname, ssh alias or `ssh://host:port`. Scripts and tests: `--pick ID`, `--yes`, `--dry-run`, `--json`; `--no-view` keeps a GUI session from opening a window on HOST.
 
+### Movable launchers (opt-in)
+
+```
+seethis launcher add org.gnome.Calculator   # adds "Calculator (movable)" to the app grid
+seethis launcher add google-chrome          # "Google Chrome (movable)": Chrome in a session
+seethis launcher list
+seethis launcher remove org.gnome.Calculator
+```
+
+APP is a desktop file id or a command on PATH. `add` writes a new `~/.local/share/applications/seethis-APP.desktop` whose Exec starts the app in a session (with a private D-Bus) and opens its window; no existing launcher is changed. It copies only Name, Icon and Categories: not MimeType (it never becomes a file handler) and not DBusActivatable. `remove` deletes only files seethis wrote. Measured (`tests/session/launcher_test.py`, use-computer virtual desktop): `gio launch` of the Calculator entry -> session up 0.71 s, window on screen 1.48-1.98 s; the session is movable, and the same Calculator session moved to seethis-vm with a byte-identical screenshot there (freeze -> running 1.48 s).
+
 ### What can move
 
 | kind | what it is | started how | on the other machine |
@@ -166,6 +177,8 @@ Moving (`send`):
 - **Payload sizes**: a terminal 0.7-1.3 MB, a Tk session 6.5 MB, a game 2.6-10.7 MB, Chrome in a session 91 MB per move. The first move to a machine with different packages also sends the differing libraries once: 2.5 MB for a CLI program, 82.5 MB for the Tk session, 237-251 MB for anything that maps Mesa when Mesa versions differ.
 - Files the program has open for writing are copied at the freeze to the same path (a different existing file there is kept as `NAME.seethis-bak-ID`). Files it does not hold open are not synced.
 - A GUI session's audio is opt-in (`--audio`), gaps 2.5-4.2 s after a move, and has only been measured on one machine.
+- A session has no window manager: the app sits at its own size in the corner of the session display (1280x800 by default, `--geometry`); maximizing the viewer resizes the display, not the app. Closing the viewer window leaves the app running (`seethis sessions`, `seethis stop`).
+- Apps in a session get no portals, no accessibility bus and no D-Bus activation (each would put a host service into the tree); a file chooser falls back to GTK's own, and screen readers do not see session apps.
 - The window that opens on B was tested on a use-computer virtual desktop, not on a real GNOME login; there it may open behind the focused window.
 - Same user id, same CPU architecture, compatible kernels (7.3.4 <-> 7.3.8 worked).
 - **Most of the newest code is untested against a real second machine.** The laptop has been offline since about 03:50 on 2026-12-21; the PID-namespace restore, in-session TCP, the unix-socket VNC, Chrome, games and the following window were measured against seethis-vm only, which shares the host's files and so never exercises library pre-staging. The VM's file share also served stale copies of the code for a while (03:55-04:12); runs drop its page cache first now.

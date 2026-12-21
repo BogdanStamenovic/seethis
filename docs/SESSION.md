@@ -260,3 +260,11 @@ focused window without an activation token).
 17. A move whose B side was killed right after restoring (seethis-vm powered off by another test)
     showed a beam-core bug: `frozen` stays set after B's ok, so a failure to send the final "done"
     rolls back an image whose program is already running on B. Reported to core-98.
+18. Launchers (`seethis launcher`, `tests/session/launcher_test.py`): PASS on the virtual desktop. Moving
+    the launcher's Calculator session (GTK4, `--dbus`) was refused before the freeze: the stock session
+    bus config activates services, and GTK pulled in xdg-document-portal (FUSE via fusermount3, owned by
+    root) and the AT-SPI bus (dbus-broker-launch talking to systemd outside the tree). The in-session
+    bus now runs with its own config (no service dirs, so it activates nothing), and sessions get
+    NO_AT_BRIDGE=1, GTK_A11Y=none, GDK_DEBUG=no-portals, GTK_USE_PORTAL=0. Then the tree is
+    dbus-daemon + Xvnc + gnome-calculator and it moved to seethis-vm with a byte-identical screenshot.
+    The earlier dbus test passed only because it never activated anything (`dbus-send ListNames`).
