@@ -36,6 +36,7 @@ CASES = {
     "a-drop-after-commit": "B",               # A decided and sent commit, drops: ask B, commit
     "b-drop-before-committed": "B",           # B committed, drops before replying: ask B, commit
     "a-drop-before-done": "B",                # everything decided, only "done" lost
+    "a-raise-before-commit": "A",             # not a MoveError: still one JSON result, rollback, one copy on A
     "a-raise-after-commit": "B",              # A fails after B confirmed: still a success, nothing thawed
     "b-raise-in-post-commit": "B",            # B's post_commit hook raises: the program runs, move succeeds
     "a-stall-after-restored,b-short-commit-wait": "B",  # B's wait (5 s) runs out: copy kept stopped,

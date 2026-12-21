@@ -188,6 +188,8 @@ def send_criu(link: Link, t: Target, prov, dry_run: bool = False, host: str = ""
             raise LinkError("SEETHIS_FAULT=a-drop-after-restored: dropped the link before deciding (test)")
         if fault("a-stall-after-restored"):
             time.sleep(8)  # longer than B's shortened wait: B must stop/keep its copy, then take the commit
+        if fault("a-raise-before-commit"):
+            raise RuntimeError("SEETHIS_FAULT=a-raise-before-commit: an unexpected error before deciding (test)")
         say(f"restored on {host} in {(res.get('criu_s') or 0):.2f} s; handing over")
         handover.a_decide(mid, rec)
         phase = "decided"
