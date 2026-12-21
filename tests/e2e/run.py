@@ -318,6 +318,8 @@ def run_one(case, dname):
     ctx = None
     moved = False
     try:
+        if V in (src, dst):   # the guest's virtiofs cache can hold stale sources; drop it first
+            A.sh(f"{REPO}/tests/e2e/vm.sh sync", check=False)
         ctx = case.start(src)
         pre = case.before(src, ctx)
         res = send(src, dst, ctx["pick"], getattr(case, "send_env", ""))

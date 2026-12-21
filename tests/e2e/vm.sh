@@ -78,7 +78,9 @@ prepare() {
   vssh 'sudo -n sysctl -qw kernel.pid_max=4194304
     [ "${VM_PID_OFFSET:-0}" != 0 ] && [ $(cat /proc/sys/kernel/ns_last_pid) -lt ${VM_PID_OFFSET:-0} ] && echo ${VM_PID_OFFSET:-0} | sudo -n tee /proc/sys/kernel/ns_last_pid >/dev/null
     sudo -n mkdir -p /run/seethis && sudo -n chmod 755 /run/seethis
-    grep -q "^Host archserver$" ~/.ssh/config || printf "\n# guest-only (overlay)\nHost archserver\n    HostName 10.0.2.2\n    Port 2200\n    IdentityFile ~/.cache/seethis-vm/id_vm\n    StrictHostKeyChecking no\n    UserKnownHostsFile /dev/null\n    LogLevel ERROR\n" >> ~/.ssh/config
+    # guest-only, in /etc (an overlay of its own): ~/.ssh/config is the host file seen through the /home
+    # overlay, and edits to it there got lost when the host file changed underneath
+    printf "Host archserver\n    HostName 10.0.2.2\n    Port 2200\n    IdentityFile ~/.cache/seethis-vm/id_vm\n    StrictHostKeyChecking no\n    UserKnownHostsFile /dev/null\n    LogLevel ERROR\n" | sudo -n tee /etc/ssh/ssh_config.d/00-seethis-vm.conf >/dev/null
     # NO systemd in the guest, on purpose: the root is the host fs, so a --systemd boot starts the HOST'"'"'s
     # enabled units (hotlined, mail and wake watchers, cron) inside the VM with the host'"'"'s tokens (happened
     # 2026-12-21 03:56). seethis restores under `systemd-run --scope`; a guest-only shim runs the command plainly.
@@ -104,7 +106,13 @@ up)
   vssh true || { echo "vm.sh: guest did not come up"; tail -20 $LOG; exit 1; }
   hide_secrets; host_key; prepare; ssh_config
   echo "seethis-vm up: $(vssh 'echo $(uname -n) kernel $(uname -r), $(nproc) cpus, $(free -m | awk "/Mem/{print \$2}") MB, boot $(cat /proc/sys/kernel/random/boot_id)')" ;;
+sync)
+  # virtiofs caches file contents in the guest: after the host changes a source file, the guest may still
+  # run the old one (seen twice on 2026-12-21). Drop the guest's caches before trusting what it runs.
+  vssh 'sync; echo 3 | sudo -n tee /proc/sys/vm/drop_caches >/dev/null' ;;
 down)
+  # the VM is shared by several workers: only bring it down by hand, never at the end of a script
+  [ "${2:-}" = --force ] || { echo "vm.sh: seethis-vm is shared; 'vm.sh down --force' if you are sure nobody is using it"; exit 1; }
   vssh 'sudo -n poweroff -f' 2>/dev/null; sleep 2; tmux kill-session -t $SESS 2>/dev/null; echo "seethis-vm down" ;;
 ssh) shift; vssh "$@" ;;
 status)
