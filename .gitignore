@@ -4,3 +4,4 @@ __pycache__/
 spike/bin/
 bin/cuda-checkpoint
 .venv/
+bin/pa/

@@ -20,18 +20,21 @@ def udp_state(ip, tries=50):
     raise RuntimeError("no state reply")
 
 def shot(ip):
-    c = V.RFB(ip); fb = c.snapshot(); w = c.w; c.close(); return w, fb
+    c = V.RFB(m["vnc"]); fb = c.snapshot(); w = c.w; c.close(); return w, fb
 
 def masked(w, fb, top=50):  # the counter label ticks; compare everything below it
     return fb[top * w * 4:]
 
 m = S.start(["python3", os.path.join(here, "tkstate.py")], gui=True, name="tkmove", geometry="800x600",
             dbus=os.environ.get("TEST_DBUS") == "1")
+# like Chrome's SingletonSocket: a unix socket bound in a subdirectory of TMPDIR
+S.exec_in(m["id"], ["python3", "-c", "import os,socket,tempfile,time; d=tempfile.mkdtemp(prefix='sock.'); "
+                    "s=socket.socket(socket.AF_UNIX); s.bind(d+'/S'); s.listen(); time.sleep(1e9)"])
 if m["dbus"]:
     S.exec_in(m["id"], ["dbus-send", "--session", "--print-reply", "--dest=org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus.ListNames"])
 ip = m["ns_ip"]; print("started", m["id"], ip, "pid", m["pid"])
 st0 = udp_state(ip); time.sleep(1.5)  # window mapped and focused
-c = V.RFB(ip); c.click(300, 75); time.sleep(0.2); c.type("hello from A 123"); c.close(); time.sleep(0.5)
+c = V.RFB(m["vnc"]); c.click(300, 75); time.sleep(0.2); c.type("hello from A 123"); c.close(); time.sleep(0.5)
 st1 = udp_state(ip); assert st1["text"] == "hello from A 123", st1
 prov = S.SessionProvider()
 t = [x for x in prov.discover() if x.meta["id"] == m["id"]][0]
@@ -64,7 +67,7 @@ print("state A", stA, "\nstate B", stB)
 print("same:", same, "counter advanced:", stB["n"] > stA["n"], f"freeze->state reply {t5 - t0:.3f}s")
 diff = sum(1 for a, b in zip(masked(w, fbA), masked(w2, fbB)) if a != b)
 print(f"screenshot bytes differing below the label: {diff} of {len(masked(w, fbA))}")
-c = V.RFB(ip); c.type(" +B"); c.close(); time.sleep(0.4)
+c = V.RFB(m["vnc"]); c.type(" +B"); c.close(); time.sleep(0.4)
 print("typing after restore:", udp_state(ip)["text"])
 print("sessions:", [(x["id"], x["pid"]) for x in S.all_meta()])
 ok = all(same.values()) and stB["n"] > stA["n"] and diff == 0 and udp_state(ip)["text"].endswith("+B")
