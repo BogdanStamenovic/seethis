@@ -20,8 +20,18 @@ Done and verified:
   watchdog no longer enters a session that has ended.
 
 Open:
-- chrome-carry VM->archserver: the guest's test Xvnc never came up (batches 10, 13). Fix 2bce45d (Xvnc
-  like a session's, waits for it, quotes its log) is pushed and works on archserver, NOT yet run in the VM.
+- **FIRST: chrome-carry VM->archserver fails in the test rig, before seethis runs.** The test's desktop Chrome
+  in the guest never starts (batches 10, 13, 15). Batch 15 (main 60d3fec, with 2bce45d):
+  `chrome A did not open DevTools in 60 s (exited 1); its log: Failed to connect to the bus: ... system_bus_socket:
+  No such file or directory / Missing X server or $DISPLAY / The platform failed to initialize`
+  (/mnt/offload/bg-e2e-logs/batch-1221-0750/job-3.log). The test's Xvnc had bound its abstract socket (no "did
+  not come up"), so the best guess is an Xvnc that binds and then exits in the guest. Unproven: the VM was off.
+  Next step: rerun once. Since this commit the error quotes "Xvnc alive|EXITED n" and Xvnc's log, and start fails
+  if Xvnc is gone 1 s after binding. If Xvnc stays alive, look at DISPLAY reaching Chrome (keyring_up's env).
+  The same Xvnc and Chrome work on archserver (start -> 3 tabs).
+- Hook split (main d0b7854): Chrome's tab check now runs on B after the commit, logging to
+  ~/.local/state/seethis/late/<move>.log; it should cut ~2.1 s of frozen time per Chrome move. The e2e rows wait
+  for that log (`chrome_ctl.py settle`, ce7dd3a). Neither has run through a real move yet.
 - Laptop round: never run, `arch` was offline all night. Commands: "Laptop round" below.
 - `seethis chrome --audio`: wired, never tested across a move.
 - s-f92a9d in ~/.local/state/seethis/chrome: an unlisted profile from 06:43, probably mine, left alone.

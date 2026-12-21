@@ -76,6 +76,8 @@ def start(site):
         time.sleep(0.1)
     else:
         x.poll()
+    time.sleep(1)  # still there a second later? (one that dies after binding passed the wait in batch 15)
+    x.poll()
     if x.returncode is not None or f"@/tmp/.X11-unix/X{disp}" not in open("/proc/net/unix").read():
         tail = open(xlog, errors="replace").read().strip().splitlines()[-4:]
         raise AssertionError(f"Xvnc :{disp} did not come up ({'exited ' + str(x.returncode) if x.returncode is not None else 'no socket in 10 s'}): "
@@ -98,6 +100,11 @@ def start(site):
         bad = [l.split("] ", 1)[-1] for l in lines if any(k in l for k in (":ERROR:", ":FATAL:", "Missing", "cannot", "Failed"))]
         tail = (bad or lines)[-4:]
         alive = ch.poll() is None
+        # batch 15: Xvnc's socket had appeared, yet Chrome said "Missing X server": say whether Xvnc is still
+        # alive and what it logged (an Xvnc that starts and then exits looks up to the wait above)
+        xs = "Xvnc alive" if x.poll() is None else f"Xvnc EXITED {x.returncode}"
+        xl = [l[:160] for l in open(xlog, errors="replace").read().strip().splitlines()[-3:]]
+        tail = [xs + ": " + " / ".join(xl)] + tail
         raise AssertionError(f"chrome A did not open DevTools in 60 s ({'still running' if alive else f'exited {ch.returncode}'});"
                              f" its log: {' / '.join(x[:200] for x in tail) or '(empty)'}")
     first = cdp.pages(P)[0]["id"]
