@@ -289,6 +289,16 @@ def net_down(sid: str, ns: str | None = None, veth: str | None = None) -> None:
     sh("ip", "netns", "del", ns, check=False)
 
 
+def is_helper(pid: int, sid: str) -> bool:
+    """helper_pid is a stored number: if that helper already died, the pid may now be someone else's.
+    Signal it only while its cmdline is still this session's helper (start_helper's argv)."""
+    try:
+        argv = open(f"/proc/{pid}/cmdline", "rb").read().split(b"\0")
+    except OSError:
+        return False
+    return b"_helper" in argv and sid.encode() in argv and argv[argv.index(b"_helper") + 1:][:1] == [sid.encode()]
+
+
 def start_helper(sid: str) -> int:
     p = subprocess.Popen([sys.executable, "-I", HERE, "_helper", sid], stdin=subprocess.DEVNULL,
                          stdout=subprocess.DEVNULL, stderr=open(os.path.join(sess_dir(sid), "helper.log"), "ab"),
@@ -1193,7 +1203,7 @@ def _mark(sid: str, how: str) -> None:
             pass
     elif how == "gone":
         m = read_meta(sid)
-        if m and m.get("helper_pid"):
+        if m and m.get("helper_pid") and is_helper(m["helper_pid"], sid):
             try:
                 os.kill(m["helper_pid"], signal.SIGTERM)
             except OSError:
