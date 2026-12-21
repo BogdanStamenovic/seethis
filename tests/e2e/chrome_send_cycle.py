@@ -181,7 +181,9 @@ def cycle(sid: str) -> dict:
         d = mover.rootop("dump", {"pid": t.root_pid, "img": img, "uid": os.getuid(), "args": list(t.criu_dump_args),
                                   "netns": nsp, "mntns": f"/proc/{t.root_pid}/ns/mnt" if info.fsroot else None,
                                   "pidns": f"/proc/{t.root_pid}/ns/pid" if info.pidns else None,
-                                  "ns_root": proc.ns_pid(t.root_pid) if info.pidns else None}, wd)
+                                  "ns_root": proc.ns_pid(t.root_pid) if info.pidns else None,
+                                  "tree": list(info.pids)}, wd)  # as mover.freeze_and_ship: rootops records pkeys
+        res["pkeys_dump"] = {k: v for k, v in d.items() if "pkey" in k}
         res["dump_s"] = d.get("dump_s")
         if not d.get("ok"):
             res["error"] = "dump: " + str(d.get("error"))[-600:]
