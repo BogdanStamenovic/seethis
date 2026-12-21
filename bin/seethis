@@ -31,11 +31,12 @@ check() {
   if sudo -n true 2>/dev/null; then
     sudo -n criu check >/dev/null 2>&1 && echo "ok   criu check (kernel features)" || { echo "FAIL criu check: run 'sudo criu check' for details"; bad=1; }
   else echo "skip criu check (needs passwordless sudo)"; fi
+  [ -x "$ROOT/.venv/bin/python" ] && PYTHONPATH=$ROOT/src "$ROOT/.venv/bin/python" -m seethis.beam.cli gc --status
   return $bad
 }
 case "${1:-}" in
   park|hibernate|resume|status|forget|--json) exec python3 "$ROOT/src/seethis/hib.py" "$@" ;;
-  send|receive|list|term)
+  send|receive|list|term|gc)
     PY=$ROOT/.venv/bin/python; [ -x "$PY" ] || { echo "seethis: $ROOT/.venv is missing (run: ownbox update seethis)" >&2; exit 1; }
     PYTHONPATH=$ROOT/src exec "$PY" -m seethis.beam.cli "$@" ;;
   check) check ;;

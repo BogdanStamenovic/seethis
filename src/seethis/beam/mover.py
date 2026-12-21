@@ -284,6 +284,8 @@ def serve(link: Link) -> int:
                         problems.append(f"cannot create {d}: {e.strerror}")
                 differ = staging.compare(msg["hashes"])
                 need = [p for p in differ if not staging.cas_has(msg["hashes"][p])]
+                for p in differ:
+                    staging.touch(msg["hashes"][p])
                 plan["differ"] = differ
                 link.send_json({"need": need, "cached": len(differ) - len(need), "problems": problems})
             elif op == "stage":
@@ -302,6 +304,10 @@ def serve(link: Link) -> int:
                 prov = providers.get(t.kind)
                 prov.receive(t.meta, link)
             elif op == "done":
+                try:
+                    staging.gc()
+                except Exception as e:
+                    log(f"store gc: {e}")
                 return 0
             elif op == "bye":
                 return 0

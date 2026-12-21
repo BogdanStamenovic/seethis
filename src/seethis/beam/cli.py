@@ -214,6 +214,22 @@ def cmd_term(a) -> int:
     return 0
 
 
+def cmd_gc(a) -> int:
+    from . import staging
+    if a.status:
+        st = staging.store_status()
+        used, _ = staging.in_use()
+        print(f"pre-stage store /dev/shm/seethis-cas: {st['entries']} files, {st['bytes'] / 1e6:.1f} MB "
+              f"({len(used)} in use by restored trees); {st['overlays']} overlay dirs")
+        return 0
+    r = staging.gc(cap=None if a.max_mb is None else int(a.max_mb * 1024 * 1024), dry_run=a.dry_run)
+    print(json.dumps(r) if a.json else
+          f"store {r['store_bytes_before'] / 1e6:.1f} -> {r['store_bytes_after'] / 1e6:.1f} MB "
+          f"(cap {r['cap_bytes'] / 1e6:.0f} MB, {r['evicted']} evicted, {r['in_use']} in use kept), "
+          f"{r['overlays_removed']} stale overlay dirs removed{' (dry run)' if a.dry_run else ''}")
+    return 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="seethis")
     sub = ap.add_subparsers(dest="verb", required=True)
@@ -236,9 +252,14 @@ def main(argv=None) -> int:
     tm.add_argument("action", nargs="?", help="attach | ls | NAME of a new terminal")
     tm.add_argument("name", nargs="?")
     tm.add_argument("cmd", nargs="*", help="after --: command to run instead of $SHELL")
+    g = sub.add_parser("gc", help="trim the pre-stage store in /dev/shm (LRU, files in use are kept)")
+    g.add_argument("--max-mb", type=float, help="cap (default SEETHIS_CAS_MAX_MB or 1024); 0 = evict all unused")
+    g.add_argument("--status", action="store_true")
+    g.add_argument("--dry-run", action="store_true")
+    g.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
     try:
-        return {"send": cmd_send, "list": cmd_list, "receive": cmd_receive, "term": cmd_term}[a.verb](a)
+        return {"send": cmd_send, "list": cmd_list, "receive": cmd_receive, "term": cmd_term, "gc": cmd_gc}[a.verb](a)
     except KeyboardInterrupt:
         return 130
 
