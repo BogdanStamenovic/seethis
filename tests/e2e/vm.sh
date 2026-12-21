@@ -115,6 +115,29 @@ SH
   chmod +x $HOME/.cache/seethis-vm/bin/virtiofsd
 }
 
+rig_prep() {
+  # Standard prelude for every batch job (manager-27): the guest gets a copy of the job's checkout at
+  # ~/seethis-dev/<branch> with its own .venv, and both sides must speak the same seethis protocol.
+  # Copies the WORKING TREE, not HEAD: archserver runs the working tree, so HEAD could differ from it.
+  # Sizes are small (worktrees 2-5 MB, venvs <= 17 MB; measured 2026-12-21). uv's cache is the host's,
+  # seen through the /home overlay, so the guest install needs no download.
+  local dir=$1 br g a b
+  br=$(git -C "$dir" branch --show-current) || { echo "rig: $dir is not a git checkout"; return 1; }
+  g=/home/bodas/seethis-dev/$br
+  vssh "mkdir -p $g" && rsync -a --delete -e ssh --exclude .venv --exclude .git --exclude __pycache__ --exclude spike/chrome/bin --exclude 'tests/e2e/RESULTS.*' \
+    "$dir/" "seethis-vm:$g/" || { echo "rig: rsync of $dir to the guest failed"; return 1; }
+  vssh "cd $g && { [ -x .venv/bin/python ] || uv venv -q --python 3.14 .venv; } && \
+    { [ ! -f requirements-beam.txt ] || uv pip install -q --python .venv/bin/python -r requirements-beam.txt; }" \
+    || { echo "rig: guest .venv setup failed in $g"; return 1; }
+  local probe='from seethis.beam import version; print(version.mine()["proto"])'
+  a=$(cd "$dir" && PYTHONPATH=src .venv/bin/python -c "$probe" 2>&1 | tail -1)
+  b=$(vssh "cd $g && PYTHONPATH=src .venv/bin/python -c '$probe'" 2>&1 | tail -1)
+  [[ $a =~ ^[0-9]+$ ]] || { echo "rig: no protocol version on archserver in $dir (merge main): $a"; return 1; }
+  [ "$a" = "$b" ] || { echo "rig: protocol differs: archserver $a, guest $b"; return 1; }
+  echo "rig: ok, $br copied to the guest, protocol $a on both"
+  export E2E_B=seethis-vm E2E_B_DIR=$g E2E_VM_REPO=$g
+}
+
 case ${1:-status} in
 up)
   if ! tmux has-session -t $SESS 2>/dev/null; then
@@ -141,13 +164,22 @@ batch)
   # the job list is read up front: anything in a job or in `vm.sh sync` that uses ssh would otherwise read
   # the remaining lines from stdin (only the first job ran, twice, 04:44 and 04:59)
   mapfile -t JOBS < <(grep -v '^\s*#' "$F" | grep '::')
+  SUM=()
   for n in "${!JOBS[@]}"; do
     line=${JOBS[$n]}; n=$((n+1)); dir=${line%%::*}; cmd=${line#*::}; dir=$(echo $dir)
     [ -n "${SKIP_JOBS:-}" ] && [[ ",$SKIP_JOBS," == *",$n,"* ]] && { echo "[batch $n] skipped"; continue; }
-    "$0" sync < /dev/null; echo "[batch $n] $(date +%H:%M:%S) in $dir: $cmd"
-    ( builtin cd -- "$dir" && timeout 2400 bash -c "$cmd" ) < /dev/null > $L/job-$n.log 2>&1
-    echo "[batch $n] exit $? at $(date +%H:%M:%S); log $L/job-$n.log"
-  done ;;
+    "$0" sync < /dev/null
+    echo "[batch $n] $(date +%H:%M:%S) in $dir: $cmd"
+    unset E2E_B E2E_B_DIR E2E_VM_REPO
+    rig_prep "$dir" < /dev/null > $L/rig-$n.log 2>&1; rig=$(tail -1 $L/rig-$n.log)
+    if [[ $rig != "rig: ok"* ]]; then
+      cp $L/rig-$n.log $L/job-$n.log; echo "[batch $n] RIG FAILURE: $rig"; SUM+=("job $n RIG   $rig"); continue
+    fi
+    ( builtin cd -- "$dir" && echo "$rig" && timeout 2400 bash -c "$cmd" ) < /dev/null > $L/job-$n.log 2>&1
+    rc=$?; echo "[batch $n] exit $rc at $(date +%H:%M:%S); log $L/job-$n.log"
+    SUM+=("job $n $([ $rc = 0 ] && echo PASS || echo FAIL)  exit $rc  $dir")
+  done
+  echo "== batch summary (RIG = the test rig failed, not the code under test)"; printf '%s\n' "${SUM[@]}" ;;
 sync)
   # virtiofs caches file contents in the guest: after the host changes a source file, the guest may still
   # run the old one (seen twice on 2026-12-21). Drop the guest's caches before trusting what it runs.
