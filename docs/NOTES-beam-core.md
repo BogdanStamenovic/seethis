@@ -174,23 +174,3 @@ Earlier VM run (7/7, before the pid ns change) had the same shape: 0.18-0.48 s.
     deleted from archserver's iptables: only rules whose connection no longer existed in the host
     netns; backup in /tmp/claude-1000/bc-iptables-backup-0554.txt.
     tests/beam/pidns_ids.py (local, no VM): ttyjob, daemon (two hops), refuse, unlock: 4/4.
-27. Memory protection keys (root cause found by chrome-a0 with gdb + strace: restored Chrome renderers
-    died with SIGTRAP). CRIU restores each thread's PKRU register but not the per-mm pkey
-    allocation. Checked 2026-12-21: 4.3.1 and upstream master both lack pkey_alloc; there is no
-    issue or PR. So after a restore, pkey_mprotect(..., key) returns EINVAL, and V8 CHECKs it. This
-    hits anything with V8 (Chrome, Node, Electron, VS Code) on a CPU with PKU (this Ryzen 5600, most
-    recent laptops).
-    Fix in rootops:
-    - after the dump, with the tree still stopped, ptrace injects pkey_alloc until ENOSPC into
-      each process's main thread, then pkey_free of what it got. Whatever was never handed out is
-      the allocated set, recorded in img/pkeys.json;
-    - restore always leaves the tree stopped when keys are recorded, injects pkey_alloc until
-      exactly that set is owned (freeing extra keys), and only then resumes a live restore;
-    - if a key cannot be given back, B fails the restore and A thaws its original.
-    The injection saves and restores the registers exactly, runs the `syscall` instruction found
-    in the vdso, and leaves a stopped task stopped.
-    Measured with a V8-shaped test program (alloc 1 key, pkey_mprotect every 0.2-0.3 s): plain criu
-    dump+restore = EINVAL on every call; the fixed path = 0 EINVAL over two moves via the ssh shim.
-    tests/beam/pidns_ids.py pkeys: 1 key recorded, 1 restored, 0 EINVAL.
-    inspect warns when smaps shows a key in use. That is informational only: V8 allocates its key
-    without using it at first, and the dump finds that key anyway.
