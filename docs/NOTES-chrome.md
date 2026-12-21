@@ -15,19 +15,13 @@ Done and verified:
   Fallbacks: `SEETHIS_CHROME_JIT=nopku` (20/20 too) and `=jitless`.
 - Session move across machines (VM rig): archserver->VM PASS in every batch; VM->archserver 3/3 after
   core's late-file fix (batch 12).
-- chrome-carry archserver->VM PASS (batches 3, 10).
+- chrome-carry both ways on the VM rig: archserver->VM PASS (batches 3, 10); VM->archserver PASS in batch 17
+  (login, video 5.62->6.82->9.04 s, form, page/2) once the test's own Xvnc started as a session's does
+  (c53d433). Before that, it segfaulted in the guest (signal 11, batches 10-16), a test-rig bug, not seethis.
 - Post-move check and watchdog: verify, then a YouTube player repair (reload + seek) if needed; the
   watchdog no longer enters a session that has ended.
 
 Open:
-- **FIRST: chrome-carry VM->archserver fails in the test rig, before seethis runs.** The test's desktop Chrome
-  in the guest never starts (batches 10, 13, 15, 16). Batch 16 found the cause: the TEST's own Xvnc segfaults at
-  start in the guest: `Xvnc :473 did not come up (exited -6): Fatal server error: Caught signal 11
-  (Segmentation fault). Server aborting` (/mnt/offload/bg-e2e-logs/batch-1221-0759/job-1.log). A session's Xvnc
-  in the same guest runs fine (every GUI session row passes). Fix pushed, NOT yet run in the VM: the test's Xvnc
-  now gets session.py's start_x flags and the session's software-GL environment (SOFT_GL_ENV: Mesa llvmpipe;
-  the best guess is GL loading on the guest's virtual GPU). If it still crashes, the error now carries Xvnc's
-  backtrace lines (the crashing module). Works on archserver (start -> 3 tabs).
 - Hook split (main d0b7854): Chrome's tab check now runs on B after the commit, logging to
   ~/.local/state/seethis/late/<move>.log; it should cut ~2.1 s of frozen time per Chrome move. The e2e rows wait
   for that log (`chrome_ctl.py settle`, ce7dd3a). Neither has run through a real move yet.
@@ -245,5 +239,5 @@ moving a key holder from archserver to a box without PKU must then fail at resto
 - **Cross-machine, tested on the VM rig only** (games-a7's batches 3-12): session move archserver->VM PASS
   in every batch; VM->archserver 3/3 after core's late-file fix (batch 12; batch 10 failed on a model file
   Chrome opened after the move was planned). chrome-carry archserver->VM PASS; VM->archserver not yet (the
-  guest's test Chrome exits before DevTools comes up, cause pending). Not run against the laptop: it was
+  test's own Xvnc segfaulted in the guest; fixed in c53d433, PASS in batch 17). Not run against the laptop: it was
   offline all night. A carry from a headed Chrome on a real GNOME/Wayland display with a GPU is untested.
