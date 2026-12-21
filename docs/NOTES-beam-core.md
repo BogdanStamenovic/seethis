@@ -194,3 +194,16 @@ Earlier VM run (7/7, before the pid ns change) had the same shape: 0.18-0.48 s.
     tests/beam/pidns_ids.py pkeys: 1 key recorded, 1 restored, 0 EINVAL.
     inspect warns when smaps shows a key in use. That is informational only: V8 allocates its key
     without using it at first, and the dump finds that key anyway.
+
+## 28. After the commit, and what a failed rollback leaves (2026-12-21, batches 5-9)
+
+- Batch 5 "send failed" on Chrome sessions: the moves had worked. Two real gaps were behind it:
+  - an exception on A after B's commit ack sent B an abort and reported failure;
+  - cmd_send caught only three exception types, so any other one printed no JSON.
+  Now nothing after the commit can fail a move: it becomes a warning, and A's copy is still retired. --json stdout is one object (fd 1 is pointed at stderr during the move). (477c26e, bf296a8)
+- KeyError 'unlock' after every committed TCP move (batch 7). send_criu hand-built its own record, which lacked keys rec_for() had gained, so A's cleanup stopped half-way and left session plumbing behind. The record now comes from rec_for(). Kill, unlock and post_send each run independently. Lesson: no test committed a TCP move; all the TCP cases rolled back. (38e074d; handover tcp* cases, 19/19 cross-machine in batch 9)
+- gc sweeps session plumbing. Liveness means a process in the netns, never meta.pid: after a local rollback the pid is stale, and 80c4a3 was a live Chrome. (0b778d9)
+- A session's rollback-by-restore lost the program. A killed the tree, then ran criu in the host mount ns, without the /tmp bind ("bad mode 041777"). Fix: providers answer restore_mounts. (825e73f)
+- A failed rollback deleted the image, the only copy left. Now the image is kept, plus seethis restore-kept. (fb2afea)
+- "Unable to detach from PID": two handover.py runs at once (a VM batch and my unshimmed run) shared one work dir and kill pattern. A harness collision, not a seethis bug; the work dir is now per run.
+- Mistake of mine: I ran handover.py without the shim and hit seethis-vm during games-a7's batch. Rule: the VM only through games-a7's runner; shim runs set E2E_B=fakehost.
