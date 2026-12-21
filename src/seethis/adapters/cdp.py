@@ -244,12 +244,13 @@ APPLY_JS = r"""
     if (m.paused) el.pause(); else { try { await el.play(); } catch (e) { out.play_error = String(e); } }
     out.media++;
   }
-  window.scrollTo(st.scroll[0], st.scroll[1]); out.scroll = true;
   if (st.focus) {
     const el = document.querySelector(st.focus.sel);
-    if (el) { el.focus(); out.focus = true;
+    if (el) { el.focus({preventScroll: true}); out.focus = true;
       if ('start' in st.focus) try { el.setSelectionRange(st.focus.start, st.focus.end); } catch (e) {} }
   }
+  // scroll last: focus and caret placement may scroll the page
+  window.scrollTo(st.scroll[0], st.scroll[1]); out.scroll = [scrollX, scrollY];
   return out;
 })
 """

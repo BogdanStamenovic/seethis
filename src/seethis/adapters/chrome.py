@@ -84,7 +84,7 @@ def session_env(profile: str) -> dict:
             "GSETTINGS_BACKEND": "memory",
             # the ibus input-method client puts an inotify watch on ~/.config/ibus/bus; that path need not
             # exist on B and criu cannot restore a watch on a missing path. The simple IM has no watch.
-            "GTK_IM_MODULE": "gtk-im-context-simple", "XMODIFIERS": "@im=none", "QT_IM_MODULE": "simple"}
+            "GTK_IM_MODULE": "gtk-im-context-simple", "XMODIFIERS": "@im=none", "QT_IM_MODULE": "compose"}
 
 
 def start_session(urls: list[str], name: str | None = None, extra: list[str] | None = None) -> dict:
@@ -229,9 +229,17 @@ def session_verify(meta: dict, pid: int) -> dict:
 
 def _cmdline(pid: int) -> list[str]:
     try:
-        return open(f"/proc/{pid}/cmdline", "rb").read().decode(errors="replace").split("\0")[:-1]
+        raw = open(f"/proc/{pid}/cmdline", "rb").read().decode(errors="replace")
     except OSError:
         return []
+    argv = raw.split("\0")
+    if argv and argv[-1] == "":
+        argv.pop()
+    # Chrome's zygotes and helpers rewrite their title into ONE space-joined string (no NULs): split it,
+    # or "--type=zygote" and "--user-data-dir=" hide inside argv[0]
+    if len(argv) == 1 and " --" in argv[0]:
+        argv = argv[0].split(" ")
+    return argv
 
 
 def _flag(argv: list[str], name: str) -> str | None:
@@ -260,6 +268,10 @@ def find_browsers() -> list[dict]:
         argv = _cmdline(pid)
         if any(a.startswith("--type=") for a in argv):
             continue
+        if _automation(pid, argv):
+            continue  # a test runner's browser (Playwright, puppeteer, ...): it belongs to that runner
+        if "/.local/state/seethis/chrome/s-" in (_flag(argv, "--user-data-dir") or ""):
+            continue  # Chrome inside a seethis session: the session provider moves it whole
         env = {}
         try:
             for kv in open(f"/proc/{pid}/environ", "rb").read().split(b"\0"):
@@ -281,6 +293,39 @@ def find_browsers() -> list[dict]:
                     "port": int(port) if port else None, "env": env,
                     "store": _flag(argv, "--password-store") or "auto"})
     return out
+
+
+AUTOMATION_FLAGS = ("--headless", "--remote-debugging-pipe", "--enable-automation", "--test-type")
+AUTOMATION_DIRS = ("playwright_", "puppeteer_dev_", ".org.chromium.Chromium.", "chromedriver")
+RUNNERS = ("node", "npm", "npx", "pytest", "playwright", "chromedriver", "jest", "vitest")
+
+
+def _automation(pid: int, argv: list[str]) -> bool:
+    if any(a.split("=")[0] in AUTOMATION_FLAGS for a in argv):
+        return True
+    udd = _flag(argv, "--user-data-dir") or ""
+    if any(x in udd for x in AUTOMATION_DIRS):
+        return True
+    p = pid
+    for _ in range(8):  # ancestors: a browser started by a node/python test runner is not the user's
+        try:
+            p = int(open(f"/proc/{p}/stat").read().rsplit(")", 1)[1].split()[1])
+            if p <= 1:
+                return False
+            comm = open(f"/proc/{p}/comm").read().strip()
+        except (OSError, ValueError):
+            return False
+        if comm in RUNNERS or comm.startswith(("node", "pytest")):
+            return True
+    return False
+
+
+def real_profile(udd: str) -> bool:
+    """The user's everyday browser profile (as opposed to a test or seethis profile)."""
+    home = os.path.expanduser("~")
+    real = [os.path.join(home, ".config", d) for d in ("google-chrome", "google-chrome-beta", "google-chrome-unstable",
+                                                       "chromium")]
+    return any(os.path.abspath(udd) == r or os.path.abspath(udd).startswith(r + "/") for r in real)
 
 
 def _tree(pid: int) -> list[int]:
@@ -398,17 +443,25 @@ class ChromeCarryProvider:
                     pass
             how = (f"{ntabs} tabs, DevTools :{b['port']}: tabs, forms, scroll and video time carried"
                    if b["port"] else "no DevTools port: tabs and cookies carried, form contents and video time are not")
+            real = real_profile(b["udd"])
             out.append(Target(
                 kind="chrome-carry", id=f"chrome-carry:{b['pid']}",
-                title=f"Chrome ({os.path.basename(b['udd'])})", detail=f"{b['udd']} | {how}",
+                title=f"Chrome ({'your profile' if real else os.path.basename(b['udd'])})",
+                detail=f"{b['udd']} | {how}" + (" | closes your browser here; pick it by id" if real else ""),
                 movable=True, root_pid=b["pid"],
                 meta={"pids": pids, "udd": b["udd"], "port": b["port"], "argv": b["argv"], "store": b["store"],
-                      "env": b["env"], "exe": b["exe"]}))
+                      "env": b["env"], "exe": b["exe"], "real_profile": real}))
         return out
 
     # A
     def send(self, t, channel) -> None:
         m = t.meta
+        # The user's real browser is only carried when it was chosen on purpose: picked in the interactive
+        # picker, or named by its exact id (--pick chrome-carry:PID). Never through a search QUERY.
+        if m.get("real_profile") and os.environ.get("SEETHIS_PICKED") not in ("interactive", "id") \
+                and os.environ.get("SEETHIS_CARRY_REAL") != "1":
+            raise RuntimeError(f"{t.id} is your everyday Chrome profile ({m['udd']}); pick it in the picker or with "
+                               f"--pick {t.id} to carry it")
         stats: dict = {}
         t0 = time.time()
         state = None
@@ -436,7 +489,8 @@ class ChromeCarryProvider:
                                "secret": base64.b64encode(secret).decode() if secret else None,
                                "argv": m["argv"], "stats": stats})
             t3 = time.time()
-            stats["wire_bytes"] = channel.send_dir(staged)
+            sd = channel.send_dir([(staged, ".")])  # core's Link: entries in, stats dict out
+            stats["wire_bytes"] = sd["wire"] if isinstance(sd, dict) else sd
             stats["send_s"] = round(time.time() - t3, 3)
             reply = channel.recv_json()
         except Exception:

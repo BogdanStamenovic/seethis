@@ -51,3 +51,41 @@ class ChromeSession:
 
 
 CASES = [ChromeSession("chrome-session", YT), ChromeSession("chrome-session-local", "")]
+
+
+class ChromeCarry:
+    """chrome-carry: a NORMAL Chrome (sandbox on, own display, TEST keyring with v11 cookies) is captured over
+    DevTools, closed gracefully, its pruned profile carried with the cookie key, and restarted on the destination
+    (its desktop if it has one, else a movable session) with --restore-last-session; page state re-applied.
+    Verdict: tests/e2e/chrome_carry_check.py (server-side login from B, fields, focus, scroll, history, media)."""
+    name = "chrome-carry"
+
+    def start(self, h):
+        h.sh(f"python3 {h.repo}/tests/e2e/chrome_carry_ctl.py clean", check=False)
+        out = h.sh(f"cd {h.repo} && python3 tests/e2e/chrome_carry_ctl.py start {SITE}", timeout=180).stdout
+        ctx = json.loads(out.strip().splitlines()[-1])
+        return ctx
+
+    def before(self, h, ctx):
+        return ctx["state"]
+
+    def after(self, h, ctx, pre):
+        import time
+        snap = lambda: json.loads(h.sh(f"cd {h.repo} && python3 tests/e2e/chrome_carry_ctl.py snap", timeout=240).stdout)
+        b = snap(); time.sleep(2); c = snap()
+        sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        import chrome_carry_check
+        v = chrome_carry_check.main(pre, b, c)
+        parts = [f"login:{v['server_login']}", f"on B: {(v.get('found') or {}).get('kind')}"]
+        for url, t in v["tabs"].items():
+            bad = [k for k, x in t.items() if x is False]
+            med = ";".join(f"{m['before']}->{m['after']}->{m['later']}" for m in t.get("media", []))
+            parts.append(f"{url.split('/', 3)[-1][:12]}:{'ok' if not bad and not t.get('missing') else 'FAIL ' + ','.join(bad)}"
+                         + (f" {med}" if med else ""))
+        return v["pass"], " | ".join(parts)
+
+    def stop(self, h, ctx):
+        h.sh(f"cd {h.repo} && python3 tests/e2e/chrome_carry_ctl.py clean", check=False)
+
+
+CASES.append(ChromeCarry())
