@@ -1,0 +1,4 @@
+# Batch 9: core-98's handover (beam-core bf296a8+) and chrome-session-local on main with bf296a8 (+ the 'unlock' fix when in)
+/home/bodas/data/seethis-wt/core :: .venv/bin/python tests/beam/handover.py > /tmp/claude-1000/bc-batch9.txt 2>&1
+/home/bodas/data/seethis-wt/games :: python3 tests/e2e/run.py --cases chrome-session-local --dirs a2v,v2a --no-write
+/home/bodas/data/seethis-wt/session :: python3 tests/session/send_roundtrip.py seethis-vm /home/bodas/data/seethis-wt/session archserver
