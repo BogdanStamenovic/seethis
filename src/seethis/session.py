@@ -732,6 +732,8 @@ load-module module-switch-on-connect
     def handle(self, req: dict) -> dict:
         op = req.get("op")
         if op == "status":
+            # pids as the supervisor sees them: after a restore they are pid-namespace pids, not this
+            # machine's. Only start() reads this, before any restore; anything else goes through host_pid().
             return {"pid": os.getpid(), "main": self.main_pid, "procs": self.procs,
                     "exit": self.exit_code, "id": self.meta["id"]}
         if op == "log":
