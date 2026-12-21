@@ -120,6 +120,14 @@ def cmd_send(a) -> int:
         ans = input(f"move {t.id} ({t.title[:60]}) to {a.host}? [Y/n] ").strip().lower()
         if ans not in ("", "y", "yes"):
             return 3
+        picked = True  # a person confirmed this exact target
+    # How the target was chosen, for providers that move something only when chosen on purpose
+    # (chrome-carry refuses the everyday browser profile unless "id" or "interactive"): an exact --pick ID,
+    # the fzf picker or the [Y/n] prompt; "index" for --pick N, "query" for a QUERY auto-pick.
+    if a.pick:
+        os.environ["SEETHIS_PICKED"] = "id" if a.pick == t.id else "index"
+    else:
+        os.environ["SEETHIS_PICKED"] = "interactive" if picked else "query"
     prov = providers.get(t.kind)
     if a.no_view:
         os.environ["SEETHIS_NO_VIEW"] = "1"  # read by the session provider's pre_dump, carried to B in meta
@@ -136,7 +144,7 @@ def cmd_send(a) -> int:
         out["link"] = r.link.kind
         try:
             if getattr(prov, "criu", True):
-                out.update(send_criu(r.link, t, prov, dry_run=a.dry_run))
+                out.update(send_criu(r.link, t, prov, dry_run=a.dry_run, host=a.host))
             else:
                 if a.dry_run:
                     out["dry_run"] = "carry provider: nothing sent"
@@ -180,14 +188,39 @@ def cmd_send(a) -> int:
 
 
 def cmd_receive(a) -> int:
-    from .mover import serve
+    from .mover import b_resolve_cli, serve
     from .remote import serve_stdio
+    if a.resolve:
+        return b_resolve_cli(a.resolve, a.decision)
     if a.ports:
         os.environ["SEETHIS_BEAM_PORTS"] = a.ports
     if a.fault:
         os.environ["SEETHIS_FAULT"] = a.fault
     link, _hello = serve_stdio()
     return serve(link)
+
+
+def cmd_resolve(a) -> int:
+    """Finish a move whose link died while ownership was undecided (A's copy is frozen)."""
+    from . import handover
+    rec = handover.read(f"out-{a.id}")
+    if not rec:
+        log(f"no record of move {a.id} here ({handover.STATE}/out-{a.id}.json)")
+        return 2
+    host = a.host or rec.get("host")
+    b = handover.ask_b(host, a.id, rec["decision"])
+    r = handover.a_apply(rec, b)
+    if r["owner"] == "B":
+        from .target import Target
+        t = Target.from_json(rec["target"])
+        hook = getattr(providers.get(t.kind), "post_send", None)
+        if hook:
+            try:
+                hook(t)
+            except Exception as e:
+                log(f"post_send hook failed: {e}")
+    print(json.dumps({"id": a.id, "decision": rec["decision"], "b": b, **r}) if a.json else f"{a.id}: {r['how']}")
+    return 0 if r["owner"] in ("A", "B") else 1
 
 
 def cmd_term(a) -> int:
@@ -251,6 +284,12 @@ def main(argv=None) -> int:
     r.add_argument("--stdio", action="store_true")
     r.add_argument("--ports")
     r.add_argument("--fault", help=argparse.SUPPRESS)  # tests: make B fail on purpose
+    r.add_argument("--resolve", metavar="MID", help=argparse.SUPPRESS)  # A asks after a lost link
+    r.add_argument("--decision", choices=["commit", "abort"], default="abort", help=argparse.SUPPRESS)
+    rs = sub.add_parser("resolve", help="finish a move whose link died mid-handover (asks B, then thaws or retires the copy here)")
+    rs.add_argument("host", nargs="?", help="B (default: from the record)")
+    rs.add_argument("id", help="move id (printed when the move failed)")
+    rs.add_argument("--json", action="store_true")
     tm = sub.add_parser("term", help="start a shell that can be moved, or attach to one")
     tm.add_argument("action", nargs="?", help="attach | ls | NAME of a new terminal")
     tm.add_argument("name", nargs="?")
@@ -262,7 +301,7 @@ def main(argv=None) -> int:
     g.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
     try:
-        return {"send": cmd_send, "list": cmd_list, "receive": cmd_receive, "term": cmd_term, "gc": cmd_gc}[a.verb](a)
+        return {"send": cmd_send, "list": cmd_list, "receive": cmd_receive, "resolve": cmd_resolve, "term": cmd_term, "gc": cmd_gc}[a.verb](a)
     except KeyboardInterrupt:
         return 130
 

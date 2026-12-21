@@ -17,10 +17,11 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 import uuid
 
-from . import proc, providers, staging
+from . import handover, proc, providers, staging
 from .target import Target
 from .wire import Link, LinkError
 
@@ -36,6 +37,11 @@ class MoveError(Exception):
 
 def log(msg: str) -> None:
     print(f"seethis: {msg}", file=sys.stderr, flush=True)
+
+
+def fault(name: str) -> bool:
+    """Test fault injection: SEETHIS_FAULT is a comma list (e.g. a-drop-after-commit,resolve-unreachable)."""
+    return name in os.environ.get("SEETHIS_FAULT", "").split(",")
 
 
 def workdir(prefix: str, mid: str) -> str:
@@ -72,13 +78,14 @@ def tids(pids: list[int]) -> list[int]:
 
 # ====================================================================== A side
 
-def send_criu(link: Link, t: Target, prov, dry_run: bool = False) -> dict:
+def send_criu(link: Link, t: Target, prov, dry_run: bool = False, host: str = "") -> dict:
     mid = uuid.uuid4().hex[:8]
     st: dict = {"id": mid, "kind": t.kind}
     if t.root_pid is None:
         raise MoveError(f"{t.id}: no root pid")
     prov.pre_dump(t)
     frozen = False
+    phase = "pre"
     wd = workdir("out", mid)
     info = None
     try:
@@ -121,6 +128,8 @@ def send_criu(link: Link, t: Target, prov, dry_run: bool = False) -> dict:
         # Up to ATTEMPTS freezes: a restore can fail on something transient in the image itself (an fd in
         # flight in a unix socket queue at the instant of the dump, seen with Chrome), so the retry thaws
         # A's still-intact tree and dumps afresh; restoring the same image again would fail the same way.
+        # Ownership follows handover.py: phase "pre" (B cannot have it) -> "ambiguous" (the image's end
+        # frame left A) -> "restored" (B runs it, A undecided) -> "decided" (commit on disk) -> "b-owns".
         attempts = int(os.environ.get("SEETHIS_ATTEMPTS", "3"))
         st["attempts"] = []
         for attempt in range(1, attempts + 1):
@@ -134,44 +143,86 @@ def send_criu(link: Link, t: Target, prov, dry_run: bool = False) -> dict:
             img = os.path.join(wd, "img")
             shutil.rmtree(img, ignore_errors=True)
             frozen = True
+            phase = "pre"
+            link.end_attempted = False
             try:
                 res = freeze_and_ship(link, t, info, carry, img, wd, st)
                 st["attempts"].append({"ok": True})
                 break
             except MoveError as e:
+                # B answered: its restore failed and it holds no copy (definite), or the dump failed here
                 st["attempts"].append({"ok": False, "error": str(e)[:500]})
                 retryable = getattr(e, "retryable", False) and attempt < attempts
                 log(f"attempt {attempt} failed after the freeze: {str(e)[:300]}")
                 rb = rollback(t, info, img, wd)
                 st["rollback"] = rb
                 frozen = False
+                if rb.get("ok") and rb.get("pid") and rb["pid"] != t.root_pid:
+                    # restored locally (in a fresh pid ns): same program, new host pids. The retry must
+                    # follow it, or it dumps the dead original (seen: tcp-rollback with rollback=restore)
+                    t.root_pid = rb["pid"]
+                    t.meta.pop("pids", None)
                 log(f"rollback: {'ok, running again here (' + rb.get('how', '') + ')' if rb.get('ok') else 'FAILED: ' + str(rb.get('error'))}")
                 if not (retryable and rb.get("ok")):
                     raise
                 log(f"retrying with a fresh dump ({attempt + 1}/{attempts})")
         st["remote"] = res
-        # B runs it: retire A's stopped copy
-        for p in reversed(info.pids):
-            try:
-                os.kill(p, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        if info.tcp:
-            rootop("unlock", {"pid": t.root_pid}, wd)
-        hook = getattr(prov, "post_send", None)
-        if hook:
-            try:
-                hook(t)
-            except Exception as e:
-                log(f"{t.kind} post_send hook failed (the move itself succeeded): {e}")
-        link.send_json({"op": "done"})
+        phase = "restored"
+        rec = {"id": mid, "host": host, "pids": list(info.pids), "root": t.root_pid, "tcp": bool(info.tcp),
+               "target": t.to_json()}
+        if fault("a-drop-after-restored"):
+            link.close()
+            raise LinkError("SEETHIS_FAULT=a-drop-after-restored: dropped the link before deciding (test)")
+        if fault("a-stall-after-restored"):
+            time.sleep(8)  # longer than B's shortened wait: B must stop/keep its copy, then take the commit
+        handover.a_decide(mid, rec)
+        phase = "decided"
+        link.send_json({"op": "commit"})
+        if fault("a-drop-after-commit"):
+            link.close()
+            raise LinkError("SEETHIS_FAULT=a-drop-after-commit: dropped the link after sending commit (test)")
+        ack = link.recv_json()
+        if ack.get("state") != "committed":
+            raise LinkError(f"B did not confirm the commit: {ack}")
+        st["freeze_to_running_s"] = round(time.time() - st.pop("freeze_t0"), 3)
+        phase, frozen = "b-owns", False
+        finish_on_a(t, prov, rec, wd)
+        try:
+            if fault("a-drop-before-done"):
+                link.close()
+                raise LinkError("SEETHIS_FAULT=a-drop-before-done (test)")
+            link.send_json({"op": "done"})
+        except (LinkError, OSError) as e:
+            log(f"B runs it; only the closing 'done' did not arrive ({e}), harmless")
         return st
     except BaseException as e:
-        if frozen:
+        if frozen and phase in ("ambiguous", "restored", "decided") or (frozen and getattr(link, "end_attempted", False)):
+            # B may hold a copy, running or (once it sees the dead link) stopped. Never guess: ask it.
+            decision = "commit" if phase == "decided" else "abort"
+            if decision == "abort":
+                handover.a_record(mid, rec_for(mid, host, t, info), "abort")
+            log(f"link lost {'after deciding commit' if decision == 'commit' else 'before a decision'} "
+                f"({str(e)[:200]}); asking {host} over a new ssh to {decision}")
+            b = handover.ask_b(host, mid, decision)
+            r = handover.a_apply(handover.read(f"out-{mid}") or rec_for(mid, host, t, info) | {"decision": decision}, b)
+            st["handover"] = {"phase": phase, "decision": decision, "b": b, **r}
+            log(f"handover: {r['how']}")
+            frozen = False
+            if r["owner"] == "B":
+                finish_on_a(t, prov, None, wd, kill=False)
+                st["remote"] = st.get("remote") or {"host": host, "resolved": True}
+                st["note"] = "link lost after the commit; resolved over a new ssh"
+                return st
+            if r["owner"] == "A":
+                st["rollback"] = {"ok": True, "how": r["how"] + " (after asking B)"}
+            else:
+                st["rollback"] = {"ok": False, "how": "none", "error": r["how"]}
+                e = MoveError(f"UNRESOLVED: {e}; {r['how']}")
+        elif frozen:
             log(f"move failed after the freeze ({str(e)[:300]}); putting it back here")
             rb = rollback(t, info, os.path.join(wd, "img"), wd)
             st["rollback"] = rb
-            log(f"rollback: {'ok, running again here' if rb.get('ok') else 'FAILED: ' + str(rb.get('error'))}")
+            log(f"rollback: {'ok, running again here (' + rb.get('how', '') + ')' if rb.get('ok') else 'FAILED: ' + str(rb.get('error'))}")
         try:
             link.send_error(f"A aborted: {e}")
         except Exception:
@@ -180,11 +231,44 @@ def send_criu(link: Link, t: Target, prov, dry_run: bool = False) -> dict:
             prov.abort(t)
         except Exception as ae:
             log(f"{t.kind} abort hook failed: {ae}")
+        if not isinstance(e, MoveError):
+            e = MoveError(str(e)) if isinstance(e, (LinkError, OSError)) else e
         if isinstance(e, MoveError):
             e.stats = st  # type: ignore[attr-defined]
-        raise
+        raise e
     finally:
         shutil.rmtree(wd, ignore_errors=True)
+
+
+def rec_for(mid: str, host: str, t: Target, info) -> dict:
+    return {"id": mid, "host": host, "pids": list(info.pids) if info else [], "root": t.root_pid,
+            "tcp": bool(info and info.tcp), "target": t.to_json()}
+
+
+def finish_on_a(t: Target, prov, rec: dict | None, wd: str, kill: bool = True) -> None:
+    """B owns the program: retire A's stopped copy (unless a_apply already did), run post_send."""
+    if kill and rec:
+        for p in reversed(rec["pids"]):
+            try:
+                os.kill(p, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        if rec["tcp"]:
+            rootop_unlock(rec["root"])
+    hook = getattr(prov, "post_send", None)
+    if hook:
+        try:
+            hook(t)
+        except Exception as e:
+            log(f"{t.kind} post_send hook failed (the move itself succeeded): {e}")
+
+
+def rootop_unlock(root_pid: int) -> None:
+    d = workdir("unlock", uuid.uuid4().hex[:8])
+    try:
+        rootop("unlock", {"pid": root_pid}, d)
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
 
 
 def carry_entries(t: Target, info, carry: list[str]) -> list[tuple[str, str]]:
@@ -211,9 +295,10 @@ def freeze_and_ship(link: Link, t: Target, info, carry: list[str], img: str, wd:
         e = MoveError(d["error"])
         e.retryable = True  # type: ignore[attr-defined]  # e.g. a connection in flight; the tree was resumed
         raise e
+    open(os.path.join(img, ".seethis-dump-ok"), "w").close()  # rollback restores only from a finished dump
     t2 = time.time()
     link.send_json({"op": "image", "target": t.to_json()})
-    if os.environ.get("SEETHIS_FAULT") == "transfer":
+    if fault("transfer"):
         link.send(b"D", b"\x00" * 1000)
         link.flush()
         link.close()
@@ -221,26 +306,30 @@ def freeze_and_ship(link: Link, t: Target, info, carry: list[str], img: str, wd:
     excl = set(t.meta.get("carry_exclude", []))
     s = link.send_dir([(img, "img")] + carry_entries(t, info, carry), exclude=excl)
     st["image_raw"], st["image_wire"], st["transfer_s"] = s["raw"], s["wire"], round(time.time() - t2, 3)
+    if fault("a-drop-after-image"):
+        link.close()
+        raise LinkError("SEETHIS_FAULT=a-drop-after-image: dropped the link after the image, before B's answer (test)")
     res = link.recv_json()
     if not res.get("ok"):
         e = MoveError(f"restore on B failed: {res.get('error')}")
         e.retryable = True  # type: ignore[attr-defined]
         raise e
-    st["freeze_to_running_s"] = round(time.time() - tf, 3)
+    st["restored_s"] = round(time.time() - tf, 3)  # B has it, stopped; running once A commits
+    st["freeze_t0"] = tf
     return res
 
 
 def rollback(t: Target, info, img: str, wd: str) -> dict:
     alive = [p for p in info.pids if os.path.exists(f"/proc/{p}")] if info else []
-    # Default: thaw the stopped original. It always survives; its TCP connections may have to reconnect
-    # (after a --tcp-established dump, thaw + unlock cost 3 reconnects in 3 attempts on seethis-vm).
-    # meta["rollback"] = "restore" instead kills it and restores the image locally, which kept the
-    # connection (0 reconnects) but bets the program on an image that just failed elsewhere: if the
-    # local restore fails too (an fd in flight, a pid taken meanwhile), the program is gone. A failed
-    # move must never lose the program, so restore is opt-in, and used without asking only when the
-    # original is no longer there to thaw.
+    # A failed move must never lose the program. Default: thaw the stopped original; it always survives,
+    # its TCP connections may reconnect (thaw + unlock: 3 reconnects in 3 attempts on seethis-vm).
+    # meta["rollback"] = "restore" kills it and restores the image locally instead (0 reconnects), but only
+    # when there is a complete image: a failed dump leaves none, and criu has already resumed the tree.
+    # Thaw does not need every pid alive: a short-lived child may exit during the freeze (seen: criu's
+    # dump failed on such a child; the old all-pids test then fell through to kill + "no image").
     mode = os.environ.get("SEETHIS_ROLLBACK") or t.meta.get("rollback") or "thaw"
-    if info and alive and len(alive) == len(info.pids) and mode == "thaw":
+    complete = os.path.exists(os.path.join(img, ".seethis-dump-ok"))
+    if alive and not (mode == "restore" and complete):
         if info.tcp:
             rootop("unlock", {"pid": t.root_pid}, wd)
         for p in info.pids:
@@ -248,7 +337,12 @@ def rollback(t: Target, info, img: str, wd: str) -> dict:
                 os.kill(p, signal.SIGCONT)
             except ProcessLookupError:
                 pass
-        return {"ok": True, "how": "thaw" + (" + network unlock" if info.tcp else "")}
+        how = "thaw" + (" + network unlock" if info.tcp else "")
+        if len(alive) < len(info.pids):
+            how += f" ({len(info.pids) - len(alive)} of {len(info.pids)} processes had exited)"
+        return {"ok": True, "how": how}
+    if not complete:
+        return {"ok": False, "how": "none", "error": "the tree is gone here and there is no complete image to restore from"}
     for p in alive:
         try:
             os.kill(p, signal.SIGKILL)
@@ -258,8 +352,6 @@ def rollback(t: Target, info, img: str, wd: str) -> dict:
         if not any(os.path.exists(f"/proc/{p}") for p in alive):
             break
         time.sleep(0.02)
-    if not os.path.exists(os.path.join(img, "inventory.img")):
-        return {"ok": False, "error": "no complete image to restore from"}
     args = [a for a in t.criu_dump_args if a in ROLLBACK_OK]
     r = rootop("local_restore", {"img": img, "args": args, "netns": t.meta.get("netns_path")}, wd)
     r["how"] = "kill + local criu restore"
@@ -274,6 +366,8 @@ def serve(link: Link) -> int:
     plan = None
     prov = None
     meta: dict = {}
+    awaiting = None  # move id whose restored copy waits here (stopped) for A's decision
+    watchdog = None
     try:
         while True:
             msg = link.recv_json()
@@ -323,7 +417,26 @@ def serve(link: Link) -> int:
                 for sub in ("img", "carry", "carrydir"):
                     shutil.rmtree(os.path.join(stage, sub), ignore_errors=True)
                 link.recv_dir(stage)
-                link.send_json(restore_here(plan, prov, meta, stage))
+                r = restore_here(plan, prov, meta, stage)
+                if r.get("ok"):
+                    awaiting = plan["id"]
+                    # bounded wait for A's decision: then the copy stays stopped ("pending") until a
+                    # resolve; a late commit on this link still completes the move
+                    wait = float(os.environ.get("SEETHIS_COMMIT_WAIT", "5" if fault("b-short-commit-wait") else "120"))
+                    watchdog = threading.Timer(wait, handover.b_link_lost, (plan["id"], f"no decision from A within {wait:.0f} s"))
+                    watchdog.daemon = True
+                    watchdog.start()
+                    if fault("b-drop-after-restore"):
+                        raise LinkError("SEETHIS_FAULT=b-drop-after-restore: restored, dropping the link before replying (test)")
+                link.send_json(r)
+            elif op == "commit":
+                if watchdog:
+                    watchdog.cancel()
+                b = b_commit(plan["id"], "commit", prov)
+                awaiting = None
+                if fault("b-drop-before-committed"):
+                    raise LinkError("SEETHIS_FAULT=b-drop-before-committed: committed, dropping the link before replying (test)")
+                link.send_json(b)
             elif op == "carry":
                 t = Target.from_json(msg["target"])
                 prov = providers.get(t.kind)
@@ -348,8 +461,34 @@ def serve(link: Link) -> int:
         link.send_error(msg)
         return 1
     finally:
+        if watchdog:
+            watchdog.cancel()
+        if awaiting:
+            handover.b_link_lost(awaiting, "the link to A ended before its decision")
         if stage:
             shutil.rmtree(stage, ignore_errors=True)
+
+
+def b_commit(mid: str, decision: str, prov=None) -> dict:
+    """Apply A's decision here; after a commit the provider's post_commit runs on the live program."""
+    b = handover.b_resolve(mid, decision)
+    if decision == "commit" and b.get("was") in ("awaiting", "pending"):
+        rec = handover.read(mid) or {}
+        meta = (rec.get("target") or {}).get("meta", {})
+        if prov is None and rec.get("target"):
+            prov = providers.get(rec["target"].get("kind"))
+        hook = getattr(prov, "post_commit", None)
+        if hook:
+            try:
+                hook(meta, rec["pid"])
+            except Exception as e:
+                log(f"post_commit hook failed (the program runs): {e}")
+    return b
+
+
+def b_resolve_cli(mid: str, decision: str) -> int:
+    print(json.dumps(b_commit(mid, decision)))
+    return 0
 
 
 def restore_here(plan: dict, prov, meta: dict, stage: str) -> dict:
@@ -357,14 +496,18 @@ def restore_here(plan: dict, prov, meta: dict, stage: str) -> dict:
     mid = plan["id"]
     t = Target.from_json(plan["target"])
     try:
-        if os.environ.get("SEETHIS_FAULT") == "restore":  # (pidns: see the plan step)
+        if fault("restore"):  # (pidns: see the plan step)
             raise RuntimeError("SEETHIS_FAULT=restore: failing the restore on purpose (test)")
+        # A provider whose post_restore/verify needs the program live (session viewer, Chrome tab check)
+        # restores running and is paused again right after: a brief window where an aborted move did run.
+        live = bool(meta.get("verify_live") or getattr(prov, "restore_live", False))
         # provider first: it may create (root-owned) dirs that carried files land in
         extra = prov.prepare_restore(meta) or {}
         carried = carry_in(stage, mid, meta.get("carry_dirs", []))
         spec = {"img": os.path.join(stage, "img"), "stage": stage,
                 "files": [[staging.cas_path(plan["hashes"][p]), p] for p in plan.get("differ", [])],
-                "args": list(t.criu_restore_args) + list(extra.get("restore_args", [])),
+                # stopped until A commits: an aborted move then never ran here (no double side effects)
+                "args": list(t.criu_restore_args) + list(extra.get("restore_args", [])) + ([] if live else ["--leave-stopped"]),
                 "env": extra.get("env", {}), "netns": extra.get("netns"), "binds": extra.get("binds", []),
                 "hide": extra.get("hide", []), "ovl": f"/dev/shm/seethis-ovl-{mid}-{uuid.uuid4().hex[:6]}",  # per attempt: a retry must not meet the last one's dirs
                 # again right before criu restore, as root: prepare_restore may have wiped and rebuilt its own
@@ -399,9 +542,13 @@ def restore_here(plan: dict, prov, meta: dict, stage: str) -> dict:
         r["carried"] = carried
         r["restore_total_s"] = round(time.time() - t0, 3)
         r["host"] = os.uname().nodename
-        os.makedirs(STATE, exist_ok=True)
-        with open(os.path.join(STATE, f"{mid}.json"), "w") as f:
-            json.dump({"id": mid, "target": plan["target"], "pid": r["pid"], "at": time.time(), "unit": spec["unit"]}, f)
+        if live:
+            handover.pause(r["pid"])
+        r["live_window_s"] = round(time.time() - t0, 3) if live else 0
+        init = proc.ppid(r["pid"]) if r.get("pidns") else None
+        if not handover.b_restored(mid, {"id": mid, "target": plan["target"], "pid": r["pid"], "init": init,
+                                         "unit": spec["unit"]}):
+            return {"ok": False, "error": "A gave this move up while the restore ran; the copy here was removed"}
         return r
     except Exception as e:
         return {"ok": False, "error": f"{type(e).__name__}: {e}"}

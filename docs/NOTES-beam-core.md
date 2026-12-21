@@ -91,6 +91,27 @@ See the table at the end (filled from `tests/beam/e2e.py` runs).
 18. Retry carry_in bug (chrome-a0): attempts share the move id, so attempt 2 met attempt 1's
     .seethis-bak-ID. An existing backup now means B's original is safe; the copy at the path is ours.
 19. Harness race: 1 full run in 3 failed with two counters matching; pkill -9 is async. Now waits.
+20. A false pass: tcp-rollback (restore opt-in) "passed" while its dump had failed for another reason:
+    criu's cuda plugin aborted when a child exited mid-dump, and rollback, seeing one pid gone, killed
+    the rest before learning there was no image. The program survived only because criu had already
+    resumed it. Fixes: rollback thaws whatever is left unless restore was asked AND the dump finished;
+    criu runs with an empty plugin dir; the test requires the planned fault's error and an ok rollback.
+    This was the rollback.how=null manager-27 asked me to chase.
+21. Local restore + retry: the retry dumped the dead original (the restored tree has new host pids);
+    and a locally restored tree was refused as "own pid ns" because the user cannot read the ns links
+    of root-owned/non-dumpable processes. Walk NSpid in /proc/PID/status instead.
+22. Split brain (session-9d): after B said ok, a dead link on "done" still sent A into rollback.
+    Replaced by a two-phase handover (beam/handover.py): B keeps the restored copy stopped, A writes
+    "commit" to disk before sending it, a link lost in between is settled by asking B over a new ssh,
+    an unreachable B leaves A's copy frozen for `seethis resolve`. tests/beam/handover.py breaks the
+    link at each step and counts copies: 11/11 with exactly one running copy and nothing left stopped
+    (12th case, bounded wait, added after; runs in the next VM batch).
+23. Clocks: games-a7 saw a game race after a move and inferred a monotonic jump (not measured, as they
+    said themselves). CRIU 4.3.1 already restores into a fresh time ns with offsets: locally, offsets
+    -4.93 s, max MONOTONIC/RAW/BOOTTIME step 0.101 s across a 3 s freeze. Cross-machine: e2e `clock`
+    scenario, in the VM batch. No time-ns code written until that says it is needed.
+24. The shared VM was rebooted under running tests three times; results from a run that died with
+    ssh exit 255 are not mover results. VM runs are now batched by games-a7.
 
 ## Measured (tests/beam/e2e.py)
 

@@ -50,13 +50,25 @@ def sh(cmd: str, host: str = "A", check: bool = False, env: dict | None = None, 
     return r
 
 
-def send(src: str, query: str, extra_env: dict | None = None) -> dict:
-    """Move QUERY from src ("A" or "B") to the other side; returns the --json result."""
+def pick_id(src: str, what: str) -> str:
+    """Explicit target id, never a QUERY auto-pick (manager-27: tests must not be able to pick anything
+    else, e.g. a Chrome on the real profile). A test script name -> tree:<oldest pid running it from WD>;
+    anything else is one of our term sessions."""
+    if what.endswith(".py") or what == "ttycount":
+        script = what if what.endswith(".py") else what + ".py"
+        r = sh(f"pgrep -of {shlex.quote('^/usr/bin/python3 ' + WD + '/' + script)}", src)
+        return f"tree:{r.stdout.strip() or 'none'}"
+    return f"term:{what}"
+
+
+def send(src: str, what: str, extra_env: dict | None = None) -> dict:
+    """Move one of our test targets from src ("A" or "B") to the other side; returns the --json result."""
+    pick = shlex.quote(pick_id(src, what))
     if src == "A":
-        cmd = f"{A_SEETHIS} send {B_NAME} {shlex.quote(query)} --yes --json"
+        cmd = f"{A_SEETHIS} send {B_NAME} --pick {pick} --yes --json"
         env = {"SEETHIS_REMOTE": B_SEETHIS, "SEETHIS_BEAM_PORTS": PORTS}
     else:
-        cmd = f"cd {B_DIR} && bin/seethis send {A_NAME} {shlex.quote(query)} --yes --json"
+        cmd = f"cd {B_DIR} && bin/seethis send {A_NAME} --pick {pick} --yes --json"
         env = {"SEETHIS_REMOTE": A_SEETHIS, "SEETHIS_BEAM_PORTS": PORTS}
     env.update(extra_env or {})
     r = sh(cmd, src, env=env)
@@ -166,9 +178,17 @@ def sc_rollback(tcp: bool = False) -> bool:
     for h in ("A", "B"):
         sh(f"rm -rf {WD} && mkdir -p {WD}", h)
     args = f"{WD}/out.txt 47150" if tcp else f"{WD}/out.txt"
-    sh(f"cp {HERE}/{script} {WD}/ && cd {WD} && setsid -f /usr/bin/python3 {WD}/{script} {args} </dev/null >/dev/null 2>&1", check=True)
-    time.sleep(1.5)
+    sh(f"cp {HERE}/{script} {WD}/ && cd {WD} && setsid -f /usr/bin/python3 {WD}/{script} {args} </dev/null >/dev/null 2>{WD}/start.err", check=True)
+    for _ in range(50):
+        time.sleep(0.1)
+        if pid_of(pat, "A"):
+            break
+    time.sleep(1.0)
     pid0 = pid_of(pat, "A")
+    if not pid0:
+        res = {"scenario": scen, "ok": False, "error": "test program did not start: " + sh(f"cat {WD}/start.err").stdout[-300:]}
+        RESULTS.append(res); print(json.dumps(res), flush=True)
+        return False
     r = send("A", script, {"SEETHIS_FAULT": "restore", **({"SEETHIS_ROLLBACK": ROLLBACK} if tcp and ROLLBACK else {})})
     time.sleep(1.5)
     pid1 = pid_of(pat, "A")
@@ -180,11 +200,16 @@ def sc_rollback(tcp: bool = False) -> bool:
             return None
     st = proc_state(pid1) if pid1 else "?"
     on_b = pid_of(pat, "B")
-    leftovers = sh("ls -d /dev/shm/seethis-in-* 2>/dev/null | wc -l", "B").stdout.strip()
+    # only this move's stage dir: the VM is shared, other agents' moves have theirs there at the same time
+    leftovers = sh(f"ls -d /dev/shm/seethis-in-{shlex.quote(str(r.get('id') or 'NOID'))} 2>/dev/null | wc -l",
+                   "B").stdout.strip()
     rows = [l.split() for l in sh(f"cat {WD}/out.txt", "A").stdout.splitlines()]
     ns = [int(x[0]) for x in rows]
     contiguous = ns == list(range(1, len(ns) + 1))
-    res = {"scenario": scen, "send_failed_as_planned": r.get("ok") is False and r.get("rc") == 1,
+    res = {"scenario": scen, # planned = OUR fault, not any failure (a criu dump failure once passed here as "failed")
+           "send_failed_as_planned": r.get("ok") is False and r.get("rc") == 1
+                                     and "SEETHIS_FAULT=restore" in (r.get("error") or "")
+                                     and (r.get("rollback") or {}).get("ok") is True,
            "rollback": (r.get("rollback") or {}).get("how"), "same_pid": pid0 == pid1 or inner_pid(pid1) == pid0, "state": st,
            "running": st in ("S", "R"), "not_on_B": on_b is None, "B_leftover_dirs": leftovers,
            "contiguous": contiguous, "lines": len(ns)}
@@ -237,8 +262,43 @@ def sc_ttyjob() -> bool:
     return res["ok"]
 
 
+def sc_clock() -> bool:
+    """Monotonic clocks continue across A -> B -> A (B booted at another time: its own clocks differ by
+    the uptime gap; CRIU restores into a time ns with offsets, games-a7 saw games race without one)."""
+    pat = f"^/usr/bin/python3 {WD}/monoprobe.py"
+    kill_everywhere(pat)
+    for h in ("A", "B"):
+        sh(f"rm -rf {WD} && mkdir -p {WD}", h)
+    sh(f"cp {HERE}/monoprobe.py {WD}/ && cd {WD} && setsid -f /usr/bin/python3 {WD}/monoprobe.py {WD}/out.txt </dev/null >/dev/null 2>&1", check=True)
+    time.sleep(1.5)
+    r1 = send("A", "monoprobe.py")
+    time.sleep(1.5)
+    tn_b = sh(f"p=$(pgrep -of {shlex.quote(pat)}); sudo -n readlink /proc/$p/ns/time /proc/1/ns/time; "
+              f"sudo -n cat /proc/$p/timens_offsets", "B").stdout.split("\n")
+    r2 = send("B", "monoprobe.py") if r1.get("ok") else {"ok": False}
+    time.sleep(1.5)
+    rows = [l.split() for l in sh(f"cat {WD}/out.txt").stdout.splitlines()]
+    rows = [r for r in rows if len(r) == 5]
+    worst = {}
+    for k, n in enumerate(("monotonic", "monotonic_raw", "boottime")):
+        bad = []
+        for a, b in zip(rows, rows[1:]):
+            d, wall = float(b[k]) - float(a[k]), float(b[3]) - float(a[3])
+            if d < 0 or d > max(wall, 0) + 1.0:
+                bad.append({"step": round(d, 3), "wall": round(wall, 3), "hosts": [a[4], b[4]]})
+        worst[n] = bad[:3]
+    hosts = [r[4] for r in rows]
+    runs = [h for i, h in enumerate(hosts) if i == 0 or h != hosts[i - 1]]
+    ok = bool(r1.get("ok") and r2.get("ok") and runs == [A_HOST, B_HOST, A_HOST] and not any(worst.values()))
+    RESULTS.append({"scenario": "clock", "ok": ok, "host_runs": runs, "lines": len(rows), "bad_steps": worst,
+                    "b_timens": [x for x in tn_b if x]})
+    print(json.dumps(RESULTS[-1]), flush=True)
+    kill_everywhere(pat)
+    return ok
+
+
 SCEN = {"ttyjob": sc_ttyjob, "counter": sc_counter, "term": sc_term, "rollback": sc_rollback,
-        "tcp-rollback": lambda: sc_rollback(tcp=True), "tunnel": lambda: sc_counter(tunnel=True)}
+        "tcp-rollback": lambda: sc_rollback(tcp=True), "tunnel": lambda: sc_counter(tunnel=True), "clock": sc_clock}
 
 if __name__ == "__main__":
     args = sys.argv[1:]
