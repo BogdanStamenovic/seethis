@@ -263,6 +263,12 @@ def cycle(sid: str) -> dict:
         c = full(nsb)
         v = chrome_check.main(full_a, b, c)
         res["pass"] = v.get("pass") and res["carry_pids_ok"]
+        res["cookies"] = v.get("cookies")
+        if not v.get("cookies"):
+            ck = lambda x: {(c["name"], c["domain"]): c["value"][:24] for c in x["cookies"]}
+            ca, cb = ck(full_a), ck(b)
+            res["cookie_diff"] = {"lost": sorted(map(str, set(ca) - set(cb))), "new": sorted(map(str, set(cb) - set(ca))),
+                                  "changed": sorted(str(k) for k in ca if k in cb and ca[k] != cb[k])}
         res["tabs"] = {u.split("/", 3)[-1][:24]: {k: x for k, x in tv.items() if x is not True} for u, tv in v.get("tabs", {}).items()}
         return res
     finally:
