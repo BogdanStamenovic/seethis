@@ -71,3 +71,15 @@ laptop does that. pids are offset (see 14). Data goes over the ssh tunnel when d
    checkouts and the games dir read-only and direct (--rodir). Also matched the guest's /home/bodas owner and
    mode to the host (CRIU: "File home/bodas has bad mode 040700 (expect 040755)").
 17. 04:16: full suite vs seethis-vm on current code: 16/16 PASS both directions (RESULTS.md).
+18. core 76018d8 restores every tree into a fresh pid ns, so the restored counter has a different host pid:
+   cli_counter.py now finds it by token. The aliens "input works" check could pass on a round change alone
+   (player_x 275 -> 275 after a death); it now needs Right to move the player right within one round.
+19. My mistakes, for the record: a suite script ended with `vm.sh down` and powered the shared VM off under
+   chrome-a0's run (vm.sh down now needs --force); and an unanchored `pkill -f "cli_counter.py run"` killed
+   two of my own zsh wrappers and a leftover counter (no other agent's processes match that string).
+20. **Games run at the wrong speed after a cross-machine move** (found 04:5x). aliens ~40 fps before, ~245 fps
+   after archserver -> seethis-vm: CLOCK_MONOTONIC differs by uptime (445,538 s vs 472 s) and CRIU restores
+   without a time namespace, so pygame's Clock.tick frame cap breaks; the player then dies right after every
+   spawn, which is why "Right moves the player" failed. Natively on the VM the game is normal. Earlier passes
+   hid it: the old input check also accepted a round change. Fix asked of session-9d/core-98: a time
+   namespace per session (CRIU restores its offsets). The suite now checks fps before vs after (within 30%).
