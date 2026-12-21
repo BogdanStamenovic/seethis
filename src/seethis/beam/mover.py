@@ -413,7 +413,10 @@ def carry_in(stage: str, mid: str, carry_dirs: list[str] = ()) -> list[str]:
         if not os.path.isdir(src):
             continue
         if os.path.lexists(d):
-            os.replace(d, f"{d}.seethis-bak-{mid}")
+            bak = f"{d}.seethis-bak-{mid}"
+            if os.path.lexists(bak):  # a failed earlier attempt of this same move left its copy here
+                os.replace(bak, f"{bak}-{int(time.time() * 1000)}")
+            os.replace(d, bak)
         os.makedirs(os.path.dirname(d), exist_ok=True)
         shutil.move(src, d)
         out.append(d + "/")
