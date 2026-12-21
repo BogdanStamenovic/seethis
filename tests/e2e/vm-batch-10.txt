@@ -1,3 +1,4 @@
-# Batch 10: chrome-a0's cases from beam-chrome c506ba0+ (default = PKU on; fallback E2E_CHROME_JIT=nopku); carry v2a has 7d066a0's 60 s wait + Chrome log
+# Batch 10 (main d4309a5): chrome-a0's cases from beam-chrome c506ba0+ (default = PKU on; fallback E2E_CHROME_JIT=nopku); carry v2a has 7d066a0's 60 s wait + Chrome log
 /home/bodas/data/seethis-wt/chrome :: python3 tests/e2e/run.py --cases chrome-session-local,chrome-carry --dirs a2v,v2a --no-write
 /home/bodas/data/seethis-wt/chrome :: E2E_CHROME_JIT=nopku python3 tests/e2e/run.py --cases chrome-session-local --dirs a2v,v2a --no-write
+/home/bodas/data/seethis-wt/games :: python3 tests/e2e/run.py --cases chrome-session-local --dirs a2v,v2a --no-write
