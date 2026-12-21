@@ -172,7 +172,9 @@ class GameCase:
                 "advances after move": s2["frames"] > s1["frames"],
                 "input works after move (Right moves the player right)": moved_ok,
                 # pygame caps aliens at 40 fps with Clock.tick; a game clock that jumps at restore breaks the cap
-                f"game speed kept (fps {pre['fps']:.0f} -> {fps:.0f}, within 30%)": abs(fps - pre["fps"]) <= 0.3 * pre["fps"],
+                # only a speed-UP is the bug (40 -> 245 seen once); fps below the cap just means a busy box
+                # (13-40 measured even in rollbacks that never left archserver)
+                f"game not sped up (fps {pre['fps']:.0f} -> {fps:.0f}, cap 40)": fps <= 1.3 * max(40, pre["fps"]),
             }
             detail = (f"score {pre['score']}->{s1['score']}, frames {pre['frames']}->{s1['frames']}->{s2['frames']}, "
                       f"Right/Left key: player_x {m0['player_x']}->{s2['player_x']}, fps {pre['fps']:.0f}->{fps:.0f}, "
