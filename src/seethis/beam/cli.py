@@ -260,6 +260,17 @@ def cmd_receive(a) -> int:
     return serve(link)
 
 
+def cmd_restore_kept(a) -> int:
+    from .mover import restore_kept
+    try:
+        r = restore_kept(a.id)
+    except (OSError, ValueError, KeyError) as e:
+        r = {"ok": False, "error": f"no usable kept image {a.id}: {e}"}
+    print(json.dumps(r) if a.json else
+          (f"running again here (pid {r['pid']})" if r["ok"] else f"restore failed: {r['error']}"))
+    return 0 if r["ok"] else 1
+
+
 def cmd_resolve(a) -> int:
     """Finish a move whose link died while ownership was undecided (A's copy is frozen)."""
     from . import handover
@@ -385,6 +396,11 @@ def cmd_gc(a) -> int:
     from .mover import lock_sweep, scope_sweep, session_sweep
     r["criu_locks"] = lock_sweep(a.dry_run)
     r["scopes"] = scope_sweep(a.dry_run)
+    from .mover import kept_list
+    r["kept_images"] = [{"id": k.get("id"), "path": k["path"]} for k in kept_list()]
+    if r["kept_images"] and not a.json:
+        print(f"KEPT IMAGES of programs whose rollback failed (never removed by gc): "
+              + ", ".join(f"{k['id']} (seethis restore-kept {k['id']})" for k in r["kept_images"]))
     r["sessions"] = session_sweep(a.dry_run)
     ss = r["sessions"]
     if not a.json:
@@ -437,6 +453,9 @@ def main(argv=None) -> int:
     dr = sub.add_parser("doctor", help="check that a move to HOST can work, and say what to run if not")
     dr.add_argument("host")
     dr.add_argument("--json", action="store_true")
+    rk = sub.add_parser("restore-kept", help="restore here a program whose rollback failed (its image was kept)")
+    rk.add_argument("id")
+    rk.add_argument("--json", action="store_true")
     rs = sub.add_parser("resolve", help="finish a move whose link died mid-handover (asks B, then thaws or retires the copy here)")
     rs.add_argument("host", nargs="?", help="B (default: from the record)")
     rs.add_argument("id", help="move id (printed when the move failed)")
@@ -452,7 +471,7 @@ def main(argv=None) -> int:
     g.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
     try:
-        return {"send": cmd_send, "list": cmd_list, "receive": cmd_receive, "resolve": cmd_resolve, "doctor": cmd_doctor, "term": cmd_term, "gc": cmd_gc}[a.verb](a)
+        return {"send": cmd_send, "list": cmd_list, "receive": cmd_receive, "resolve": cmd_resolve, "restore-kept": cmd_restore_kept, "doctor": cmd_doctor, "term": cmd_term, "gc": cmd_gc}[a.verb](a)
     except KeyboardInterrupt:
         return 130
     except Exception as e:
