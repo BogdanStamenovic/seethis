@@ -69,7 +69,28 @@ dry run: session:5cc63e -> seethis-vm (ssh link)
   116 mapped files, 6 differ on B and would be pre-staged
 ```
 
-_The send there and back, run for real by `tests/session/first_five.sh`, goes here after the next VM batch; until then, the move itself is measured in the table under Measured._
+Without `--dry-run` (another `tk` session, same commands; from `tests/session/first_five.sh`, run in a VM batch at 06:54Z):
+
+```
+$ seethis send seethis-vm tk --yes
+seethis: moving session:4b49db (tk (seethis session)) to seethis-vm
+seethis: new host seethis-vm: key accepted and remembered (fingerprint unavailable)
+seethis: note: seethis-vm runs seethis unknown, this machine 3d3a4df (same protocol)
+seethis: direct TCP to 10.0.2.15:43491 failed (timed out); tunneling the data through ssh
+seethis: preflight: 4 processes, about 49 MB to move
+seethis: freezing
+seethis: frozen in 0.06 s; sent 7.7 MB in 0.17 s (46 MB/s); restoring there
+seethis: restored on seethis-vm in 0.10 s; handing over
+seethis: no graphical session here. To see session 4b49db: from a machine with a display, `ssh -L 5900:/run/seethis/sessions/4b49db/run/vnc seethis-vm` and a VNC client on localhost:5900, or `seethis send` it to that machine.
+running on seethis-vm (pid 3747781); stopped for 1.3 s
+  session:4b49db: (freeze -> running 1.3 s; dump 0.055 s, image 7.7 MB on the wire in 0.168 s, restore 0.1 s; pre-staged 6 files, 0.0 MB)
+  seethis: no graphical session here. To see session 4b49db: from a machine with a display, `ssh -L 5900:/run/seethis/sessions/4b49db/run/vnc seethis-vm` and a VNC client on localhost:5900, or `seethis send` it to that machine.
+
+$ seethis sessions    # on seethis-vm
+4b49db  tk               pid 3747781  10.97.196.110   no viewer    up 0m13s  python3 tests/session/tkstate.py
+```
+
+(The VM has no desktop login, hence the hint twice; "seethis unknown" is the VM's test copy, which has no git metadata.) **Sending it back from the VM is not shown here**: in that run the walkthrough script itself broke on that step (it named the wrong host), so the send back was never attempted. Sessions moving VM -> archserver are measured in the round-trip row under Measured (batch 9, 0.98 s). The script is fixed (`uname -n`), and its next run replaces this paragraph.
 
 On a machine with a desktop login (your laptop), the session's window opens there by itself when it arrives (0.36 s from restore to window on screen, measured on a virtual desktop). Closing that window does not stop the program: `seethis view tk` reopens it, `seethis stop tk` ends it.
 

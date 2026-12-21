@@ -8,9 +8,12 @@ set -u
 B=${1:-seethis-vm}
 BDIR=${2:-/home/bodas/seethis-dev/beam-session}
 A_DIR=$(cd "$(dirname "$0")/../.." && pwd)
-A=$(hostname)
+A=$(uname -n)  # not `hostname`: the VM batch environment has none (it sent to host "tk")
 export SEETHIS_REMOTE=$BDIR/bin/seethis
 cd "$A_DIR"
+# whatever breaks, leave nothing running on either machine
+cleanup() { "$A_DIR/bin/seethis" stop tk >/dev/null 2>&1; ssh "$B" "$BDIR/bin/seethis stop tk" >/dev/null 2>&1; }
+trap cleanup EXIT
 show() { echo "\$ $1"; }
 here() { show "seethis $*"; "$A_DIR/bin/seethis" "$@" 2>&1; echo; }
 there() { show "seethis $*    # on $B"; ssh "$B" "cd ~ && SEETHIS_REMOTE=$A_DIR/bin/seethis $BDIR/bin/seethis $*" 2>&1; echo; }
