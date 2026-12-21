@@ -67,7 +67,9 @@ SOFT_GL_ENV = {
 # paths B does not have). GTK and Qt use their built-in compose tables; X has no IM server.
 NO_IM_ENV = {"GTK_IM_MODULE": "gtk-im-context-simple", "QT_IM_MODULE": "compose", "XMODIFIERS": "@im=none"}
 # GSettings over dconf maps $XDG_RUNTIME_DIR/dconf/user shared into every GTK app
-DESKTOP_ENV = {"GSETTINGS_BACKEND": "memory"}
+DESKTOP_ENV = {"GSETTINGS_BACKEND": "memory",
+               # no accessibility bus and no portals: both are host services outside the tree
+               "NO_AT_BRIDGE": "1", "GTK_A11Y": "none", "GDK_DEBUG": "no-portals", "GTK_USE_PORTAL": "0"}
 # Without --audio, apps get a null sink instead of failing to connect.
 NO_AUDIO_ENV = {"SDL_AUDIODRIVER": "dummy", "ALSOFT_DRIVERS": "null", "PULSE_SERVER": "unix:/nonexistent"}
 GPU_FD_PREFIXES = ("/dev/dri/", "/dev/nvidia", "/dev/kfd")
@@ -681,7 +683,18 @@ load-module module-switch-on-connect
 
     def start_dbus(self) -> None:
         addr = f"unix:abstract=/seethis/{self.meta['id']}/bus"
-        self.spawn(["dbus-daemon", "--session", "--nofork", "--nopidfile", f"--address={addr}"], "dbus")
+        # No service directories: the stock session config activates services on demand, and GTK apps
+        # then pull in xdg-document-portal (a FUSE mount via fusermount3) and the AT-SPI bus (whose
+        # dbus-broker-launch talks to systemd outside the tree); either makes the session unmovable.
+        conf = os.path.join(self.meta["run_dir"], "dbus.conf")
+        with open(conf, "w") as f:
+            f.write(f"""<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig><type>session</type><listen>{addr}</listen><auth>EXTERNAL</auth>
+<policy context="default"><allow send_destination="*" eavesdrop="true"/><allow eavesdrop="true"/><allow own="*"/></policy>
+</busconfig>
+""")
+        self.spawn(["dbus-daemon", f"--config-file={conf}", "--nofork", "--nopidfile"], "dbus")
         self.meta.setdefault("env", {})["DBUS_SESSION_BUS_ADDRESS"] = addr
         time.sleep(0.2)
 
@@ -953,7 +966,9 @@ class SessionProvider:
         # a viewer on A would only show "connection closed" once the session is gone
         if t.meta.get("gui"):
             from seethis import viewer
-            viewer.close_viewers(t.meta["vnc"])
+            t.meta["viewer_was_open"] = bool(viewer.close_viewers(t.meta["vnc"]))
+            # `seethis send --no-view` (or SEETHIS_NO_VIEW=1): B does not open a window
+            t.meta["view"] = os.environ.get("SEETHIS_NO_VIEW") != "1" and os.environ.get("SEETHIS_NO_VIEWER") != "1"
         app = _app(t.meta)
         if app and hasattr(app, "session_pre_dump"):
             app.session_pre_dump(t.meta)  # may add to t.meta (sent to B)
@@ -973,10 +988,19 @@ class SessionProvider:
         r = subprocess.run(priv_cmd("_restored", json.dumps(meta), str(pid)), capture_output=True, text=True)
         if r.returncode != 0:
             raise RuntimeError(f"session post_restore: {r.stderr.strip()}")
-        if meta.get("gui") and os.environ.get("SEETHIS_NO_VIEWER") != "1":
+        if meta.get("gui") and meta.get("view", True) and os.environ.get("SEETHIS_NO_VIEWER") != "1":
             try:
                 from seethis import viewer
-                viewer.open_on_desktop(meta)
+                status = os.path.join(meta["run_dir"], "viewer.mapped")  # the viewer stamps it once mapped
+                try:
+                    os.unlink(status)
+                except OSError:
+                    pass
+                r = viewer.open_on_desktop(meta, status)
+                if "hint" in r:
+                    print(r["hint"], file=sys.stderr)
+                else:
+                    print(f"seethis: showing {meta['name']} on {r['kind']}", file=sys.stderr)
             except Exception as e:  # a missing viewer must not fail the move
                 print(f"seethis: could not open a viewer: {e}", file=sys.stderr)
 
@@ -1070,6 +1094,7 @@ def reset_outside_tcp(netns: str, ns_ip: str) -> int:
 def priv_restored(meta: dict, pid: int) -> None:
     rec = read_meta(meta["id"]) or dict(meta)
     rec["pid"] = pid
+    rec["restored_at"] = time.time()
     if "--tcp-close" not in (meta.get("restore_args") or []):
         rec["reset_on_restore"] = reset_outside_tcp(rec["netns"], rec["ns_ip"])
     write_meta(rec)

@@ -1,41 +1,131 @@
 # seethis
 
-seethis freezes a running application with its live state and brings it back somewhere else: on another of your devices, or on the same machine later. That includes open network connections and, for CUDA programs, everything on the GPU.
+seethis moves a running Linux program, with its in-memory state, to another machine (`seethis send HOST`), or freezes it to RAM or disk and brings it back later (`seethis hibernate`, GPU state included).
 
-Status: **`seethis send HOST` moves terminals and CLI programs between two Linux machines today** (measured below); GUI sessions, Chrome and games are built on the same mover by their own providers (see their sections and docs/BEAM.md). Hibernate (`park`, `hibernate`, `resume`, `status`) works.
+It is built on [CRIU](https://criu.org): the program is frozen, its image travels over an encrypted link, and the other machine restores it. Nothing wraps your programs until the moment you move one, except GUI programs, which have to be started inside a seethis session to be movable.
+
+## What works today, and what does not exist yet
+
+| works (measured below) | does not exist yet |
+|---|---|
+| terminals, shell jobs and CLI process trees, between two Linux machines | moving a program that is already on your real desktop (GPU, Wayland, D-Bus): start it in a session instead |
+| GUI programs started in a session (`seethis run --gui`), with a window that opens by itself on the machine it lands on | key exchange beyond ssh: ssh is the pairing |
+| Chrome, two ways: a whole running Chrome in a session, or carrying a desktop Chrome's profile, tabs and page state | syncing files a program does not hold open (a project tree, a database it reopens) |
+| games in a session (SDL/pygame, OpenGL on software rendering, terminal games) | GPU rendering in moved programs: sessions render in software |
+| hibernate: CUDA state to RAM (`park`) or a whole process tree to disk (`hibernate`) | hibernating Vulkan/OpenGL GPU state |
+| a failed move leaves the program running where it was | measured laptop numbers for the session, Chrome and games kinds after 03:50 on 2026-12-21: see Limitations |
 
 ## Send a running program to another machine
 
 ```
-seethis send HOST [QUERY]     pick what to send (fzf with a preview; typing filters), move it, it keeps running on HOST
+seethis send HOST [QUERY]     pick what to send (fzf with a preview; typing filters), move it; it keeps running on HOST
 seethis list [--all]          what can move from here, and for what cannot, why
 seethis term [NAME]           start a shell that can be moved; `seethis term attach NAME` on either machine
+seethis run [--gui] -- CMD    start CMD in a movable session (`seethis sessions`, `view`, `exec`, `stop`, `logs`)
+seethis chrome [URL...]       start Chrome in a movable session
 seethis gc [--status]         trim the RAM store of pre-staged libraries (also runs after every move)
 ```
 
-HOST is an IP, hostname, ssh alias or `ssh://host:port`. ssh is the pairing: control runs over `ssh HOST seethis receive` (key auth, passwordless sudo and seethis needed there; an unknown host key is accepted and remembered, and seethis says so). The data goes over a direct TCP connection encrypted with a fresh per-move ChaCha20-Poly1305 key and compressed with zstd, or through the ssh connection itself when a direct connection cannot be made. Scripts and tests: `--pick ID`, `--yes`, `--dry-run`, `--json`.
+HOST is an IP, hostname, ssh alias or `ssh://host:port`. Scripts and tests: `--pick ID`, `--yes`, `--dry-run`, `--json`; `--no-view` keeps a GUI session from opening a window on HOST.
 
-What can move:
+### Movable launchers (opt-in)
 
-| kind | what | on the other machine |
-|---|---|---|
-| `term` | a shell started with `seethis term`, with whatever runs in it | `seethis term attach NAME`: old screen, half-typed line, env, cwd |
-| `tree` | a program started from any terminal (a shell job), or a detached process tree | keeps running; a terminal program gets a new terminal there (`seethis term attach NAME`, printed after the move) |
-| `session`, `chrome-carry`, games | GUI programs in a movable session, Chrome | see the session/Chrome/games sections |
+```
+seethis launcher add org.gnome.Calculator   # adds "Calculator (movable)" to the app grid
+seethis launcher add google-chrome          # "Google Chrome (movable)": Chrome in a session
+seethis launcher list
+seethis launcher remove org.gnome.Calculator
+```
 
-How a move goes: the files the program maps (executable, libraries) are hashed on both machines, and only the ones that differ are sent, before the freeze. Then CRIU freezes the program, the image and the files it has open for writing travel, and the other machine restores it in a private mount namespace with this machine's copies of the differing libraries bound in, so neither machine's packages have to match. Only when the other side reports it running is the original killed. If anything fails after the freeze, the original (still frozen, untouched) is thawed and the move is retried with a fresh freeze, up to 3 times; nothing is lost in a failed move.
+APP is a desktop file id or a command on PATH. `add` writes a new `~/.local/share/applications/seethis-APP.desktop` whose Exec starts the app in a session (with a private D-Bus) and opens its window; no existing launcher is changed. It copies only Name, Icon and Categories: not MimeType (it never becomes a file handler) and not DBusActivatable. `remove` deletes only files seethis wrote. Measured (`tests/session/launcher_test.py`, use-computer virtual desktop): `gio launch` of the Calculator entry -> session up 0.71 s, window on screen 1.48-1.98 s; the session is movable, and the same Calculator session moved to seethis-vm with a byte-identical screenshot there (freeze -> running 1.48 s).
 
-Measured on archserver (Arch, kernel 7.3.4) and a laptop (Arch, 7.3.8) on the same LAN, by `tests/beam/e2e.py`, every check by program (a counter's lines contiguous and its running sum and random token unchanged, the half-typed shell line finished on the other side):
+### What can move
 
-| what | direction | dump | transfer (on the wire) | restore | freeze -> running |
-|---|---|---|---|---|---|
-| python counter (in-memory state, writing a file) | archserver -> laptop | 0.02-0.12 s | 0.07-0.10 s (0.7 MB) | 0.04 s | 0.29-0.72 s |
-| same | laptop -> archserver | 0.02 s | 0.13 s (0.7 MB) | 0.04-0.21 s | 0.34-0.63 s |
-| bash under `seethis term`, line half typed | archserver -> laptop | 0.02-0.07 s | 0.10-0.16 s (1.2 MB) | 0.04-0.05 s | 0.31-0.39 s |
-| same | laptop -> archserver | 0.03 s | 0.22 s (1.3 MB) | 0.22 s | 0.69 s |
-| counter, data through ssh instead of TCP | archserver -> laptop | 0.02 s | 0.07 s | 0.04 s | 0.29 s |
+| kind | what it is | started how | on the other machine |
+|---|---|---|---|
+| `term` | a shell and whatever runs in it | `seethis term NAME` | `seethis term attach NAME`: old screen, half-typed line, env, cwd |
+| `tree` | a program started from any terminal (a shell job, "ttyjob"), or a detached process tree | nothing special | keeps running; a terminal program gets a terminal there (`seethis term attach NAME`, printed after the move) |
+| `session` | a sandbox for GUI and networked programs: own network namespace with NAT (same address on every machine), own IPC and mount namespaces, private /tmp, no GPU, its own X server (Xvnc) | `seethis run --gui -- CMD`, `seethis chrome`, a game | the session's window opens on your desktop there by itself; TCP inside the session survives, TCP to the outside reconnects |
+| `chrome-carry` | your normal desktop Chrome (GPU, sandbox, Wayland: cannot be frozen) | nothing special | Chrome closes on A and starts on B with the same profile, cookies, tabs, history, and per-tab form fields, scroll, focus and media position |
 
-The first move of a program also pre-stages its differing libraries (glibc family etc., 7 MB raw, 2.5 MB on the wire, 0.5 s, outside the freeze); later moves find them in the other machine's store and send nothing. A deliberately failed restore (`SEETHIS_FAULT=restore`) left the program running on archserver with the same pid and no gap in its output, also with a live TCP connection inside it (connection kept, no reconnect), and nothing behind on the laptop.
+Games are sessions: a game started with `seethis run --gui` moves like any other session. `tests/e2e/games/` has the three tested ones.
+
+### How a move goes
+
+1. Control runs over `ssh HOST seethis receive` (key auth; seethis and passwordless sudo needed there; an unknown host key is accepted, remembered, and reported). The data goes over a direct TCP connection encrypted with a fresh per-move ChaCha20-Poly1305 key and compressed with zstd, or through the ssh connection when a direct one cannot be made.
+2. Before the freeze, the files the program maps (executable, libraries) are hashed on both machines, and only the ones that differ are sent. B keeps them in a RAM store by hash, so later moves send none.
+3. CRIU freezes the program. The image and the files it has open for writing travel.
+4. B restores it in a private mount namespace (A's copies of differing libraries bound over its own, so the two machines' packages need not match) and in a fresh PID namespace (so A's PIDs need not be free on B). Kind-specific hooks run: a session's network and X server, Chrome's page state.
+5. Only when B reports it running is the original killed. If anything fails after the freeze, the stopped original is thawed and the move retried with a fresh freeze, up to 3 times.
+
+Design and the provider contract: `docs/BEAM.md`. Working notes, dead ends included: `docs/NOTES-beam-core.md`, `docs/SESSION.md`, `docs/NOTES-chrome.md`, `tests/e2e/NOTES.md`.
+
+### Examples
+
+```
+seethis term work                        # a movable shell; work in it, detach
+seethis send laptop work                 # it is on the laptop now
+ssh laptop seethis term attach work      # same screen, same half-typed line
+
+python3 train.py &                       # any shell job
+seethis send laptop train                # moved; the shell here prints "Killed" for the job
+
+seethis run --gui --name tk -- python3 tests/session/tkstate.py   # a GUI app in a session
+seethis view tk                          # its window here
+seethis send laptop tk                   # the window closes here and opens on the laptop's desktop
+
+seethis chrome https://example.com       # Chrome in a session
+seethis send laptop                      # pick it (or your desktop Chrome, as chrome-carry) in the picker
+```
+
+## Measured
+
+Two second machines were used. **The laptop** (Arch, kernel 7.3.8, LAN) is the real case: different package builds, so pre-staging of differing libraries is exercised. It went offline around 03:50 on 2026-12-21 (probably idle suspend), so later runs used **seethis-vm**, a QEMU/KVM guest on archserver (`tests/e2e/vm.sh`): its own kernel instance, PIDs and network stack, but the host's files (so nothing is ever pre-staged) and data through the ssh tunnel. A VM result proves the restore, not the library handling. Every check below is by program, not by eye.
+
+### Terminals and CLI trees (`tests/beam/e2e.py`, `tests/e2e/run.py`)
+
+| what | B | freeze -> running (A->B / B->A) | on the wire | checks |
+|---|---|---|---|---|
+| python counter (in-memory state, writing a file) | laptop | 0.30-0.72 s / 0.34-0.63 s | 0.7 MB | lines contiguous, running sum and token unchanged |
+| bash under `seethis term`, line half typed | laptop | 0.31-0.39 s / 0.69 s | 1.2 MB | line finished on B, env and cwd kept |
+| counter, data through ssh instead of TCP | laptop | 0.29 s | 0.7 MB | as counter |
+| counter / term / shell job in tmux | VM, restore in a fresh PID namespace | 0.19-0.33 s / 0.22-0.29 s | 0.7-1.3 MB | as above; input typed on B and back on A reached the job |
+| failed restore on B (injected) | laptop and VM | - | - | program thawed on A, same PID, no gap in output, nothing left on B |
+
+The first move of a program to the laptop also pre-staged its differing libraries (glibc family, 2.5 MB on the wire, 0.5 s, before the freeze).
+
+### GUI sessions (`tests/session/send_roundtrip.py`, details in `docs/SESSION.md`)
+
+A Tk app with in-memory state plus a network app in the same session, sent A -> B -> A. Checked: app token, counter, typed text, PID, screenshot bytes, both UDP sockets kept, TCP reconnected, HTTP working, B cleaned up.
+
+| B | freeze -> running (A->B / B->A) | image on the wire | notes |
+|---|---|---|---|
+| laptop | 1.10 s / 1.43 s | 6.5 MB (40 MB raw) | 31/31 checks; first move pre-staged 38 of 115 files, 82.5 MB on the wire, 3.2 s, then cached. Earlier code: TCP inside the session was closed on a move then |
+| VM, 3 runs (2 from archserver, 1 from the VM) | 0.95-1.79 s / 0.75-0.85 s | 6.5 MB | all checks; TCP inside the session kept |
+| laptop, current code | _not measured yet_ | | |
+
+Window following the session (`tests/session/view_follow.py`, VM -> archserver, archserver's use-computer virtual desktop standing in for a login): restore done -> viewer window mapped 0.54-0.98 s (3 runs); the app's own text read by OCR from a desktop screenshot; maximizing the window resized the session display 1024x700 -> 1920x1011; sending it away closed the window; `--no-view` opened none.
+
+Audio (`--audio`, local freeze/restore only): the same stream continues, sound back 2.5-4.2 s after the restore.
+
+### Chrome (`docs/NOTES-chrome.md`)
+
+| kind | B | result | numbers |
+|---|---|---|---|
+| Chrome in a session (video, form, history) | VM | video still playing at 21.7 s, 9 form fields, focus and caret, scroll, JS variable, storage, history | dump 0.73 s, 530 MB raw / 91 MB on the wire, freeze -> running 5.2 s |
+| chrome-carry, test profile logged into a test site | VM | logged in on B, all tabs, video playing | |
+| chrome-carry, 3 runs, B = a session on archserver | archserver | logged in on B, fields, focus, scroll, history, video | 1.2 MB on the wire, wall 1.25-2.3 s |
+| either kind | laptop | _not measured yet_ | |
+
+### Games (`tests/e2e/RESULTS.md`, 2026-12-21 04:16, VM both directions, 16/16 PASS)
+
+| game | freeze -> running (A->VM / VM->A) | image raw / wire | state checked |
+|---|---|---|---|
+| pygame-ce `aliens` (SDL2) | 0.99 s / 0.96 s | 97-99 / 10.7 MB | token, frames, score, player position; keeps playing |
+| Chromium B.S.U. (OpenGL on llvmpipe) | 0.82 s / 1.07 s | 80-83 / 10.2-10.7 MB | paused frame identical within pause noise, changes after unpause |
+| NetHack 5.0 (terminal) | 0.57 s / 0.48 s | 14 / 2.6 MB | screen identical, turn counter advances on input |
+| failed restore / link cut mid-image (injected) | - | - | game running on A again, nothing left on B |
+| any game | laptop | _not measured yet_ | Mesa differs there: 237-251 MB of GL libraries pre-staged on the first move |
 
 ## Hibernate: get a process off the GPU and back, losing nothing
 
@@ -56,97 +146,6 @@ Which mode when: park when speed matters (a call is ringing). Hibernate when RAM
 
 Hibernate needs root (`sudo -n criu`). Park needs only to own the process (root for other users' processes). Images go to `/mnt/offload/seethis/images` when that is mounted, else `~/.local/state/seethis/images`; `SEETHIS_IMAGE_DIR` overrides. Records: `~/.local/state/seethis/hib/`.
 
-## How it is meant to work
-
-- **Processes** (terminals, shells, CLI programs): [CRIU](https://criu.org) freezes the process, including established TCP connections (`--tcp-established`), and restores it on the target device. There is no runtime overhead: nothing wraps your apps until the moment you move one.
-- **Connections to your own servers** (on your tailnet / WireGuard): the target device takes over the source's WireGuard identity. WireGuard follows the new address by itself, so the TCP session continues. Nothing sits in the middle.
-- **Same LAN**: the target takes over the source's address.
-- **Browsers**: carry the logged-in profile (cookies, storage, and the keyring key that encrypts Chrome's cookies). Freezing a whole Chrome is an open question.
-
-## Measured so far
-
-`spike/run.sh` (needs root, `criu`, and Python with `pyroute2` and `cryptography` in `spike/.venv`): network namespaces simulate a server, device A and device B, each on its own subnet. An SSH client streams 300 lines from the server over WireGuard. Partway through, the client is frozen in A, A is deleted, and the client is restored in B.
-
-| | |
-|---|---|
-| Runs | 4/4 passed |
-| Lines received | 300/300, contiguous, no reconnect |
-| Freeze to resume | 0.134 s |
-
-`spike/run2.sh` repeats the test, but device B is a separate QEMU VM: its own kernel instance (different boot id), its own 1 GiB of RAM, reached over a virtual NIC. It boots the host kernel and sees the host filesystem through [virtme-ng](https://github.com/arighi/virtme-ng), so binaries match. The CRIU image is held in tmpfs on both sides and sent over TCP encrypted with ChaCha20-Poly1305, never touching disk. For now the key comes from a shared file.
-
-| | |
-|---|---|
-| Runs | 4/4 passed |
-| Lines received | 300/300, contiguous, no reconnect |
-| Image size | 1.7 MB (ssh client) |
-| CRIU dump | 0.019 s |
-| Freeze to first new line on B | 0.69–0.70 s (host clock; the VM clock is offset, so guest timestamps are not used) |
-
-`spike/run3.sh` (`seethis spike device HOST`) moves the session to a **real second machine**. In the measured runs, A was archserver on a home network and B was a laptop on a phone hotspot (172.20.10.3, behind carrier NAT), reached over Tailscale. The server and A run in network namespaces on archserver. The server's WireGuard socket listens on the host's Tailscale IP. A runs Arch glibc 2.44 build r78 and the laptop build r95, so the machines do **not** have matching packages.
-
-How the package mismatch is handled: before the freeze, A hashes the executable and every file it has mapped (19 files for the ssh client) against B. The ones that differ (7: the glibc family, libcrypto, libzstd, locale-archive, 14 MB) are sent to B ahead of the freeze. After the freeze, only the CRIU image and the open regular files are sent (1.7 MB). B restores inside a private mount namespace with A's copies bind-mounted over its own, so the restored process sees exactly what it had on A and B's system stays untouched.
-
-| run | dump on A | transfer during freeze | restore on B | freeze → first new line on B |
-|---|---|---|---|---|
-| 1 | 0.028 s | 2.30 s | 0.152 s | 3.34 s |
-| 2 | 0.025 s | 0.96 s | 0.165 s | 1.59 s |
-| 3 | 0.019 s | 1.01 s | 0.161 s | 1.54 s |
-| 4 | 0.019 s | 1.60 s | 0.168 s | 3.25 s |
-
-All 4 runs: 300/300 lines contiguous, no reconnect. In every run the server's WireGuard peer endpoint moved from A (`127.0.0.1:<port>`) to the laptop (`100.103.46.118:<port>`) by itself. The last column compares two NTP-synced clocks. The transfer goes over a Tailscale DERP relay at about 1–2 MB/s, and that relay accounts for most of the time. Earlier versions of the run, measured on the way:
-
-| version | payload during freeze | freeze → resume |
-|---|---|---|
-| ship every mapped file | 19 MB | 20.4 s (TCP retransmit backoff on the server) |
-| ship only files that differ | 15.7 MB | 4.8–6.4 s, and 2 of 3 runs hit a 10 s send timeout |
-| pre-stage differing files (current) | 1.7 MB | 1.5–3.3 s |
-
-### A direct path through two carrier NATs (`spike/punch/`)
-
-The Tailscale path between the machines was relayed (DERP) because both sit behind carrier-grade NAT. The home router's WAN address, read over UPnP, is 10.8.209.123, which is private, so port forwarding on the router cannot help. Tailscale's netcheck shows the home NAT keeps one mapping for all destinations ("easy"), while the phone hotspot's NAT changes it per destination ("hard"). Tailscale relays in that combination.
-
-`punch.py` handles it with a birthday-paradox punch. STUN (stun.l.google.com) tells each side its public address and is not used for anything else. Over ssh, the laptop learns home's public endpoint and opens 256 UDP sockets sending to it, while home sprays probes at random ports on the laptop's public IP until one reaches an open mapping. `link.sh HOST` then puts a host-to-host WireGuard link (`wgL`, 10.77.0.1 ↔ 10.77.0.2) on exactly the punched ports.
-
-| | |
-|---|---|
-| Punch attempts | 4/4 direct, after 0.04 / 0.13 / 0.64 / 1.81 s (64–2112 probes) |
-| RTT over the direct link vs the relay | 31 ms vs 53 ms average (5 pings each) |
-| Spike 3 over the direct link | 300/300 lines; transfer during freeze 0.63 s; freeze → first new line 1.55 s; server peer endpoint moved to 10.77.0.2 |
-
-The link needs MTU 1280. At the default 1420, big packets vanished on the mobile carrier and an ssh transfer stalled at 0.03 MB/s.
-
-### Chrome (`spike/chrome/`, details and dead ends in `spike/chrome/NOTES.md`)
-
-Two approaches, both tested from archserver to the laptop with a test profile logged into a local test site. Real profiles and keyrings were not touched.
-
-**1. Carry the profile (graceful close).** Chrome on A closes cleanly (0.16–0.19 s), the profile (1.8 MB without caches) is beamed over, and B starts Chrome on it with `--restore-last-session`. 5/5 runs passed: same 4 tabs, still logged in (the server saw the cookie arrive from the laptop), localStorage and sessionStorage, the form draft, and the session-only cookie. A ran Chrome 157 and B Chrome 159, which upgraded the profile without trouble. Copying a profile while Chrome is still running does not work: cookies reach disk only about every 30 s, and B treats the copy as crashed. The test profile uses `--password-store=basic` (fixed key, `v10` cookies). A real keyring profile (`v11`) also needs the "Chrome Safe Storage" secret moved, which is not built yet.
-
-**2. Freeze the whole running Chrome (CRIU).** 17–18 processes came back on the laptop with the same tabs, cookies, local and session storage, the form draft, and an in-memory JavaScript variable. A request from the restored page was accepted as logged in.
-
-| run | dump | restore | pre-staged | during freeze (zstd) | freeze → running on B |
-|---|---|---|---|---|---|
-| headless #1 | 0.37 s | 0.45 s | 10.5 MB | 51.0 MB | 8.5 s |
-| headless #2 | 0.38 s | 0.49 s | 10.5 MB | 51.2 MB | 8.7 s |
-| headed, on Xvfb, X server frozen with it | 0.41 s | 0.63 s | 14.8 MB | 53.0 MB | 10.2 s |
-
-Requirements found the hard way: `--no-sandbox` (CRIU cannot dump the sandbox's nested PID namespace, a real security cost), no GPU (Xvfb without GLX; `/dev/dri` cannot be dumped), Chrome in its own netns and IPC namespace (otherwise a QUIC socket bound to A's LAN address cannot be recreated on B), crashpad reparented into the tree, `--file-locks`, `--ghost-limit 64M`. TCP connections to the site are closed on restore and Chrome reconnects.
-
-### Interactive terminal, mid-typing (`spike/term/`, details in `spike/term/NOTES.md`)
-
-Setup: a local bash in a pty, ssh'd over our WireGuard into the server, with a command half typed. That session moves to the laptop. A new client attaches there and sees the old screen and the partial line, and pressing Enter runs the command on the same remote shell over the same TCP connection. Exiting the remote shell shows the local bash with its env and cwd intact, now running on the laptop. 16 laptop runs passed; the one failure was a port clash in the test, since fixed.
-
-The pty master belongs to a holder process, either `term.py holder` (about 100 lines of stdlib Python, replays the last 256 KiB to a new client) or a tmux server. CRIU dumps holder + bash + ssh as one tree and re-binds the holder's unix socket at its path. No client may be attached at dump time. A real GUI terminal stays on its own machine and only reattaches: the emulator holds the display, D-Bus and GPU, which cannot move. Everything below the pty master moves.
-
-| B and path | holder | freeze → usable on B |
-|---|---|---|
-| same box, fresh netns | pty / tmux | 0.35 / 0.33–0.35 s |
-| laptop, direct link (`wgL`) | pty / tmux | 1.64 / 0.86 s |
-| laptop, Tailscale relay | pty / tmux | 0.84–1.35 / 0.84–0.96 s |
-| laptop, congested relay (40–130 KB/s) | pty / tmux | 43–51 / 14.5–17 s, and ssh still survived |
-
-Dump (0.03 s) and restore (0.15–0.36 s) stay constant, so transfer accounts for all the variance. The tmux tree is 0.57 MB compressed and the pty tree 1.7 MB. B restores with a fresh `devpts` instance, because CRIU recreates the pty with A's number, and if B already uses that number the restore fails.
-
 ## Install
 
 ```
@@ -154,57 +153,49 @@ ownbox install seethis
 seethis check
 ```
 
-`ownbox install` installs the system dependencies (`criu`, `iproute2`, `util-linux`, `openssh`, `procps`, `sudo`; `qemu`, `tailscale` and `curl` are optional) and builds the Python venv. `seethis check` lists what is still missing, including whether the kernel supports CRIU and WireGuard.
+`ownbox install` installs the system dependencies (`criu`, `iproute2`, `util-linux`, `openssh`, `procps`, `sudo`, `nftables`, `iptables`, `fzf`, `tigervnc` for sessions; `gtk-vnc`, `qemu`, `tailscale` and `curl` are optional), builds the Python venvs, and fetches a user-space PulseAudio for `--audio` sessions when it can. `seethis check` lists what is still missing, including whether the kernel supports CRIU. Both machines of a move need seethis, criu and passwordless sudo, and the same user id.
 
-## Usage
+## Earlier spikes
 
-Hibernate: see the table above. Moving between devices (spikes):
+Before `seethis send` existed, spikes measured the pieces one at a time; they still run (`seethis spike lan|vm|device HOST`):
 
-```
-seethis check                 prerequisites on this machine
-seethis spike lan             spike 1 (network namespaces on one box)
-seethis spike vm              spike 2 (into a QEMU VM)
-seethis spike device HOST     spike 3 (to another machine over Tailscale)
-```
+- An ssh session over WireGuard moved between network namespaces, into a QEMU VM, and to the laptop behind carrier NAT over Tailscale: 300/300 lines, no reconnect, freeze -> first new line 0.13 s (netns), 0.70 s (VM), 1.5-3.3 s (laptop over a DERP relay at 1-2 MB/s).
+- A direct UDP path between two carrier NATs by a birthday-paradox punch (`spike/punch/`): 4/4 direct, 31 ms vs 53 ms relayed RTT; needs MTU 1280.
+- Chrome profile carry and whole-Chrome freeze (`spike/chrome/NOTES.md`), and terminals mid-typing (`spike/term/NOTES.md`): the ideas the `chrome-carry`, session and `term` kinds are built on.
 
-The spikes need passwordless `sudo`. For `spike device`, HOST must be reachable by `ssh HOST`, run seethis installed at the same path (same user, `ownbox install seethis`), and have passwordless sudo.
+The direction the network part is meant to go: connections to your own servers keep working because the target takes over the source's WireGuard identity; connections to servers you do not control reconnect, with cookies and sessions carried.
 
 ## Limitations
 
-Send:
+Moving (`send`):
 
-- **A program that talks to the desktop, the GPU or another program outside its tree does not move** as a plain tree: an X/Wayland/D-Bus/PulseAudio connection, an open `/dev/dri` or `/dev/nvidia*`, a unix socket to a process outside the tree (the systemd journal of a service included), a nested PID namespace (Chrome's sandbox). `seethis list --all` says which applies. GUI programs move inside a seethis session instead.
-- **TCP connections to other machines are closed on the other side** and must reconnect (unless the program runs in a session that carries its network). Listening sockets bound to 0.0.0.0 or 127.0.0.1 move; one bound to this machine's own address does not.
-- **The same PIDs must be free on the other machine**: CRIU restores every process and thread with its PID. If one is taken, the move is refused before the freeze, with the PID named.
-- Files the program has open for writing are copied at the freeze to the same path on the other machine (an existing different file there is kept as `NAME.seethis-bak-ID`). Files it does not hold open (a project tree, a database it reopens) are not synced.
-- Same user id, same CPU architecture, compatible kernels (7.3.4 <-> 7.3.8 worked). Both machines need seethis, criu, and passwordless sudo.
-- The shell on the old machine prints "Killed" for a job that moved: the program lives on the other machine now.
-- The picker shows only process trees started near where you run it (under your cwd or on your terminal); others need a QUERY or `--all`, so one keystroke cannot move someone else's database.
+- **GPU programs on your real display do not move.** A program holding X/Wayland, D-Bus, PulseAudio, `/dev/dri` or `/dev/nvidia*`, or a unix socket to a process outside its tree, cannot be frozen; `seethis list --all` says which applies. GUI programs move only when started in a session.
+- **Sessions render in software** (Mesa llvmpipe, no `/dev/dri`). Video at 640x360 and 2D games are fine; heavy WebGL or 3D games will be slow. CUDA programs are not moved to another machine at all (the laptop has no NVIDIA GPU; `hibernate` is for CUDA on the same box).
+- **Chrome in a session runs with `--no-sandbox`** (CRIU cannot dump the sandbox's nested PID namespace), a real security cost, and Chrome shows a warning bar. YouTube images are sometimes unrestorable (an fd in flight in a socket queue); the mover retries with a fresh freeze, each attempt freezing the browser again for 1-3 s.
+- **chrome-carry is not a freeze**: JavaScript heap state is lost and pages reload. Form fields, scroll, focus, caret and media position are re-applied only for a Chrome that has a DevTools port. Carrying into a session converts cookies to Chrome's fixed key (`v10`).
+- **TCP connections to other machines reconnect** after a move: B has a different public address. TCP inside a session (loopback, the session's own address) and UDP sockets survive.
+- **Payload sizes**: a terminal 0.7-1.3 MB, a Tk session 6.5 MB, a game 2.6-10.7 MB, Chrome in a session 91 MB per move. The first move to a machine with different packages also sends the differing libraries once: 2.5 MB for a CLI program, 82.5 MB for the Tk session, 237-251 MB for anything that maps Mesa when Mesa versions differ.
+- Files the program has open for writing are copied at the freeze to the same path (a different existing file there is kept as `NAME.seethis-bak-ID`). Files it does not hold open are not synced.
+- A GUI session's audio is opt-in (`--audio`), gaps 2.5-4.2 s after a move, and has only been measured on one machine.
+- A session has no window manager: the app sits at its own size in the corner of the session display (1280x800 by default, `--geometry`); maximizing the viewer resizes the display, not the app. Closing the viewer window leaves the app running (`seethis sessions`, `seethis stop`).
+- Apps in a session get no portals, no accessibility bus and no D-Bus activation (each would put a host service into the tree); a file chooser falls back to GTK's own, and screen readers do not see session apps.
+- The window that opens on B was tested on a use-computer virtual desktop, not on a real GNOME login; there it may open behind the focused window.
+- Same user id, same CPU architecture, compatible kernels (7.3.4 <-> 7.3.8 worked).
+- **Most of the newest code is untested against a real second machine.** The laptop has been offline since about 03:50 on 2026-12-21; the PID-namespace restore, in-session TCP, the unix-socket VNC, Chrome, games and the following window were measured against seethis-vm only, which shares the host's files and so never exercises library pre-staging. The VM's file share also served stale copies of the code for a while (03:55-04:12); runs drop its page cache first now.
+- A move whose destination dies right after restoring can confuse the rollback on A (reported, being fixed in beam-core); a move to a machine that is switched off mid-way can lose a program that had already arrived there.
+- The picker shows only process trees started near where you run it (under your cwd or on your terminal); others need a QUERY or `--all`. Your everyday Chrome profile is only carried when picked by exact id or interactively, never by a search.
 - Restored programs keep the other machine's differing libraries pinned in a RAM store (`/dev/shm/seethis-cas`, capped at 1 GiB, least recently used evicted, `seethis gc`).
 
 Hibernate:
 
-Hibernate:
-
-- **CUDA only.** `cuda-checkpoint` handles CUDA contexts. A process using the GPU through Vulkan, OpenGL or a display server (games, a browser with GPU acceleration, cvoiced if it ever moved off CUDA) is not covered. NCCL, CUDA IPC between processes, and multi-GPU have not been tried.
-- **Restore needs the same PIDs free.** CRIU restores every task with its original PID. If something else took one meanwhile, `resume` refuses and the image stays. A listening port must also be free again.
-- **ollama is not handled.** Its model runner is a child of the ollama daemon (a root system service). Hibernating the runner alone would break ollama's view of it, and the daemon is a system unit, not a user unit. gpu-share already unloads ollama models cleanly, so this matters less.
-- **System (root) units** are not supported by `--unit`, only `systemctl --user` units. A bare PID of a root process works for hibernate.
-- **Connections to other machines** pause like anything else. A peer that times out in less than the hibernation (a remote API with a 10 s timeout) drops the connection, and the program sees a normal network error after resume.
-- **Disk images are big**: about VRAM in use plus the process's RAM. A 3.4 GB model server wrote 3.9 GB. Model weights already on disk are dumped again, because they sit in VRAM.
-- Journal lines written after a resume still go to the unit's journal. Lines buffered in the old journal socket at dump time could be lost (not observed).
-- `cuda-checkpoint` is NVIDIA's closed binary, fetched from github.com/NVIDIA/cuda-checkpoint at install. It reported version 620.70.06, matching the driver.
-
-Moving between devices:
-
-- Open files are copied to B at freeze time, which is fine for a small output file. Large or shared files (a database, a project tree) need real syncing, which does not exist yet.
-- Library mismatch is handled by shipping A's copies (see spike 3). A first move of a big program costs its differing libraries once. Kernels must still be compatible: 7.3.4 to 7.3.8 worked.
-- The direct path (`spike/punch/`) still needs signaling to exchange public endpoints (ssh over Tailscale here) and STUN to learn them. Neither carries data, but both are needed to set up the link. Hole punching is probabilistic: 4/4 so far on one pair of networks. A carrier that rate-limits or randomizes more aggressively could defeat it. The `wgL` link is not yet persistent or automatic; `link.sh` sets it up by hand and it lasts until reboot.
-- Terminals: the shell must start under a holder (tmux or `term.py`). Adopting a shell started directly in gnome-terminal is untested. An ssh-agent connection outside the moved tree would block the dump (the spike runs ssh without an agent). Moving a second time, from B onward, is untested.
-- Key exchange and device pairing do not exist yet: the spike uses a shared key file.
-- CRIU needs both devices to run Linux on the same CPU architecture, with compatible kernels and libraries.
-- A long-lived connection to a server you do not control cannot survive a move to a different network once the source is switched off, because no one is left to receive its packets. Such connections reconnect instead, with sessions and cookies carried over.
-- Chrome, whole-process freeze: only without the sandbox and without a GPU, in a virtual X server that moves with it. Seeing it on B would need a VNC-style viewer, which does not exist yet. Each move sends about 51 MB, against 1.8 MB for a profile carry. Profile carry with a real keyring (`v11` cookies) is not built yet.
+- **CUDA only.** `cuda-checkpoint` handles CUDA contexts. A process using the GPU through Vulkan, OpenGL or a display server is not covered. NCCL, CUDA IPC between processes, and multi-GPU have not been tried.
+- **Restore needs the same PIDs free.** If something else took one meanwhile, `resume` refuses and the image stays. A listening port must also be free again.
+- **ollama is not handled**: its model runner is a child of a root system service. gpu-share already unloads ollama models cleanly.
+- **System (root) units** are not supported by `--unit`, only `systemctl --user` units. A bare PID of a root process works.
+- **Connections to other machines** pause like anything else; a peer with a shorter timeout than the hibernation drops the connection.
+- **Disk images are big**: about VRAM in use plus the process's RAM (a 3.4 GB model server wrote 3.9 GB).
+- Journal lines buffered in the old journal socket at dump time could be lost (not observed).
+- `cuda-checkpoint` is NVIDIA's closed binary, fetched from github.com/NVIDIA/cuda-checkpoint at install.
 
 ## License
 
