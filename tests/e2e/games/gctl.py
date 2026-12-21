@@ -117,11 +117,16 @@ def tmux(sid, *args):
 
 # ------------------------------------------------------------------ per game
 
+# llvmpipe maps its per-user disk shader cache writable and keeps writing it; the mover stages mapped files
+# as immutable content, so a changing cache index fails the move. Until the session env does this itself:
+NO_SHADER_CACHE = ["--env", "MESA_SHADER_CACHE_DISABLE=true"]
+
+
 def start(game):
     if game == "aliens":
-        argv = ["--gui", "--geometry", "800x600", "--name", "bg-aliens", "--", PY, "-I", os.path.join(G, "bin", "aliens_host.py")]
+        argv = ["--gui", "--geometry", "800x600", "--name", "bg-aliens", *NO_SHADER_CACHE, "--", PY, "-I", os.path.join(G, "bin", "aliens_host.py")]
     elif game == "bsu":
-        argv = ["--gui", "--geometry", "1024x768", "--name", "bg-bsu",
+        argv = ["--gui", "--geometry", "1024x768", "--name", "bg-bsu", *NO_SHADER_CACHE,
                 "--env", f"LD_LIBRARY_PATH={G}/root/usr/lib", "--env", f"CHROMIUM_BSU_DATA={G}/root/usr/share/chromium-bsu/",
                 "--", os.path.join(G, "root", "usr", "bin", "chromium-bsu")]
     elif game == "nethack":

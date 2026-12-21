@@ -188,12 +188,13 @@ class CliTreeCase:
     def before(self, h, ctx):
         return json.loads(h.py("tests/e2e/cli_counter.py", "state", ctx["pid"]))
 
-    def after(self, h, ctx, pre):
+    def after(self, h, ctx, pre, moved=True):
         s1 = json.loads(h.py("tests/e2e/cli_counter.py", "state", ctx["pid"]))
         time.sleep(0.5)
         s2 = json.loads(h.py("tests/e2e/cli_counter.py", "state", ctx["pid"]))
         checks = {"same process (token)": s1["token"] == pre["token"], "count kept": s1["n"] >= pre["n"],
-                  "keeps counting": s2["n"] > s1["n"], "runs on the destination": s1["host"] != pre["host"]}
+                  "keeps counting": s2["n"] > s1["n"],
+                  ("runs on the destination" if moved else "still on the source"): (s1["host"] != pre["host"]) == moved}
         bad = [k for k, v in checks.items() if not v]
         return not bad, f"n {pre['n']}->{s1['n']}->{s2['n']} on {s1['host']}" + ("" if not bad else "; FAILED: " + ", ".join(bad))
 
@@ -201,7 +202,41 @@ class CliTreeCase:
         h.sh(f"kill {ctx['pid']} 2>/dev/null", check=False)
 
 
-BUILTIN = [CliTreeCase(), GameCase("aliens"), GameCase("bsu"), GameCase("nethack")]
+class RollbackCase:
+    """A move that fails on purpose (SEETHIS_FAULT, one attempt): the send must report failure, the original
+    must be running again on the SOURCE with its state, and the destination must hold nothing of it."""
+
+    def __init__(self, inner, fault):
+        self.inner, self.fault = inner, fault
+        self.name = f"rollback-{fault}-{inner.name}"
+        self.send_env = f"SEETHIS_FAULT={fault} SEETHIS_ATTEMPTS=1"
+        self.expect_fail = True
+
+    def start(self, h):
+        return self.inner.start(h)
+
+    def before(self, h, ctx):
+        return self.inner.before(h, ctx)
+
+    def after(self, h, ctx, pre):          # h is the SOURCE here
+        if isinstance(self.inner, CliTreeCase):
+            return self.inner.after(h, ctx, pre, moved=False)
+        return self.inner.after(h, ctx, pre)
+
+    def leftovers(self, dst, ctx):
+        if "sid" in ctx:
+            r = dst.sh(f"ls -d /run/seethis/sessions/{ctx['sid']} 2>/dev/null; ip netns list | grep -c {ctx['sid']} || true", check=False)
+            return [x for x in r.stdout.split() if x not in ("0",)]
+        r = dst.sh(f"kill -0 {ctx['pid']} 2>/dev/null && cat /proc/{ctx['pid']}/cmdline | tr '\\0' ' '", check=False)
+        return [r.stdout.strip()] if "cli_counter" in r.stdout else []
+
+    def stop(self, h, ctx):
+        self.inner.stop(h, ctx)
+
+
+BUILTIN = [CliTreeCase(), GameCase("aliens"), GameCase("bsu"), GameCase("nethack"),
+           RollbackCase(CliTreeCase(), "restore"), RollbackCase(GameCase("aliens"), "restore"),
+           RollbackCase(GameCase("aliens"), "transfer")]
 
 
 def load_cases():
@@ -231,6 +266,21 @@ def run_one(case, dname):
         pre = case.before(src, ctx)
         res = send(src, dst, ctx["pick"], getattr(case, "send_env", ""))
         row["send"] = res
+        if getattr(case, "expect_fail", False):
+            if res.get("ok"):
+                moved = True
+                row["detail"] = "the faulted send reported success"
+                return row
+            if "SEETHIS_FAULT" not in (res.get("error") or ""):
+                # it failed, but not because of the injected fault: that proves nothing about rollback
+                row["detail"] = f"send failed for another reason than the injected fault: {res.get('error', '')[:300]}"
+                return row
+            ok, detail = case.after(src, ctx, pre)
+            left = case.leftovers(dst, ctx)
+            row["ok"] = ok and not left
+            row["detail"] = (f"send failed as injected ({res.get('error', '')[:80]}); back on {src.name}: {detail}"
+                             + (f"; LEFT ON {dst.name}: {left}" if left else f"; nothing left on {dst.name}"))
+            return row
         if not res.get("ok"):
             row["detail"] = f"send failed: {res.get('error', '')}".strip()[:400]
             return row
