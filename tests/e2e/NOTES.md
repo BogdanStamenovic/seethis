@@ -127,3 +127,8 @@ laptop does that. pids are offset (see 14). Data goes over the ssh tunnel when d
    hint treated as a failure?), in both PKU modes; carry a2v PASS, v2a harness error again.
    A run with --cases (no --no-write) overwrites RESULTS.md with only those rows: kept the batch 3 table plus
    an update note instead.
+28. My slip (06:34): to chain batch 8 after batch 7 I waited with `pgrep -f "a\|b"`; pgrep is ERE, `\|` is a
+   literal bar, so the wait ended at once and batch 8 started on the VM batch 7 was using. Killed it with
+   SIGKILL (so its exit trap could not power the VM off under batch 7) within ~1 min; it left one session
+   (a4c41b, running, not frozen) on archserver, stopped. Batch 7's core job kept running. vm.sh batch will
+   refuse to start while another batch holds the VM.
