@@ -1,0 +1,4 @@
+# Batch 15 (core-98's speed pass, beam-core 8b13c7b+): aliens a2v and v2a, x3 each, from core's worktree so the
+# send results carry phases_a / remote.phases_b. Full send JSON per move: /mnt/offload/bg-e2e-logs/sends/.
+# Waits for the operator to release memory; may run after batch 14 or instead of it if time is short (~6 min).
+/home/bodas/data/seethis-wt/core :: python3 tests/e2e/run.py --cases game-aliens --dirs a2v,v2a,a2v,v2a,a2v,v2a --no-write
