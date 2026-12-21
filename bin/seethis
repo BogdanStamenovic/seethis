@@ -7,6 +7,7 @@ seethis - move a running process, with its live network connections, to another 
 
   seethis send HOST [QUERY]     pick something running here (fzf, or QUERY) and move it to HOST; keeps running there
                                 --pick ID, --yes, --dry-run, --json, --all
+  seethis chrome [URL...]       start Chrome inside a movable session; Chrome flags after --
   seethis list [--all] [--json] what can be moved from here, and why not
   seethis term [NAME]           start a shell that can be moved (attach: seethis term attach NAME)
   seethis park PID|--unit U     move a process's GPU state to RAM, freeing its VRAM (~1 s; it blocks until resumed)
@@ -36,6 +37,7 @@ check() {
 case "${1:-}" in
   park|hibernate|resume|status|forget|--json) exec python3 "$ROOT/src/seethis/hib.py" "$@" ;;
   run|view|sessions|exec|stop|logs) exec python3 "$ROOT/src/seethis/session.py" "$@" ;;
+  chrome) shift; exec python3 "$ROOT/src/seethis/adapters/chrome.py" "$@" ;;
   send|receive|list|term)
     PY=$ROOT/.venv/bin/python; [ -x "$PY" ] || { echo "seethis: $ROOT/.venv is missing (run: ownbox update seethis)" >&2; exit 1; }
     PYTHONPATH=$ROOT/src exec "$PY" -m seethis.beam.cli "$@" ;;

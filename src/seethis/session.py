@@ -730,6 +730,20 @@ def logs(ref: str | None, tail: int = RING) -> str:
 
 # ---------------------------------------------------------------- beam provider
 
+def _app(rec: dict):
+    """The adapter module for a session started by an app launcher (env SEETHIS_APP=chrome ->
+    seethis.adapters.chrome). It may define session_target_meta(rec, meta), session_pre_dump(meta)
+    and session_verify(meta, pid); a missing adapter just means no app hooks."""
+    name = (rec.get("env") or {}).get("SEETHIS_APP")
+    if not name or not name.isidentifier():
+        return None
+    try:
+        import importlib
+        return importlib.import_module(f"seethis.adapters.{name}")
+    except ImportError:
+        return None
+
+
 def _target(m: dict):
     from seethis.beam.target import Target
     pids = tree_pids(m["pid"])
@@ -749,6 +763,9 @@ def _target(m: dict):
     meta["pids"] = pids
     meta["netns_path"] = f"/run/netns/{m['netns']}"  # core runs criu dump inside it, so the netns itself is not dumped
     meta["src_host"] = socket.gethostname()
+    app = _app(m)
+    if app and hasattr(app, "session_target_meta"):
+        app.session_target_meta(m, meta)
     return Target(
         kind="session", id=f"session:{m['id']}", title=f"{m['name']} (seethis session)",
         detail=detail, movable=not bad,
@@ -775,6 +792,9 @@ class SessionProvider:
         if t.meta.get("gui"):
             from seethis import viewer
             viewer.close_viewers(t.meta["ns_ip"])
+        app = _app(t.meta)
+        if app and hasattr(app, "session_pre_dump"):
+            app.session_pre_dump(t.meta)  # may add to t.meta (sent to B)
         # hold A's plumbing while the move is in flight (helper waits for this marker)
         _priv_or_local("_mark", t.meta["id"], "set")
 
@@ -788,6 +808,10 @@ class SessionProvider:
         r = subprocess.run(priv_cmd("_restored", json.dumps(meta), str(pid)), capture_output=True, text=True)
         if r.returncode != 0:
             raise RuntimeError(f"session post_restore: {r.stderr.strip()}")
+        app = _app(meta)
+        if app and hasattr(app, "session_verify"):
+            rep = app.session_verify(meta, pid)  # raises if the app did not survive
+            print(f"seethis: {meta.get('app') or 'app'} after restore: {json.dumps(rep)}", file=sys.stderr)
         if meta.get("gui") and os.environ.get("SEETHIS_NO_VIEWER") != "1":
             try:
                 from seethis import viewer
