@@ -290,6 +290,8 @@ def inspect(root: int, pids: list[int] | None = None, own_netns: bool = False) -
                 ti.has_pty = True
             elif t.startswith("/dev/pts/") or t.startswith("/dev/tty"):
                 ti.has_pty = True
+            elif t.startswith(("/proc/", "/sys/")):
+                pass  # pseudo-files (Chrome keeps /proc/self/statm open): criu reopens them, nothing to ship
             elif t.startswith("/") and not t.endswith(" (deleted)"):
                 try:
                     st = os.stat(ti.fs(t))
