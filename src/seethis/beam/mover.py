@@ -86,6 +86,8 @@ def send_criu(link: Link, t: Target, prov, dry_run: bool = False) -> dict:
         ro = info.mapped | {p for p, o in info.open_files.items() if not o["write"]}
         hashes = staging.hash_files(ro, info.fsroot)
         dirs = sorted(info.cwds | {os.path.dirname(p) for p in info.unix_binds} | {os.path.dirname(p) for p in carry})
+        own = [d.rstrip("/") + "/" for d in t.meta.get("provider_dirs", [])]  # made by prepare_restore
+        dirs = [d for d in dirs if not any((d + "/").startswith(o) for o in own)]
         st["hash_s"] = round(time.time() - t0, 3)
         st["pids"] = len(info.pids)
         link.send_json({"op": "plan", "id": mid, "target": t.to_json(), "hashes": hashes, "dirs": dirs,
