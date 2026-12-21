@@ -17,38 +17,61 @@ It is built on [CRIU](https://criu.org): the program is frozen, its image travel
 
 ## First five minutes
 
-Everything below was typed on archserver on 2026-12-21 and the output is pasted as it came; the second machine was seethis-vm because the laptop was asleep. For your laptop, put its ssh name (`arch`) where it says `seethis-vm`. Every move needs passwordless sudo on both machines (CRIU runs as root) and ssh key login to the other one.
+Every command below was run on archserver on 2026-12-21 and its output is pasted as it came: steps 1, 2 and 5 by `tests/session/first_five.sh` at 08:00 CET (log `/mnt/offload/bg-e2e-logs/first-five-0800.txt`), steps 3 and 4 by hand earlier that morning (hence the other session id, 5cc63e). The second machine was seethis-vm, because the laptop was asleep; for your laptop, put its ssh name (`arch`) where it says `seethis-vm`. Every move needs passwordless sudo on both machines (CRIU runs as root) and ssh key login to the other one. `--yes` answers the `[Y/n]` that `send` asks interactively.
 
 **1. Check the other machine** (nothing is frozen; each problem prints the command that fixes it):
 
 ```
 $ seethis doctor seethis-vm
+seethis: new host seethis-vm: key accepted and remembered (fingerprint unavailable)
+seethis: note: seethis-vm runs seethis unknown, this machine 48dee1a (same protocol)
+seethis: direct TCP to 10.0.2.15:44971 failed (timed out); tunneling the data through ssh
+seethis doctor: archserver -> seethis-vm
+  ok   archserver: passwordless sudo
+  ok   archserver: criu check - criu 4.3.1
+  ok   archserver: crit (CRIU image tool) - works
+  ok   archserver: stale CRIU lock rules - 0 iptables DROP rules left by old dumps (each drops a future connection that reuses its address/port pair)
+  ok   archserver: kernel - 7.3.4-arch1-2
+  ok   archserver: free memory - 6.7 GiB available
+  ok   archserver: room for images (/dev/shm) - 7.7 GiB free
+  ok   archserver: seethis version - protocol 2, commit 48dee1a
+  ok   ssh: ssh key login - ssh seethis-vm works without a password
+  ok   seethis-vm: passwordless sudo
+  ok   seethis-vm: criu check - criu 4.3.1
+  ok   seethis-vm: crit (CRIU image tool) - works
+  ok   seethis-vm: stale CRIU lock rules - 0 iptables DROP rules left by old dumps (each drops a future connection that reuses its address/port pair)
+  ok   seethis-vm: kernel - 7.3.4-arch1-2
   ok   seethis-vm: free memory - 2.1 GiB available
   ok   seethis-vm: room for images (/dev/shm) - 1.2 GiB free
   ok   seethis-vm: Xvnc (GUI sessions) - /usr/bin/Xvnc
   ok   seethis-vm: gtk-vnc viewer (GUI sessions) - ok
-  ok   seethis-vm: seethis version - protocol 2, commit a1789fb
+  ok   seethis-vm: seethis version - protocol 2, commit unknown
   warn seethis-vm: data link - direct TCP blocked; data goes through ssh (works, slower)
        run: allow TCP ephemeral ports into seethis-vm
 ready: seethis send seethis-vm should work
 ```
 
-(the first lines, all `ok`, are cut here; the VM's firewall is what the `warn` is about.)
+The `warn` is the VM's firewall; data then goes through ssh. "seethis unknown" is the VM's test copy, which has no git metadata.
 
-**2. Start something movable.** A program already open on your desktop cannot be moved; start it inside a session. Any GUI program works the same way (`seethis chrome URL` for Chrome, a game, a Tk app):
+**2. Start something movable.** A program already open on your desktop cannot be moved: start it inside a session. Any GUI program works the same way (`seethis chrome URL` for Chrome, a game, a Tk app):
 
 ```
 $ seethis run --gui --name tk -- python3 tests/session/tkstate.py
-session 5cc63e (tk) pid 2329554, address 10.97.95.126, VNC /run/seethis/sessions/5cc63e/run/vnc (seethis view 5cc63e)
+session d01b9e (tk) pid 3049686, address 10.97.235.102, VNC /run/seethis/sessions/d01b9e/run/vnc (seethis view d01b9e)
 
 $ seethis sessions
-5cc63e  tk               pid 2329554  10.97.95.126    no viewer    up 0m03s  python3 tests/session/tkstate.py
+d01b9e  tk               pid 3049686  10.97.235.102   no viewer    up 0m03s  python3 tests/session/tkstate.py
 
 $ seethis list
-  session:5cc63e         tk (seethis session)
-      GUI session 5cc63e: python3 tests/session/tkstate.py (4 procs, 119 MB)
-(54 other process trees of yours not shown: `seethis list --all`, or name one in `seethis send HOST QUERY`)
+  session:d01b9e         tk (seethis session)
+      GUI session d01b9e: python3 tests/session/tkstate.py (4 procs, 119 MB)
+x tree:2010398           /opt/claude-code/bin/claude --model opus --permission-mode bypassPermi
+      pid 2010398, 4 process(es), 349 MB RSS, cwd /home/bodas/data/seethis-wt/session; 2 TCP connection(s) will be closed and must reconnect on B (e.g. 192.168.1.139:40734 -> 160.79.104.10:443)
+      cannot move: it writes to a terminal on this machine that it does not control (start it under `seethis term`, or with output to a file)
+(51 other process trees of yours not shown: `seethis list --all`, or name one in `seethis send HOST QUERY`)
 ```
+
+The `x` line is a program that cannot move, with the reason.
 
 **3. See it.** `seethis view tk` opens its window on your desktop. archserver has no desktop login, so there it says so:
 
@@ -69,28 +92,51 @@ dry run: session:5cc63e -> seethis-vm (ssh link)
   116 mapped files, 6 differ on B and would be pre-staged
 ```
 
-Without `--dry-run` (another `tk` session, same commands; from `tests/session/first_five.sh`, run in a VM batch at 06:54Z):
+**5. Send it there and back.** `seethis send HOST` with no name opens a picker (type to filter, Enter to pick):
 
 ```
 $ seethis send seethis-vm tk --yes
-seethis: moving session:4b49db (tk (seethis session)) to seethis-vm
+seethis: moving session:d01b9e (tk (seethis session)) to seethis-vm
 seethis: new host seethis-vm: key accepted and remembered (fingerprint unavailable)
-seethis: note: seethis-vm runs seethis unknown, this machine 3d3a4df (same protocol)
-seethis: direct TCP to 10.0.2.15:43491 failed (timed out); tunneling the data through ssh
+seethis: note: seethis-vm runs seethis unknown, this machine 48dee1a (same protocol)
+seethis: direct TCP to 10.0.2.15:39973 failed (timed out); tunneling the data through ssh
 seethis: preflight: 4 processes, about 49 MB to move
+seethis: copying 6 files seethis-vm lacks (1.7 MB) before the freeze
 seethis: freezing
-seethis: frozen in 0.06 s; sent 7.7 MB in 0.17 s (46 MB/s); restoring there
+seethis: frozen in 0.05 s; sent 7.7 MB in 0.19 s (40 MB/s); restoring there
 seethis: restored on seethis-vm in 0.10 s; handing over
-seethis: no graphical session here. To see session 4b49db: from a machine with a display, `ssh -L 5900:/run/seethis/sessions/4b49db/run/vnc seethis-vm` and a VNC client on localhost:5900, or `seethis send` it to that machine.
-running on seethis-vm (pid 3747781); stopped for 1.3 s
-  session:4b49db: (freeze -> running 1.3 s; dump 0.055 s, image 7.7 MB on the wire in 0.168 s, restore 0.1 s; pre-staged 6 files, 0.0 MB)
-  seethis: no graphical session here. To see session 4b49db: from a machine with a display, `ssh -L 5900:/run/seethis/sessions/4b49db/run/vnc seethis-vm` and a VNC client on localhost:5900, or `seethis send` it to that machine.
+seethis: no graphical session here. To see session d01b9e: from a machine with a display, `ssh -L 5900:/run/seethis/sessions/d01b9e/run/vnc seethis-vm` and a VNC client on localhost:5900, or `seethis send` it to that machine.
+running on seethis-vm (pid 966); stopped for 1.334 s
+  session:d01b9e: (freeze -> running 1.334 s; dump 0.051 s, image 7.7 MB on the wire in 0.194 s, restore 0.1 s; pre-staged 6 files, 0.1 MB)
+  seethis: no graphical session here. To see session d01b9e: from a machine with a display, `ssh -L 5900:/run/seethis/sessions/d01b9e/run/vnc seethis-vm` and a VNC client on localhost:5900, or `seethis send` it to that machine.
 
 $ seethis sessions    # on seethis-vm
-4b49db  tk               pid 3747781  10.97.196.110   no viewer    up 0m13s  python3 tests/session/tkstate.py
+d01b9e  tk               pid 966      10.97.235.102   no viewer    up 0m13s  python3 tests/session/tkstate.py
+
+$ seethis send archserver tk --yes    # on seethis-vm
+seethis: moving session:d01b9e (tk (seethis session)) to archserver
+seethis: new host archserver: key accepted and remembered (fingerprint unavailable)
+seethis: note: archserver runs seethis 48dee1a, this machine unknown (same protocol)
+seethis: direct TCP to 127.0.0.1:45947 failed ([Errno 111] Connection refused); tunneling the data through ssh
+seethis: preflight: 4 processes, about 53 MB to move
+seethis: freezing
+seethis: frozen in 0.15 s; sent 7.7 MB in 0.18 s (43 MB/s); restoring there
+seethis: restored on archserver in 0.03 s; handing over
+seethis: no graphical session here. To see session d01b9e: from a machine with a display, `ssh -L 5900:/run/seethis/sessions/d01b9e/run/vnc archserver` and a VNC client on localhost:5900, or `seethis send` it to that machine.
+running on archserver (pid 3050828); stopped for 0.949 s
+  session:d01b9e: (freeze -> running 0.949 s; dump 0.152 s, image 7.7 MB on the wire in 0.18 s, restore 0.027 s; pre-staged 0 files, 0.0 MB)
+  seethis: no graphical session here. To see session d01b9e: from a machine with a display, `ssh -L 5900:/run/seethis/sessions/d01b9e/run/vnc archserver` and a VNC client on localhost:5900, or `seethis send` it to that machine.
+
+$ seethis sessions
+d01b9e  tk               pid 3050828  10.97.235.102   no viewer    up 0m18s  python3 tests/session/tkstate.py
+
+$ seethis stop tk
+
+$ seethis sessions
+no sessions
 ```
 
-(The VM has no desktop login, hence the hint twice; "seethis unknown" is the VM's test copy, which has no git metadata.) **Sending it back from the VM is not shown here**: in that run the walkthrough script itself broke on that step (it named the wrong host), so the send back was never attempted. Sessions moving VM -> archserver are measured in the round-trip row under Measured (batch 9, 0.98 s). The script is fixed (`uname -n`), and its next run replaces this paragraph.
+The VM and archserver have no desktop login, hence the hint after each move.
 
 On a machine with a desktop login (your laptop), the session's window opens there by itself when it arrives (0.36 s from restore to window on screen, measured on a virtual desktop). Closing that window does not stop the program: `seethis view tk` reopens it, `seethis stop tk` ends it.
 
