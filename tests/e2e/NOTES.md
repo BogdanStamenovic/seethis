@@ -1,0 +1,73 @@
+# e2e suite and test games: narrative log (games-a7, 2026-12-21)
+
+What this area is: `tests/e2e/run.py`, one runner that starts real software on one machine, moves it with the
+real `seethis send HOST --pick ID --yes`, and checks by program on the other machine that the state came
+along and that it keeps running. Results go to `RESULTS.md` / `RESULTS.json`. The games and their helpers
+are in `tests/e2e/games/`, the second test machine in `tests/e2e/vm.sh`.
+
+## The games (none is installed system-wide; `games/fetch.sh` puts them in ~/.cache/seethis-games)
+
+| case | game | why it | state read how |
+|---|---|---|---|
+| game-aliens | pygame-ce 2.5.8 `aliens` (shipped with pygame-ce), SDL2 | 2D, Python, pip only | in-process probe `aliens_host.py`: SIGUSR1 writes token, frames, score, rounds, player x |
+| game-bsu | Chromium B.S.U. 0.9.16 (Arch package, extracted) | OpenGL 1.x game, renders on Mesa llvmpipe | paused frame thumbnail before vs after, compared to the pause noise on A; frames change after unpause |
+| game-nethack | NetHack 5.0 (Arch package, extracted) | terminal game | tmux holder in the tree: screen text identical, turn counter T: advances on input after |
+
+Input goes through XTest (`gx.py`, python-xlib, no xdotool) or `tmux send-keys`. Helpers that need the X
+display run inside the session (`seethis exec`), because the X socket is abstract and lives in the session's
+netns; they exit (and are reaped) before any dump.
+
+## Log, in order (dead ends included)
+
+1. **No games anywhere** (archserver and laptop: none installed). Chose small packages extracted in user
+   space plus a pip game. SuperTux/Pioneer AppImages are 300-780 MB: too big.
+2. `chromium-bsu` linked `libjxl.so.0.13` through sdl2_image 2.8.12-3; archserver has libjxl 0.12. `fetch.sh`
+   pulls libjxl 0.13 beside the games when the system lacks it.
+3. **Xvnc opens /dev/dri/renderD128 twice even with no GL client** (strace -k): `vncDRI3Init`, and GLX init
+   through libEGL_nvidia / nvidia-drm_gbm. A GPU fd in the tree cannot be dumped. Fix without a mount ns:
+   `-rendernode /nonexistent` + `__EGL_VENDOR_LIBRARY_FILENAMES=.../50_mesa.json LIBGL_ALWAYS_SOFTWARE=1`
+   -> 0 /dev fds in Xvnc. GL clients with `__GLX_VENDOR_LIBRARY_NAME=mesa` render on llvmpipe (libgallium
+   mapped, 0 dri fds). Passed to session-9d; the session runtime carries it (SOFT_GL_ENV).
+4. NetHack has `/etc/nethack/sysconf` compiled in and refuses to start without it. No system install allowed,
+   so `fetch.sh` writes a copy of the binary with that string replaced by the same-length
+   `/tmp/bg-nethack/sysc` (read once at startup; the moved process does not need it again).
+5. Local CRIU prototype (`lmove.sh`, before `seethis send` existed): all three games froze, were killed and
+   restored on archserver in a fresh netns; aliens kept its token and frame counter (208 -> 234), B.S.U. kept
+   rendering, NetHack's screen was byte-identical. Dump 0.11-0.55 s, restore 0.08-0.11 s, images 3-76 MB raw.
+6. **Second move of a restored tree failed**: `mnt: FS mnt ./home/bodas/.kinreply ... unsupported`. A restored
+   tree lives in the private restore mount ns; dumping it from outside makes CRIU dump that mount ns. Running
+   criu in the tree's mount ns (`nsenter --mount=/proc/ROOT/ns/mnt`) fixes it. core already did this.
+7. **Size**: Mesa differs between archserver (26.2.7) and the laptop (26.3.1), so any tree that maps GL
+   (even pygame, through SDL) has 237-251 MB of differing mapped files: libLLVM.so.23.1 165 MB + libgallium
+   53 MB. B's content-addressed store keeps them across moves, so only the first move pays.
+8. First real `seethis send`: refused every session ("own net namespace" blocker in proc.inspect); then B
+   refused to create the session run dir as the user. Both fixed by core/session within the hour.
+9. CLI tree passed both ways to the laptop (freeze -> running 0.56 s / 0.49 s).
+10. A transient helper still in the tree as a zombie made the mover refuse ("pid N () belongs to another
+   user"). gctl now waits until the helper's pid is reaped.
+11. **The laptop went offline at ~03:48** (LAN and tailscale both; likely GNOME idle suspend). Built the VM.
+12. VM, first boot with 4 GB: OOM-killed at 03:58 (swap full on archserver). Now 2.5 GB, booted only for runs.
+13. **Incident**: booting the VM with `--systemd` started the host's enabled units inside it (hotlined,
+   watchers, cron) with the host's tokens, ~3 min. Powered off, reported; operator checked: no double posts.
+   The VM never boots systemd now; a guest-only `systemd-run` shim covers core's scope (core added a
+   non-systemd fallback afterwards). Operator's rule: the guest must not see secrets; `vm.sh` covers them
+   with tmpfs / /dev/null before anything runs and checks from inside.
+14. **PID collisions**: VM -> archserver failed with pids 638..1068 in use on archserver (CRIU restores
+   identical pids). Rig workaround: guest pids start at 3,000,000. Real fix (decided by manager-27):
+   sessions in their own pid ns (session-9d), pid-ns fallback for plain trees (core-98).
+15. **Mesa shader cache**: llvmpipe mmaps `~/.cache/mesa_shader_cache/index` shared and writable and keeps
+   writing it; the mover hashed and staged it like a library -> "arrived with the wrong hash", A rolled back
+   correctly. core now carries rw-shared mappings at the freeze; games also run with
+   `MESA_SHADER_CACHE_DISABLE=true`.
+
+## The test VM (tests/e2e/vm.sh), and what it does not prove
+
+virtme-ng guest on the host kernel: own kernel instance, own PID space, private /run and /dev/shm, own netns
+stack, reachable as `ssh seethis-vm`. Its root is the host fs (read-only, overlays on /home /etc /var /tmp),
+so every file is identical: **staging of differing libraries is never exercised against it** — only the
+laptop does that. pids are offset (see 14). Data goes over the ssh tunnel when direct TCP fails (slirp).
+16. **The VM served stale sources**: through the /home overlay the guest kept an old proc.py/session.py
+   (md5 differed from the host; ~03:55-04:12), so VM-side code was old in those runs. vm.sh now mounts the
+   checkouts and the games dir read-only and direct (--rodir). Also matched the guest's /home/bodas owner and
+   mode to the host (CRIU: "File home/bodas has bad mode 040700 (expect 040755)").
+17. 04:16: full suite vs seethis-vm on current code: 16/16 PASS both directions (RESULTS.md).

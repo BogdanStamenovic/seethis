@@ -58,7 +58,10 @@ class Host:
 A = Host("a", "archserver", None, REPO, "archserver")
 L_HOME = os.environ.get("E2E_LAPTOP_HOME", "/home/bodas")
 L = Host("l", "laptop", "arch", f"{L_HOME}/seethis-dev/{BRANCH}", "arch")
-DIRS = {"a2l": (A, L), "l2a": (L, A)}
+# the test VM (tests/e2e/vm.sh): sees the host's files, so it runs this very checkout
+# the VM sees host checkouts through a stale overlay: E2E_VM_REPO points it at a copy rsynced into the guest
+V = Host("v", "seethis-vm", "seethis-vm", os.environ.get("E2E_VM_REPO", REPO), "seethis-vm")
+DIRS = {"a2l": (A, L), "l2a": (L, A), "a2v": (A, V), "v2a": (V, A)}
 
 
 class CaseError(Exception):
@@ -186,12 +189,13 @@ class CliTreeCase:
     def before(self, h, ctx):
         return json.loads(h.py("tests/e2e/cli_counter.py", "state", ctx["pid"]))
 
-    def after(self, h, ctx, pre):
+    def after(self, h, ctx, pre, moved=True):
         s1 = json.loads(h.py("tests/e2e/cli_counter.py", "state", ctx["pid"]))
         time.sleep(0.5)
         s2 = json.loads(h.py("tests/e2e/cli_counter.py", "state", ctx["pid"]))
         checks = {"same process (token)": s1["token"] == pre["token"], "count kept": s1["n"] >= pre["n"],
-                  "keeps counting": s2["n"] > s1["n"], "runs on the destination": s1["host"] != pre["host"]}
+                  "keeps counting": s2["n"] > s1["n"],
+                  ("runs on the destination" if moved else "still on the source"): (s1["host"] != pre["host"]) == moved}
         bad = [k for k, v in checks.items() if not v]
         return not bad, f"n {pre['n']}->{s1['n']}->{s2['n']} on {s1['host']}" + ("" if not bad else "; FAILED: " + ", ".join(bad))
 
@@ -199,7 +203,75 @@ class CliTreeCase:
         h.sh(f"kill {ctx['pid']} 2>/dev/null", check=False)
 
 
-BUILTIN = [CliTreeCase(), GameCase("aliens"), GameCase("bsu"), GameCase("nethack")]
+class TermCase:
+    """A shell under `seethis term`, moved with a command half typed: the destination's new client sees the
+    partial line, finishes it, and the shell (same variables, same cwd) runs it there."""
+    name = "term"
+
+    def start(self, h):
+        n = f"bgt{int(time.time() * 1000) % 100000}"
+        h.sh(f"mkdir -p /dev/shm/bg-e2e && cd /dev/shm/bg-e2e && {h.seethis} term {n} -- bash --norc --noprofile -i </dev/null")
+        return {"name": n, "sock": f"/run/user/1000/seethis-term/{n}.sock", "pick": f"term:{n}",
+                "tag": str(int(time.time()) % 100000)}
+
+    def drive(self, h, ctx, *steps):
+        return h.sh(f"/usr/bin/python3 {h.repo}/src/seethis/term.py drive {ctx['sock']} "
+                    + " ".join(shlex.quote(x) for x in steps), check=False)
+
+    def before(self, h, ctx):
+        r = self.drive(h, ctx, f"send:export V=t{ctx['tag']}; x=$((6*7)); echo set-ok\\r", "expect:set-ok",
+                       'send:echo "V=$V x=$x PWD=$PWD HOST=$(una', r"expect:HOST=..una")
+        if r.returncode != 0:
+            raise CaseError(f"term setup failed: {r.stdout[-300:]}{r.stderr[-300:]}")
+        return {"host": h.name}
+
+    def after(self, h, ctx, pre):
+        host = h.sh("uname -n").stdout.strip()
+        r = self.drive(h, ctx, "expect:HOST=..una@5", 'send:me -n)"\\r',
+                       f"expect:V=t{ctx['tag']} x=42 PWD=/dev/shm/bg-e2e HOST={host}@10")
+        ok = r.returncode == 0
+        return ok, (f"partial line replayed and finished: V, x, cwd kept, ran on {host}" if ok
+                    else f"FAILED: {(r.stdout + r.stderr)[-300:]}")
+
+    def stop(self, h, ctx):
+        h.sh(f"pkill -f '^/usr/bin/python3 -I .*term.py holder {ctx['sock']}'", check=False)
+
+
+class RollbackCase:
+    """A move that fails on purpose (SEETHIS_FAULT, one attempt): the send must report failure, the original
+    must be running again on the SOURCE with its state, and the destination must hold nothing of it."""
+
+    def __init__(self, inner, fault):
+        self.inner, self.fault = inner, fault
+        self.name = f"rollback-{fault}-{inner.name}"
+        self.send_env = f"SEETHIS_FAULT={fault} SEETHIS_ATTEMPTS=1"
+        self.expect_fail = True
+
+    def start(self, h):
+        return self.inner.start(h)
+
+    def before(self, h, ctx):
+        return self.inner.before(h, ctx)
+
+    def after(self, h, ctx, pre):          # h is the SOURCE here
+        if isinstance(self.inner, CliTreeCase):
+            return self.inner.after(h, ctx, pre, moved=False)
+        return self.inner.after(h, ctx, pre)
+
+    def leftovers(self, dst, ctx):
+        if "sid" in ctx:
+            r = dst.sh(f"ls -d /run/seethis/sessions/{ctx['sid']} 2>/dev/null; ip netns list | grep -c {ctx['sid']} || true", check=False)
+            return [x for x in r.stdout.split() if x not in ("0",)]
+        r = dst.sh(f"kill -0 {ctx['pid']} 2>/dev/null && cat /proc/{ctx['pid']}/cmdline | tr '\\0' ' '", check=False)
+        return [r.stdout.strip()] if "cli_counter" in r.stdout else []
+
+    def stop(self, h, ctx):
+        self.inner.stop(h, ctx)
+
+
+BUILTIN = [CliTreeCase(), TermCase(), GameCase("aliens"), GameCase("bsu"), GameCase("nethack"),
+           RollbackCase(CliTreeCase(), "restore"), RollbackCase(GameCase("aliens"), "restore"),
+           RollbackCase(GameCase("aliens"), "transfer")]
 
 
 def load_cases():
@@ -229,6 +301,21 @@ def run_one(case, dname):
         pre = case.before(src, ctx)
         res = send(src, dst, ctx["pick"], getattr(case, "send_env", ""))
         row["send"] = res
+        if getattr(case, "expect_fail", False):
+            if res.get("ok"):
+                moved = True
+                row["detail"] = "the faulted send reported success"
+                return row
+            if "SEETHIS_FAULT" not in (res.get("error") or ""):
+                # it failed, but not because of the injected fault: that proves nothing about rollback
+                row["detail"] = f"send failed for another reason than the injected fault: {res.get('error', '')[:300]}"
+                return row
+            ok, detail = case.after(src, ctx, pre)
+            left = case.leftovers(dst, ctx)
+            row["ok"] = ok and not left
+            row["detail"] = (f"send failed as injected ({res.get('error', '')[:80]}); back on {src.name}: {detail}"
+                             + (f"; LEFT ON {dst.name}: {left}" if left else f"; nothing left on {dst.name}"))
+            return row
         if not res.get("ok"):
             row["detail"] = f"send failed: {res.get('error', '')}".strip()[:400]
             return row
@@ -262,6 +349,17 @@ def table(rows):
     return "\n".join(out)
 
 
+def caveats() -> str:
+    out = []
+    if any(d in ("a2v", "v2a") for d in ARGS.dirs.split(",")):
+        out.append("seethis-vm is a virtme-ng guest on archserver (tests/e2e/vm.sh): own kernel instance and PID space, "
+                   "private /run and /dev/shm, but it sees the host's files, so every library is identical and the "
+                   "pre-staging of differing files (\"pre-staged\" column) is NOT exercised; its pids start at 3,000,000 "
+                   "so they do not collide with archserver's (a rig workaround; sessions get their own pid ns as the "
+                   "real fix). Data goes through the ssh tunnel (slirp), not direct TCP.")
+    return "".join(f"- {c}\n" for c in out) + ("\n" if out else "")
+
+
 def sync_laptop():
     subprocess.run(["rsync", "-a", "--delete", "--exclude", ".venv", "--exclude", "spike/.venv", "--exclude", "spike/*/bin",
                     "--exclude", "spike/*/work*", "--exclude", "tests/e2e/RESULTS.*", REPO + "/", f"arch:seethis-dev/{BRANCH}/"], check=True)
@@ -287,7 +385,7 @@ def main():
     if ARGS.cases:
         want = ARGS.cases.split(",")
         cases = [c for c in cases if c.name in want]
-    if not ARGS.no_sync:
+    if not ARGS.no_sync and any(d in ("a2l", "l2a") for d in ARGS.dirs.split(",")):
         sync_laptop()
     rows = []
     for c in cases:
@@ -303,7 +401,7 @@ def main():
         with open(os.path.join(HERE, "RESULTS.md"), "w") as f:
             f.write(f"# seethis e2e results\n\nRun {stamp}, branch {BRANCH} at {rev}, `tests/e2e/run.py "
                     f"{' '.join(sys.argv[1:])}`.\nEach row is a fresh instance moved once with the real "
-                    f"`seethis send HOST --pick ID --yes`; checks are by program (see run.py).\n\n{t}\n")
+                    f"`seethis send HOST --pick ID --yes`; checks are by program (see run.py).\n\n{caveats()}{t}\n")
         with open(os.path.join(HERE, "RESULTS.json"), "w") as f:
             json.dump(rows, f, indent=1)
     return 0 if all(r["ok"] for r in rows) else 1

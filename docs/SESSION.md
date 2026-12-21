@@ -10,7 +10,7 @@ real internet), its own IPC namespace, and for GUI apps its own X server inside 
 
 | command | what |
 |---|---|
-| `seethis run [--gui] [--name N] [--geometry WxH] [--dbus] [--env K=V] [--view] -- CMD...` | start CMD in a new session; prints its id, address, VNC address |
+| `seethis run [--gui] [--audio] [--name N] [--geometry WxH] [--dbus] [--env K=V] [--view] -- CMD...` | start CMD in a new session; prints its id, address, VNC address |
 | `seethis sessions [--json]` | live sessions on this machine |
 | `seethis view [ID] [--print] [--shot PNG]` | open vncviewer on a GUI session; `--print` the VNC address; `--shot` a screenshot over VNC |
 | `seethis exec ID -- CMD...` | start another process *inside* a running session (forked by its supervisor) |
@@ -18,11 +18,12 @@ real internet), its own IPC namespace, and for GUI apps its own X server inside 
 | `seethis stop [ID]` | stop the session (SIGTERM, then SIGKILL, to the whole tree) |
 
 ID is the session id, its name, or its root pid; it may be omitted when exactly one session
-runs. Python API for adapters: `seethis.session.start(cmd, gui=, name=, env=, geometry=, dbus=)`
+runs. Python API for adapters: `seethis.session.start(cmd, gui=, audio=, name=, env=, geometry=, dbus=)`
 returns the record (`id`, `ns_ip`, `display`, `pid`, `run_dir`, `vnc`), `exec_in(ref, argv)`,
 `stop(ref)`, `logs(ref)`. `seethis.viewer.RFB` is a stdlib VNC client (screenshot, keys, clicks).
 
-Needs passwordless `sudo -n` (netns, iptables, starting the tree), TigerVNC (`Xvnc`,
+`--audio` needs a PulseAudio daemon: `scripts/fetch-pulseaudio.sh` puts one into `bin/pa/root`
+(user space; as an Arch package it conflicts with pipewire-pulse). Needs passwordless `sudo -n` (netns, iptables, starting the tree), TigerVNC (`Xvnc`,
 `vncviewer`) for `--gui`, and iproute2/iptables/util-linux.
 
 ## How it works
@@ -33,8 +34,8 @@ host netns                           | session netns  st-ID (10.97.x.y/30)
  iptables: SEETHIS chain in FORWARD,  |   lo, 127.0.0.53:53 <- DNS helper socket (host process)
    MASQUERADE for 10.97/16           |
  DNS helper (root, not in the tree)  |   supervisor (python, child subreaper, user)
-   forwards to /etc/resolv.conf      |    +- Xvnc :D  (abstract X socket, VNC on 10.97.x.y:5900)
-                                     |    +- CMD (DISPLAY=:D, own IPC ns, software GL)
+   forwards to /etc/resolv.conf      |    +- Xvnc :D  (abstract X socket, VNC on RUN_DIR/vnc, 0600)
+                                     |    +- CMD (DISPLAY=:D, own IPC and mount ns, software GL)
                                      |    +- anything `seethis exec` adds
 ```
 
@@ -42,14 +43,19 @@ host netns                           | session netns  st-ID (10.97.x.y/30)
 |---|---|
 | child subreaper supervisor at the root | double-forking helpers (Chrome's crashpad) reparent into the tree instead of escaping it |
 | own netns, per-session /30 kept on B | UDP/QUIC sockets bound to the session address restore on B; the address does not collide with either machine's LAN |
-| NAT on the host, recreated on B | real internet from inside; established TCP to the outside is closed on restore (`--tcp-close`), apps reconnect |
+| NAT on the host, recreated on B | real internet from inside |
+| restore with `--tcp-established`, then `ss -K` on connections that leave the session | TCP over the session's `lo` and its own address (a local server and client, DevTools, a game's client/server) comes back intact, since the address is the same on B. Connections to the outside cannot continue from B's public address; aborting them in `post_restore` makes apps reconnect at once instead of waiting on a far end that may drop unknown packets |
+| own mount ns: `/tmp` = `RUN_DIR/tmp`, `/dev/dri` an empty tmpfs, `/dev/nvidia*` = `/dev/null` | a private /tmp, and no app can open a GPU even past the software-GL environment. CRIU never dumps this namespace (the mover runs criu inside it); `prepare_restore` hands the same mounts to B's restore namespace as `binds`/`hide`. Because a local CRIU restore on A would not recreate them, a failed move thaws the stopped tree (`meta["rollback"] = "thaw"`) |
+| start at a random pid in the upper half of `pid_max` | CRIU restores the same pids, so B must have them free; a busy machine has its low pids taken. Interim: beam-core is moving every restore into a fresh pid namespace (proven in `tests/session/move_local_pidns.py`) |
 | DNS helper bound *inside* the netns at 127.0.0.53 | `/etc/resolv.conf` says 127.0.0.53 (systemd-resolved), unreachable from a fresh netns. The helper is a host process whose socket lives in the netns, so it is not in the dump; B starts its own |
 | own IPC ns (`unshare --ipc`) | MIT-SHM segments between Xvnc and its clients are dumpable only inside an IPC ns of the tree |
 | Xvnc in the tree, `-nolisten unix`, abstract socket only | abstract unix sockets are per netns, so display numbers never collide, and there is no file in /tmp/.X11-unix to clash on B |
 | `-rendernode /nonexistent` + Mesa env | Xvnc otherwise opens /dev/dri/renderD128 twice (DRI3, and GLX via libEGL_nvidia); a GPU fd cannot be dumped. Apps get llvmpipe: `LIBGL_ALWAYS_SOFTWARE=1`, `__GLX_VENDOR_LIBRARY_NAME=mesa`, `__EGL_VENDOR_LIBRARY_FILENAMES=50_mesa.json`, Vulkan pinned to lavapipe or nothing |
 | no host D-Bus, private `XDG_RUNTIME_DIR` and `TMPDIR` | logind inhibitors, the session bus, PipeWire and Wayland sockets are all outside the tree; an app holding one cannot be dumped. `--dbus` runs a private dbus-daemon in the tree on an abstract address |
+| `--audio`: PulseAudio inside the tree, tunnel sink over TCP to the host side of the veth | the apps' audio streams (their protocol state, SHM) live in the tree and move with it. The only link out is the tunnel's TCP, which the host helper proxies into the user's PipeWire socket; it is closed on restore and `module-tunnel-sink-new` reconnects (every 500 ms) to B's helper, `module-switch-on-connect` puts the streams back on it |
 | output to the supervisor's memory ring, no log file | an open log file would have to exist on B with the same size; nothing is open on disk in the tree |
 | control socket `RUN_DIR/ctl`, one request per connection | a client connected at dump time would be an external unix peer, which CRIU refuses |
+| VNC only on a unix socket `RUN_DIR/vnc` (mode 0600, in the user's 0700 run dir), no TCP listener | nobody but the user can connect, so no password has to exist or move; the path is the same on B |
 | VNC viewer outside the tree | the viewer is cut at the dump (A's viewer is closed by `pre_dump`), B opens its own on its desktop (`post_restore` finds gnome-shell's DISPLAY/XAUTHORITY) |
 | `nsenter`, never `ip netns exec`, to start the tree | `ip netns exec` creates a mount namespace, and CRIU then fails on unrelated host mounts |
 
@@ -64,9 +70,11 @@ restore locally into the same plumbing).
 open in the tree, with the fd named). Target meta carries `pids` (the whole tree), `netns_path`
 (the mover runs criu dump inside it, so the netns is not dumped, and restores into B's), and
 `provider_dirs` (made by `prepare_restore` as root; the mover must not mkdir them).
+`run_tree` (written by `pre_dump`: the run dir's directories, recreated on B), `rollback: thaw`.
 Dump args: `--tcp-established --file-locks --ghost-limit 64M --skip-in-flight`; restore args:
-`--tcp-close --file-locks`. `prepare_restore` on B recreates the same netns name, address, NAT,
-DNS helper and run dir and returns `{"netns": ..., "hide": ["/dev/dri"]}`; `post_restore`
+`--tcp-established --file-locks`. `prepare_restore` on B recreates the same netns name, address,
+NAT, DNS helper and run dir and returns `{"netns": ..., "binds": [[RUN_DIR/tmp, /tmp],
+[/dev/null, /dev/nvidia*]...], "hide": ["/dev/dri"]}`; `post_restore`
 records the pid and opens a viewer; `post_send` on A removes A's plumbing at once; `abort` and
 `failed_restore` undo the in-flight state.
 
@@ -92,7 +100,7 @@ Earlier runs on the way (same app, without the network part):
 | what | dump | image | restore | freeze -> app answering |
 |---|---|---|---|---|
 | local rehearsal, netns deleted and recreated from meta (2 runs) | 0.08-0.14 s | 37-39 MB raw | 0.04 s | 0.68-0.70 s |
-| archserver -> laptop, own stand-in mover (`move_remote.py`) | 0.55 s | 38.5 MB raw, 5.3 MB zstd | 0.13 s | 2.65 s (two clocks) |
+| archserver -> laptop, own stand-in mover (removed since; `seethis send` replaced it) | 0.55 s | 38.5 MB raw, 5.3 MB zstd | 0.13 s | 2.65 s (two clocks) |
 | archserver -> laptop, `seethis send` | 0.31 s | 40.8 MB raw, 5.2 MB wire | 0.05 s criu | 1.34 s |
 | laptop -> archserver, `seethis send` | 0.07 s | 5.3 MB wire | | 1.08 s |
 
@@ -100,25 +108,43 @@ Pre-staging (before the freeze): of 115 mapped files, 38 differ between the mach
 family, Mesa, fonts, tk): 248 MB raw, 82.5 MB on the wire, 3.2 s the first time; B caches them by
 hash, so later moves send none (`prestage_wire` 18 bytes).
 
+### Audio (`tests/session/move_local_audio.py`, local CRIU cycle, netns deleted and recreated)
+
+`tone.py` plays a 440 Hz sine through `pacat`; `hostlevel.py` reads the RMS of the host's
+default sink monitor (amplitude 12000, so a clean pass-through is about 8500).
+
+| run | stream after restore | host level before / frozen / after | sound back after restore |
+|---|---|---|---|
+| 1 | same pid and token, frames 95920 -> 335720 | 7328 / 0 / 7060 | 2.54 s |
+| 2 | same pid and token, frames 191840 -> 383680 | ~7300 / 0 / 7602 | 4.17 s |
+
+Not measured across machines yet (the laptop went offline before this was built).
+
 ## Limitations
 
 - **No sandbox for Chrome, no GPU.** Rendering is llvmpipe (software GL). Games that need a real
   GPU run slowly or not at all. A session with a GPU fd open is listed as not movable.
-- **TCP to the outside is closed on every move**, and so is TCP over the session's own `lo`
-  (CRIU's `--tcp-close` cannot pick connections). Apps must reconnect. UDP sockets survive.
-- **Audio: none.** Apps get a null sink (`PULSE_SERVER=unix:/nonexistent`,
-  `SDL_AUDIODRIVER=dummy`, `ALSOFT_DRIVERS=null`). An audio path that survives a move was not
-  attempted yet.
-- **VNC has no password.** It listens only on the session address, which is routable only from
-  the host itself (new forwarded connections into 10.97/16 are not accepted), but any local user
-  of the host can connect. From another machine: `ssh -L 5900:NS_IP:5900 HOST`.
+- **TCP to the outside is aborted on every move** and apps must reconnect (measured: one HTTP
+  keep-alive reset, reconnected). TCP inside the session survives (lo and own-address pairs: 1
+  connection, 0 errors across the move). UDP sockets survive.
+- **Audio is opt-in (`--audio`) and gaps for 2.5-4.2 s after a restore** (tunnel reconnect plus
+  buffering); only PulseAudio-protocol clients are covered (PipeWire-native and raw ALSA clients
+  get nothing). Without `--audio` apps get a null sink (`PULSE_SERVER=unix:/nonexistent`,
+  `SDL_AUDIODRIVER=dummy`, `ALSOFT_DRIVERS=null`). Cross-machine audio is not measured yet.
+- **VNC from another machine** needs ssh: `ssh -L 5900:RUN_DIR/vnc HOST`, then a client on
+  localhost:5900. A VNC client connected at dump time blocks the dump (external unix peer);
+  `pre_dump` closes the user's vncviewers on that socket, anything else must disconnect first.
 - **Sessions can reach the host** on its veth address (10.97.x.(y-1)), so services listening on
   0.0.0.0 there are visible to the session. Sessions cannot reach each other.
 - **Address clash:** the /30 is random among 16382; if B already uses the same one, the move is
   refused (no renumbering).
-- **No private /tmp and /dev/dri is not hidden while running on A** (only during B's restore).
-  A private mount namespace would make CRIU recreate every host mount on B; software GL is
-  forced by environment instead, and the dump refuses a tree with a GPU fd.
+- **A file held open for writing under the literal path `/tmp`** is carried by the mover to B's
+  real /tmp, not to the session's private one (TMPDIR points at RUN_DIR/tmp, which is carried
+  right, so this needs an app that hardcodes /tmp and keeps the file open).
+- **PID clashes** are only made unlikely (random high start pid) until beam-core restores into a
+  fresh pid namespace. A session as its own pid-namespace init was tried and rejected: criu
+  cannot run inside the session's mount ns (its /proc hides criu), and dumping the mount ns from
+  outside fails on host mounts it cannot recreate (`~/.kinreply`, FUSE).
 - `seethis run` without `--gui` gives the command no terminal (stdin is /dev/null, output goes to
   `seethis logs`). For an interactive terminal use `seethis term` (beam-core), or `--gui` with a
   terminal emulator.
@@ -151,3 +177,27 @@ hash, so later moves send none (`prestage_wire` 18 bytes).
    prefix instead of the recorded one and leaked the netns. Names now come from the record.
 9. B's plan step tried to mkdir the session dir as the user under root-owned `/run/seethis`:
    targets now declare `provider_dirs`, which the mover skips.
+10. chrome-a0: a Chrome restore failed because prepare_restore wiped the session dir, removing the
+    directory of Chrome's SingletonSocket under TMPDIR. pre_dump now records the run dir's
+    directory skeleton in the target meta; B recreates it and never deletes run/. core-98 also
+    moved B's carry and plan-dir creation after prepare_restore.
+11. The laptop went offline (04:0x, LAN and Tailscale) during the laptop-origin round trip. Its
+    first leg had landed: the session typed into on the laptop runs on archserver with its state,
+    DNS and HTTP working. The way back was rolled back by the mover.
+12. Audio: pulseaudio from the Arch package in user space failed first on its own module
+    libraries (`libprotocol-native.so` lives in the modules dir: added to LD_LIBRARY_PATH).
+    `set-default-sink` in the startup script fails because the tunnel sink appears only once
+    connected; `module-switch-on-connect` handles that, so the line was dropped.
+13. manager-27's follow-ups: (1) `--tcp-established` on restore plus `ss -K` for connections
+    leaving the session: local cycle PASS (lo and own-address pairs kept, HTTP reconnected);
+    GUI and audio cycles still PASS. (2) VNC moved to a unix socket; another user gets EACCES.
+    (3) private /tmp via a mount ns: first try failed binding /dev/null over `/dev/nvidia-caps`
+    (a directory); only character devices are masked now. Local cycles had to dump inside the
+    tree's mount ns, as beam-core does (`tests/session/_cycle.py`).
+14. PID collisions (games-a7, VM -> archserver). Session as pid-ns init: criu inside its mount
+    ns fails ("Can't open self"), criu outside must dump the mount ns and fails on a FUSE mount.
+    Restoring the unchanged image in a fresh pid ns on B works, including a second hop dumped
+    from inside that pid ns, with the original pids deliberately occupied
+    (`move_local_pidns.py`, PASS). manager-27 adopted it; beam-core implements it.
+15. games-a7: Mesa's disk shader cache is mapped shared and writable and diverged during a move
+    (hash mismatch on B). `MESA_SHADER_CACHE_DISABLE=true` in the session env.
