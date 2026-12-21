@@ -305,3 +305,20 @@ focused window without an activation token).
     a named sink; `tests/session/audio_move.py` plays into a temporary null sink on both machines.
     Loading a null sink made it the default output on archserver (its only other sink is PipeWire's
     auto_null): the test stops if the default changes, except from auto_null. Not yet run cross-machine.
+
+## State at 2026-12-21 06:15Z (archserver powers off at 08:02Z)
+
+Done and confirmed on the VM rig (batches 5-12): items 21-24 above; `send_roundtrip`, `view_follow`,
+`game_move`, `tmpfile_move` PASS. Test outputs from this session: `/mnt/offload/bs-logs/`.
+
+Open, in order:
+1. The laptop round: `tests/session/laptop_round.sh arch` from this checkout once `ssh arch` answers
+   (it syncs the checkout, builds the venv, runs doctor, two round trips, the viewer on the laptop's
+   real login without driving it, and the silent audio test). Then the README's "pending: laptop
+   asleep" cells and the `_not measured yet_` laptop rows.
+2. The README's first-five-minutes send output: `tests/session/first_five.sh seethis-vm
+   /home/bodas/seethis-dev/beam-session` in a VM batch (queued with games-a7, not run yet), output
+   pasted over the note in "First five minutes".
+3. Why the game moves took 2.6-5.1 s in batch 11 against 0.82-1.07 s at 04:16 (not looked into).
+4. After main has core-98's `proc.ours`, switch `is_helper()` to it (one mechanism).
+5. Audio across a real move has never run: `audio_move.py` is ready (null sink, nothing audible).
