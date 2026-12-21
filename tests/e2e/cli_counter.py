@@ -29,7 +29,8 @@ def run(token):
         p = f"{DIR}/cli-{token}.json"
         with open(p + ".tmp", "w") as f:
             json.dump({"token": token, "n": n, "host": socket.gethostname(),
-                       "mono": time.monotonic(), "wall": time.time()}, f)
+                       "mono": time.monotonic(), "wall": time.time(),
+                       "timens": os.readlink("/proc/self/ns/time")}, f)
         os.replace(p + ".tmp", p)
 
     signal.signal(signal.SIGUSR1, report)

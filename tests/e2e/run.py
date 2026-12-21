@@ -175,7 +175,9 @@ class GameCase:
                 f"game speed kept (fps {pre['fps']:.0f} -> {fps:.0f}, within 30%)": abs(fps - pre["fps"]) <= 0.3 * pre["fps"],
             }
             detail = (f"score {pre['score']}->{s1['score']}, frames {pre['frames']}->{s1['frames']}->{s2['frames']}, "
-                      f"Right/Left key: player_x {m0['player_x']}->{s2['player_x']}, fps {pre['fps']:.0f}->{fps:.0f}")
+                      f"Right/Left key: player_x {m0['player_x']}->{s2['player_x']}, fps {pre['fps']:.0f}->{fps:.0f}, "
+                      f"mono +{s1['mono'] - pre['mono']:.1f} s / ticks +{(s1['ticks'] - pre['ticks']) / 1000:.1f} s "
+                      f"over wall {s1['wall'] - pre['wall']:.1f} s, timens {pre['timens']}->{s1['timens']}")
         elif g == "bsu":
             s1 = h.gctl("state", g, sid)
             d1 = thumb_diff(pre["f1"], s1)
@@ -242,7 +244,7 @@ class CliTreeCase:
                   "keeps counting": s2["n"] > s1["n"],
                   ("runs on the destination" if moved else "still on the source"): (s1["host"] != pre["host"]) == moved}
         bad = [k for k, v in checks.items() if not v]
-        return not bad, f"n {pre['n']}->{s1['n']}->{s2['n']} on {s1['host']}, monotonic +{dm:.1f} s / wall {dw:.1f} s" + ("" if not bad else "; FAILED: " + ", ".join(bad))
+        return not bad, f"n {pre['n']}->{s1['n']}->{s2['n']} on {s1['host']}, monotonic +{dm:.1f} s / wall {dw:.1f} s, timens {pre['timens']}->{s1['timens']}" + ("" if not bad else "; FAILED: " + ", ".join(bad))
 
     def stop(self, h, ctx):
         h.sh(f"pkill -f 'cli_counter.py run {ctx['token']}$'", check=False)

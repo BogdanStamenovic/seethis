@@ -93,3 +93,8 @@ laptop does that. pids are offset (see 14). Data goes over the ssh tunnel when d
    restored tree has another pid there): cases may define repick(). cli-tree now also checks the program's
    monotonic clock (never backwards, ahead by at most wall time + 1 s); a2v showed +11.2 s over 10.4 s wall,
    i.e. no visible jump for a tree, unlike the session game (item 20): to be re-checked after core's timens fix.
+23. Correction to 20: the aliens "clock jump" was an INFERENCE from the fps change (40 -> 245); the aliens
+   probe never read a clock. The plain tree measured directly showed none (+11.2 s mono over 10.4 s wall), and
+   core-98 measured that CRIU 4.3.1 already restores a root-timens tree into a new time ns with offsets. Both
+   probes now record monotonic, SDL ticks (aliens) and /proc/self/ns/time, so the next run says whether the
+   session restore got a timens, and whether the speed-up is a clock problem at all.

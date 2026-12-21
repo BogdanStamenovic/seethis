@@ -52,6 +52,9 @@ def dump(signum, frame):
     st = {
         "token": TOKEN, "pid": os.getpid(), "rounds": info["rounds"], "frames": info["frames"],
         "score": aliens.SCORE, "wall": time.time(),
+        # clocks as the game sees them: python's monotonic, SDL's ticks (what Clock.tick uses), and which
+        # time namespace the process is in (a restore into a new timens shows up as a different inode)
+        "mono": time.monotonic(), "ticks": pygame.time.get_ticks(), "timens": os.readlink("/proc/self/ns/time"),
         "player_x": player.rect.x if player is not None else None,
         "player_alive": bool(player.alive()) if player is not None else None,
         "aliens": len(loc["aliens"]) if "aliens" in loc else None,
