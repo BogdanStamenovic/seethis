@@ -737,6 +737,7 @@ def _target(m: dict):
     meta = {k: m[k] for k in ("id", "k", "netns", "cwd", "ns_ip", "host_ip", "name", "cmd", "gui", "display",
                               "geometry", "dbus", "user", "home", "run_dir", "vnc", "env")}
     meta["pids"] = pids
+    meta["netns_path"] = f"/run/netns/{m['netns']}"  # core runs criu dump inside it, so the netns itself is not dumped
     meta["src_host"] = socket.gethostname()
     return Target(
         kind="session", id=f"session:{m['id']}", title=f"{m['name']} (seethis session)",
