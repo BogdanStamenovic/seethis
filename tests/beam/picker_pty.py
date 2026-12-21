@@ -34,6 +34,9 @@ def main() -> int:
     shutil.copy(os.path.join(HERE, "counter.py"), WD)
     subprocess.run(f"cd {WD} && setsid -f /usr/bin/python3 {WD}/counter.py {WD}/out.txt </dev/null >/dev/null 2>&1",
                    shell=True, check=True)
+    # A decoy near the cwd: with a single candidate `seethis send` skips fzf and asks [Y/n] (cli.choose),
+    # so whether the picker opened depended on what else ran on the machine (a session, a browser).
+    subprocess.run(f"cd {WD} && setsid -f /usr/bin/sleep 600 </dev/null >/dev/null 2>&1", shell=True, check=True)
     time.sleep(1.2)
     env = dict(os.environ, TERM="xterm-256color", COLUMNS="140", LINES="40")
     if HOST == "fakehost":
@@ -67,7 +70,7 @@ def main() -> int:
     res = {"picker": read_until(r"type to filter", 20)}
     res["listed_with_size"] = bool(re.search(r"tree\s+/usr/bin/python3 /dev/shm/bc-pick/counter\.py.*\d+ MB|"
                                              r"tree\s+.*counter\.py.*-", strip(buf)))
-    for ch in "bc-pick":
+    for ch in "counter.py":  # matches the counter, not the decoy
         os.write(fd, ch.encode())
         time.sleep(0.05)
     time.sleep(0.5)
@@ -94,6 +97,12 @@ def main() -> int:
     except ChildProcessError:
         pass
     subprocess.run(f"pkill -9 -f '^/usr/bin/python3 {WD}/counter.py'", shell=True)
+    for p in subprocess.run(["pgrep", "-x", "sleep"], capture_output=True, text=True).stdout.split():
+        try:
+            if os.readlink(f"/proc/{p}/cwd") == WD:
+                os.kill(int(p), 9)
+        except OSError:
+            pass
     if HOST != "fakehost":
         subprocess.run(["ssh", HOST, f"pkill -9 -f '^/usr/bin/python3 {WD}/counter.py'; rm -rf {WD}"])
     time.sleep(0.3)
