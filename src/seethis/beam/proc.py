@@ -317,8 +317,7 @@ class TreeInfo:
     tcp: list[dict] = field(default_factory=list)
     listen_ports: list[str] = field(default_factory=list)
     has_pty: bool = False
-    starts: dict = field(default_factory=dict)
-    pkeys: dict = field(default_factory=dict)   # pid -> memory protection keys seen in use (smaps)  # str(pid) -> start time, to never signal a reused pid
+    starts: dict = field(default_factory=dict)  # str(pid) -> start time, to never signal a reused pid
     ext_tty: bool = False        # some fd/ctty is a terminal whose master is outside the tree
     shell_job: bool = False      # root is not its own session leader
     rss_kb: int = 0
@@ -352,9 +351,6 @@ def inspect(root: int, pids: list[int] | None = None, own_netns: bool = False) -
         if not sf or sf[2] in ("Z", "X"):
             continue  # a zombie has no fds/maps/ns left to judge (and /proc shows it as root's); CRIU dumps it as such
         ti.rss_kb += rss_kb(p)
-        pk = {int(x) for x in re.findall(r"^ProtectionKey:\s+(\d+)", read(f"/proc/{p}/smaps"), re.M)} - {0}
-        if pk:
-            ti.pkeys[p] = sorted(pk)
         if owner(p) != UID:
             ti.blockers.append(f"pid {p} ({comm(p)}) belongs to another user")
         if nspid_depth(p) > nspid_depth(root):
@@ -431,11 +427,6 @@ def inspect(root: int, pids: list[int] | None = None, own_netns: bool = False) -
                             ti.blockers.append(f"{comm(p)} ({p}) listens on {s['local']}, an address only this machine has")
                     elif s["st"] == TCP_ESTABLISHED:
                         ti.tcp.append({"pid": p, **s})
-    if ti.pkeys:
-        # informational: allocated-but-unused keys (V8 at startup) are not visible here, the dump finds
-        # those; either way rootops gives them back before the restored tree runs (CRIU does not)
-        ti.warnings.append(f"uses memory protection keys ({len(ti.pkeys)} processes): seethis re-allocates them "
-                           "on restore (needs ptrace as root; if that fails the move rolls back)")
     if ti.tcp:
         outside = [t for t in ti.tcp if not t["remote"].startswith("127.")]
         if outside:
