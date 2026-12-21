@@ -268,3 +268,14 @@ focused window without an activation token).
     NO_AT_BRIDGE=1, GTK_A11Y=none, GDK_DEBUG=no-portals, GTK_USE_PORTAL=0. Then the tree is
     dbus-daemon + Xvnc + gnome-calculator and it moved to seethis-vm with a byte-identical screenshot.
     The earlier dbus test passed only because it never activated anything (`dbus-send ListNames`).
+19. Window manager (`src/seethis/wm.py`, `tests/session/wm_test.py`, local CRIU cycle): Tk, GNOME
+    Calculator, Chrome and pygame aliens PASS at start, after a viewer resize (RFB SetDesktopSize, what
+    gtk-vnc sends), after the move and after a resize on the moved session. The game (640x480, fixed
+    in its size hints) is centered, not stretched: stretching would leave its pixels in a corner of a
+    big black window. SDL marks its game window WM_TRANSIENT_FOR, which first made the test miss it.
+    Chrome started as root (sudo) died within 8 s; started as the user, as `seethis chrome` is, it
+    runs, so the test starts it that way.
+20. beam-core restores stopped until A commits: the arrival viewer moved to `post_commit`; sessions
+    whose adapter checks the live app (Chrome) set `verify_live`. The viewer count in `seethis
+    sessions` first read only the session's netns and always said "no viewer": the accepted end of a
+    unix connection is created in the connecting socket's netns (the host's, for a viewer there).
