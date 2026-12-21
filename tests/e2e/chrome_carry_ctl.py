@@ -73,7 +73,14 @@ def start(site):
     st["procs"].append(ch.pid)
     save(st)
     P = PORT_A
-    assert cdp.wait_up(P, 30), "chrome A did not come up"
+    if not cdp.wait_up(P, 60):  # 60: a cold start in the 2.4 GB VM is slow
+        try:
+            tail = open(os.path.join(root, "chromeA.log"), errors="replace").read().strip().splitlines()[-6:]
+        except OSError:
+            tail = []
+        alive = ch.poll() is None
+        raise AssertionError(f"chrome A did not open DevTools in 60 s ({'still running' if alive else f'exited {ch.returncode}'});"
+                             f" its log: {' / '.join(x[:160] for x in tail) or '(empty)'}")
     first = cdp.pages(P)[0]["id"]
     t = cdp.open_tab(P, site + "/login?user=alice"); time.sleep(0.8)
     for n in (1, 2, 3):
