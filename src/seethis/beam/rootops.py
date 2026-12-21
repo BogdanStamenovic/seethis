@@ -107,7 +107,8 @@ def restore(spec: dict) -> dict:
         os.close(fd)
     pidfile = img + "/restored.pid"
     cmd = ["criu", "restore", "-d", "-D", img, "-o", log, "--pidfile", pidfile, *spec.get("args", [])]
-    if spec.get("unit") and shutil.which("systemd-run"):
+    # systemd-run only where systemd is init (its own documented check); a VM/container without it restores plainly
+    if spec.get("unit") and shutil.which("systemd-run") and os.path.isdir("/run/systemd/system"):
         cmd = ["systemd-run", "--scope", "--quiet", "--collect", "-u", spec["unit"], *cmd]
     env = dict(os.environ, PATH=CRIU_PATH, **spec.get("env", {}))
     t0 = time.time()
