@@ -202,6 +202,40 @@ class CliTreeCase:
         h.sh(f"kill {ctx['pid']} 2>/dev/null", check=False)
 
 
+class TermCase:
+    """A shell under `seethis term`, moved with a command half typed: the destination's new client sees the
+    partial line, finishes it, and the shell (same variables, same cwd) runs it there."""
+    name = "term"
+
+    def start(self, h):
+        n = f"bgt{int(time.time() * 1000) % 100000}"
+        h.sh(f"mkdir -p /dev/shm/bg-e2e && cd /dev/shm/bg-e2e && {h.seethis} term {n} -- bash --norc --noprofile -i </dev/null")
+        return {"name": n, "sock": f"/run/user/1000/seethis-term/{n}.sock", "pick": f"term:{n}",
+                "tag": str(int(time.time()) % 100000)}
+
+    def drive(self, h, ctx, *steps):
+        return h.sh(f"/usr/bin/python3 {h.repo}/src/seethis/term.py drive {ctx['sock']} "
+                    + " ".join(shlex.quote(x) for x in steps), check=False)
+
+    def before(self, h, ctx):
+        r = self.drive(h, ctx, f"send:export V=t{ctx['tag']}; x=$((6*7)); echo set-ok\\r", "expect:set-ok",
+                       'send:echo "V=$V x=$x PWD=$PWD HOST=$(una', r"expect:HOST=..una")
+        if r.returncode != 0:
+            raise CaseError(f"term setup failed: {r.stdout[-300:]}{r.stderr[-300:]}")
+        return {"host": h.name}
+
+    def after(self, h, ctx, pre):
+        host = h.sh("uname -n").stdout.strip()
+        r = self.drive(h, ctx, "expect:HOST=..una@5", 'send:me -n)"\\r',
+                       f"expect:V=t{ctx['tag']} x=42 PWD=/dev/shm/bg-e2e HOST={host}@10")
+        ok = r.returncode == 0
+        return ok, (f"partial line replayed and finished: V, x, cwd kept, ran on {host}" if ok
+                    else f"FAILED: {(r.stdout + r.stderr)[-300:]}")
+
+    def stop(self, h, ctx):
+        h.sh(f"pkill -f '^/usr/bin/python3 -I .*term.py holder {ctx['sock']}'", check=False)
+
+
 class RollbackCase:
     """A move that fails on purpose (SEETHIS_FAULT, one attempt): the send must report failure, the original
     must be running again on the SOURCE with its state, and the destination must hold nothing of it."""
@@ -234,7 +268,7 @@ class RollbackCase:
         self.inner.stop(h, ctx)
 
 
-BUILTIN = [CliTreeCase(), GameCase("aliens"), GameCase("bsu"), GameCase("nethack"),
+BUILTIN = [CliTreeCase(), TermCase(), GameCase("aliens"), GameCase("bsu"), GameCase("nethack"),
            RollbackCase(CliTreeCase(), "restore"), RollbackCase(GameCase("aliens"), "restore"),
            RollbackCase(GameCase("aliens"), "transfer")]
 
