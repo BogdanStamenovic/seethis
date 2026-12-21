@@ -104,9 +104,9 @@ def send_criu(link: Link, t: Target, prov, dry_run: bool = False, host: str = ""
             return any(p.startswith(d + "/") for d in cdirs)
         # files under a carried dir change while the app runs (a browser's caches): never hash-stage them,
         # ship them in the freeze, even when carry_exclude leaves their directory out (open files must exist)
-        carry = sorted({p for p, o in info.open_files.items() if o["write"] or in_cdir(p)}
-                       | {p for p in info.mapped if in_cdir(p)})
+        carry = carry_set(info, in_cdir)
         ro = {p for p in info.mapped | {p for p, o in info.open_files.items() if not o["write"]} if not in_cdir(p)}
+        planned = set(ro)  # staged by hash; anything open at the dump beyond these and carry is carried late
         hashes = staging.hash_files(ro, info.fsroot)
         dirs = info.cwds | {os.path.dirname(p) for p in info.unix_binds} | {os.path.dirname(p) for p in carry}
         dirs |= {os.path.dirname(d.rstrip("/")) for d in t.meta.get("carry_dirs", [])}
@@ -152,14 +152,14 @@ def send_criu(link: Link, t: Target, prov, dry_run: bool = False, host: str = ""
                 info = proc.inspect(t.root_pid, t.meta.get("pids"), own_netns=bool(t.meta.get("netns_path")))
                 if info.blockers:
                     raise MoveError("cannot move: " + "; ".join(info.blockers))
-                carry = sorted(p for p, o in info.open_files.items() if o["write"])
+                carry = carry_set(info, in_cdir)  # (was: write-opened only, dropping a profile's open files)
             img = os.path.join(wd, "img")
             shutil.rmtree(img, ignore_errors=True)
             frozen = True
             phase = "pre"
             link.end_attempted = False
             try:
-                res = freeze_and_ship(link, t, info, carry, img, wd, st)
+                res = freeze_and_ship(link, t, info, carry, img, wd, st, planned)
                 st["attempts"].append({"ok": True})
                 break
             except MoveError as e:
@@ -454,7 +454,39 @@ def carry_entries(t: Target, info, carry: list[str]) -> list[tuple[str, str]]:
     return ent
 
 
-def freeze_and_ship(link: Link, t: Target, info, carry: list[str], img: str, wd: str, st: dict) -> dict:
+def carry_set(info, in_cdir) -> list[str]:
+    # files under a carried dir change while the app runs (a browser's caches): never hash-stage them,
+    # ship them in the freeze, even when carry_exclude leaves their directory out (open files must exist)
+    return sorted({p for p, o in info.open_files.items() if o["write"] or in_cdir(p)}
+                  | {p for p in info.mapped if in_cdir(p)})
+
+
+def late_files(t: Target, info, known: set[str]) -> tuple[list[str], list[str]]:
+    """After the dump, with the tree stopped: regular files it has open or mapped that the plan neither
+    staged nor carries. They were opened after the plan (batch 10: Chrome's lazily downloaded
+    model.tflite, created in the VM, missing on B: "Can't open file ... on restore"). Carried in the
+    freeze when they are the user's; anything else is reported, and criu on B says if it was needed."""
+    try:
+        now = proc.inspect(t.root_pid, list(info.pids), own_netns=bool(t.meta.get("netns_path")))
+    except Exception as e:
+        log(f"re-inspect after the dump failed: {e}")
+        return [], []
+    uid = os.getuid()
+    take, other = [], []
+    for p in sorted((set(now.open_files) | now.mapped) - known):
+        f = info.fs(p)
+        try:
+            st_ = os.stat(f)
+        except OSError:
+            continue  # deleted while open: criu keeps those in the image (ghost files)
+        if not os.path.isfile(f):
+            continue
+        (take if st_.st_uid == uid else other).append(p)
+    return take, other
+
+
+def freeze_and_ship(link: Link, t: Target, info, carry: list[str], img: str, wd: str, st: dict,
+                    planned: set[str] | None = None) -> dict:
     """One freeze: dump (A's tree stays stopped), stream, wait for B. Raises MoveError
     (with .retryable when B got the image but could not run it)."""
     tf = time.time()
@@ -473,6 +505,15 @@ def freeze_and_ship(link: Link, t: Target, info, carry: list[str], img: str, wd:
         e.retryable = True  # type: ignore[attr-defined]  # e.g. a connection in flight; the tree was resumed
         raise e
     open(os.path.join(img, ".seethis-dump-ok"), "w").close()  # rollback restores only from a finished dump
+    if planned is not None:
+        late, other = late_files(t, info, planned | set(carry))
+        if late:
+            carry = sorted(set(carry) | set(late))
+            st["late_files"] = {"count": len(late), "bytes": sum(os.path.getsize(info.fs(p)) for p in late),
+                                "paths": late[:20]}
+            log(f"{len(late)} file(s) opened after the plan; carrying them: {', '.join(late[:5])}")
+        if other:
+            st.setdefault("warnings", []).append(f"opened after the plan and not the user's, not carried: {', '.join(other[:5])}")
     t2 = time.time()
     link.send_json({"op": "image", "target": t.to_json()})
     if fault("transfer"):
