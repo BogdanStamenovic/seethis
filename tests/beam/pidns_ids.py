@@ -246,7 +246,7 @@ def case_pkeys() -> dict:
     open(f"{W}/pk.py", "w").write(PK)
     pid = start_bg("pk.py", f"{W}/pk.out")
     os.makedirs(f"{W}/pk/stage", exist_ok=True)
-    spec = {"img": f"{W}/pk/img", "pid": pid, "uid": os.getuid(), "args": [], "tree": [pid]}
+    spec = {"img": f"{W}/pk/img", "pid": pid, "uid": os.getuid(), "args": []}  # no "tree": found from pid
     json.dump(spec, open(f"{W}/pk.dump.json", "w"))
     d = json.loads(sh(f"sudo -n {PY} -I {REPO}/src/seethis/beam/rootops.py dump {W}/pk.dump.json").stdout or "{}")
     res = {"case": "pkeys", "dumped": d.get("ok"), "recorded": d.get("processes_with_pkeys")}

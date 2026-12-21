@@ -566,6 +566,21 @@ def pkeys_restore(img: str, host_of: dict) -> dict:
     return out
 
 
+def _descendants(root: int) -> list[int]:
+    out, todo = [], [root]
+    while todo:
+        p = todo.pop()
+        if not os.path.exists(f"/proc/{p}"):
+            continue
+        out.append(p)
+        try:
+            todo += [int(k) for t in os.listdir(f"/proc/{p}/task")
+                     for k in open(f"/proc/{p}/task/{t}/children").read().split()]
+        except OSError:
+            pass
+    return out
+
+
 def pkeys_wanted(img: str) -> bool:
     try:
         return bool(json.load(open(os.path.join(img, "pkeys.json")))["pkeys"])
@@ -646,10 +661,13 @@ def dump(spec: dict) -> dict:
     if r.returncode:
         return {"ok": False, "error": f"criu dump failed ({r.returncode}):\n{log_errors(log)}", "dump_s": round(t1 - t0, 3)}
     out = {"ok": True, "dump_s": round(t1 - t0, 3)}
-    if spec.get("tree"):
-        # the tree is still stopped (--leave-stopped): read which protection keys each process holds
+    # the tree is still stopped (--leave-stopped): read which protection keys each process holds. A spec
+    # without "tree" (chrome-a0's harness copied an older one and silently recorded nothing) gets the
+    # root's descendants, read from the host /proc.
+    tree = [int(p) for p in spec.get("tree") or []] or _descendants(int(spec["pid"]))
+    if tree:
         try:
-            out.update(pkeys_record(img, [int(p) for p in spec["tree"]]))
+            out.update(pkeys_record(img, tree))
         except OSError as e:
             out["pkeys_error"] = str(e)
         os.chown(os.path.join(img, "pkeys.json"), uid, -1) if os.path.exists(os.path.join(img, "pkeys.json")) else None

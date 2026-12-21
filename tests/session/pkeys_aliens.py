@@ -3,7 +3,9 @@ must be recorded as holding NO keys. Starts aliens (pygame, no pkeys) in a sessi
 rootops which keys each process holds, resumes it, stops the session. Also reports which keys the
 memory maps actually use (smaps ProtectionKey), as the ground truth.
 
-c049a57 read key 15 as held by every process (the kernel never hands 15 out), so every move failed.
+c049a57 read key 15 as held by every process, so every move failed. Cause (core-98, b729fc0; checked: a
+SIGSTOPped process is handed all of 1-15): on a group-stopped task the first injected step only reported
+the pending stop, so one of the 15 pkey_allocs never ran and the last key looked taken. Not the kernel.
 
 Usage (root): sudo -n python3 tests/session/pkeys_aliens.py [ROOTOPS_PY]
   ROOTOPS_PY: a rootops.py to test (default: this checkout's src/seethis/beam/rootops.py)

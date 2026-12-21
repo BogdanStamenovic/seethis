@@ -181,7 +181,9 @@ def cycle(sid: str) -> dict:
         d = mover.rootop("dump", {"pid": t.root_pid, "img": img, "uid": os.getuid(), "args": list(t.criu_dump_args),
                                   "netns": nsp, "mntns": f"/proc/{t.root_pid}/ns/mnt" if info.fsroot else None,
                                   "pidns": f"/proc/{t.root_pid}/ns/pid" if info.pidns else None,
-                                  "ns_root": proc.ns_pid(t.root_pid) if info.pidns else None}, wd)
+                                  "ns_root": proc.ns_pid(t.root_pid) if info.pidns else None,
+                                  "tree": list(info.pids)}, wd)  # as mover.freeze_and_ship: rootops records pkeys
+        res["pkeys_dump"] = {k: v for k, v in d.items() if "pkey" in k}
         res["dump_s"] = d.get("dump_s")
         if not d.get("ok"):
             res["error"] = "dump: " + str(d.get("error"))[-600:]
@@ -215,6 +217,7 @@ def cycle(sid: str) -> dict:
                 "unit": f"seethis-session-bch-{mid}"}
         r = mover.rootop("restore", spec, wd, scope=spec["unit"])
         res["restore_s"] = round(time.time() - t1, 3)
+        res["pkeys"] = {k: v for k, v in r.items() if "pkey" in k}
         if not r.get("ok"):
             res["error"] = "restore: " + str(r.get("error"))[-600:]
             return res
@@ -260,6 +263,12 @@ def cycle(sid: str) -> dict:
         c = full(nsb)
         v = chrome_check.main(full_a, b, c)
         res["pass"] = v.get("pass") and res["carry_pids_ok"]
+        res["cookies"] = v.get("cookies")
+        if not v.get("cookies"):
+            ck = lambda x: {(c["name"], c["domain"]): c["value"][:24] for c in x["cookies"]}
+            ca, cb = ck(full_a), ck(b)
+            res["cookie_diff"] = {"lost": sorted(map(str, set(ca) - set(cb))), "new": sorted(map(str, set(cb) - set(ca))),
+                                  "changed": sorted(str(k) for k in ca if k in cb and ca[k] != cb[k])}
         res["tabs"] = {u.split("/", 3)[-1][:24]: {k: x for k, x in tv.items() if x is not True} for u, tv in v.get("tabs", {}).items()}
         return res
     finally:
