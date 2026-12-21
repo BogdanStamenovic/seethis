@@ -317,8 +317,9 @@ Open, in order:
    real login without driving it, and the silent audio test). Then the README's "pending: laptop
    asleep" cells and the `_not measured yet_` laptop rows.
 2. The README's first-five-minutes send output: `tests/session/first_five.sh seethis-vm
-   /home/bodas/seethis-dev/beam-session` in a VM batch (queued with games-a7, not run yet), output
-   pasted over the note in "First five minutes".
+   /home/bodas/seethis-dev/beam-session` in a VM batch (games-a7's tests/e2e/vm-batch-14.txt; did not
+   run before the poweroff, no VM memory), output to /mnt/offload/bs-logs/first-five.txt (not /tmp,
+   which a poweroff clears), pasted over the note in "First five minutes".
 3. Why the game moves took 2.6-5.1 s in batch 11 against 0.82-1.07 s at 04:16 (not looked into).
 4. After main has core-98's `proc.ours`, switch `is_helper()` to it (one mechanism).
 5. Audio across a real move has never run: `audio_move.py` is ready (null sink, nothing audible).
