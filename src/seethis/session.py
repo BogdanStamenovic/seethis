@@ -1,0 +1,1005 @@
+"""Movable sessions: a process tree that CRIU can dump here and restore on another machine.
+
+A session is one tree under a small supervisor (this file, `_root` mode), which is a child
+subreaper, so anything its children double-fork stays inside the tree. The tree has:
+
+- its own network namespace with real internet: a veth pair to the host and NAT on the host.
+  The in-namespace address (10.97.0.0/16, one /30 per session) is kept on the destination,
+  so UDP/QUIC sockets bound to it restore. Established TCP to the outside is closed on
+  restore (--tcp-close) and apps reconnect.
+- DNS: a host-side helper binds 127.0.0.53:53 (UDP+TCP) *inside* the namespace and forwards
+  to the host's resolver. It is not part of the tree; the destination starts its own.
+- its own IPC namespace (MIT-SHM between the X server and its clients is dumpable).
+- for --gui, its own X server inside the tree: TigerVNC's Xvnc, abstract X socket only (the
+  abstract namespace is per network namespace, so nothing global collides), no DRI3
+  (`-rendernode /nonexistent`), GL through Mesa llvmpipe. Viewers connect over VNC from
+  outside to NS_IP:5900 and are simply cut at the dump; they reconnect after.
+- no D-Bus (or a private dbus-daemon in the tree with --dbus), XDG_RUNTIME_DIR and TMPDIR in
+  the session's own run dir, so apps do not reach the host's PipeWire, Wayland, keyring.
+- stdout/stderr of everything go to the supervisor (a pipe inside the tree) and are kept in
+  a 256 KiB ring, served over the control socket. No log file is open in the tree, so there
+  is nothing on disk that must be shipped.
+
+The control socket (RUN_DIR/ctl) also lets other code start more processes INSIDE the tree
+after the fact: the supervisor forks them (`seethis exec ID -- CMD` / `exec_in()`). That is
+the way for adapters to add things to a running session.
+
+Privileged steps (netns, iptables, starting the tree) run as root through `sudo -n`.
+This module only imports the stdlib at top level: the supervisor and the root helper run it
+as a plain script with `python3 -I`.
+"""
+from __future__ import annotations
+
+import base64
+import ipaddress
+import json
+import os
+import secrets
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+
+SUBNET = ipaddress.ip_network(os.environ.get("SEETHIS_SESSION_SUBNET", "10.97.0.0/16"))
+# netns / veth name prefix. Tests on the shared box set it to their worker tag.
+PFX = os.environ.get("SEETHIS_NS_PREFIX", "st")
+STATE = os.environ.get("SEETHIS_SESSION_DIR", "/run/seethis/sessions")
+VNC_PORT = 5900
+CHAIN = "SEETHIS"
+RING = 256 * 1024
+HERE = os.path.abspath(__file__)
+
+# Software GL everywhere: a GPU device fd in the tree cannot be dumped.
+SOFT_GL_ENV = {
+    "LIBGL_ALWAYS_SOFTWARE": "1",
+    "GALLIUM_DRIVER": "llvmpipe",
+    "__GLX_VENDOR_LIBRARY_NAME": "mesa",
+    "__EGL_VENDOR_LIBRARY_FILENAMES": "/usr/share/glvnd/egl_vendor.d/50_mesa.json",
+    "CUDA_VISIBLE_DEVICES": "",
+}
+# No audio path survives a move yet: apps get a null sink instead of failing to connect.
+NO_AUDIO_ENV = {"SDL_AUDIODRIVER": "dummy", "ALSOFT_DRIVERS": "null", "PULSE_SERVER": "unix:/nonexistent"}
+GPU_FD_PREFIXES = ("/dev/dri/", "/dev/nvidia", "/dev/kfd")
+
+
+# ---------------------------------------------------------------- small helpers
+
+def sh(*cmd: str, check: bool = True, quiet: bool = False) -> subprocess.CompletedProcess:
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if check and r.returncode != 0:
+        raise RuntimeError(f"{' '.join(cmd)}: rc={r.returncode} {r.stderr.strip()}")
+    return r
+
+
+def addrs(k: int) -> tuple[str, str]:
+    """(host side, namespace side) of the /30 number k."""
+    base = int(SUBNET.network_address) + 4 * k
+    return str(ipaddress.ip_address(base + 1)), str(ipaddress.ip_address(base + 2))
+
+
+def names(sid: str) -> tuple[str, str]:
+    """(netns name, host veth name). The record wins: a session keeps the names it was created
+    with even when this machine (or this caller) uses another prefix. veth names <= 15 chars."""
+    m = read_meta(sid)
+    if m and m.get("netns"):
+        return m["netns"], m.get("veth") or veth_for(m["netns"])
+    return f"{PFX}-{sid}", f"{PFX}{sid}"[:15]
+
+
+def veth_for(netns: str) -> str:
+    pfx, sid = netns.rsplit("-", 1)
+    return f"{pfx}{sid}"[:15]
+
+
+def sess_dir(sid: str) -> str:
+    return os.path.join(STATE, sid)
+
+
+def run_dir(sid: str) -> str:
+    return os.path.join(STATE, sid, "run")
+
+
+def read_meta(sid: str) -> dict | None:
+    try:
+        with open(os.path.join(sess_dir(sid), "meta.json")) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def write_meta(meta: dict) -> None:
+    d = sess_dir(meta["id"])
+    os.makedirs(d, exist_ok=True)
+    tmp = os.path.join(d, ".meta.json.tmp")
+    with open(tmp, "w") as f:
+        json.dump(meta, f, indent=1)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, os.path.join(d, "meta.json"))
+
+
+def all_meta() -> list[dict]:
+    try:
+        ids = sorted(os.listdir(STATE))
+    except OSError:
+        return []
+    return [m for m in (read_meta(i) for i in ids) if m]
+
+
+def alive(pid: int | None) -> bool:
+    if not pid:
+        return False
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except OSError:
+        return False
+
+
+def children_map() -> dict[int, list[int]]:
+    kids: dict[int, list[int]] = {}
+    for p in os.listdir("/proc"):
+        if not p.isdigit():
+            continue
+        try:
+            with open(f"/proc/{p}/stat") as f:
+                ppid = int(f.read().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            continue
+        kids.setdefault(ppid, []).append(int(p))
+    return kids
+
+
+def tree_pids(root: int) -> list[int]:
+    kids, out, todo = children_map(), [], [root]
+    while todo:
+        p = todo.pop()
+        out.append(p)
+        todo.extend(kids.get(p, []))
+    return sorted(out)
+
+
+def gpu_fds(pids: list[int]) -> list[str]:
+    """GPU device fds in these processes (needs root for other users' fds)."""
+    bad = []
+    for p in pids:
+        try:
+            for fd in os.listdir(f"/proc/{p}/fd"):
+                try:
+                    t = os.readlink(f"/proc/{p}/fd/{fd}")
+                except OSError:
+                    continue
+                if t.startswith(GPU_FD_PREFIXES):
+                    bad.append(f"{p}:{t}")
+        except OSError:
+            pass
+    return bad
+
+
+def netns_inode(path: str) -> int | None:
+    try:
+        return os.stat(path).st_ino
+    except OSError:
+        return None
+
+
+def procs_in_netns(ino: int) -> list[int]:
+    out = []
+    for p in os.listdir("/proc"):
+        if p.isdigit():
+            try:
+                if os.stat(f"/proc/{p}/ns/net").st_ino == ino:
+                    out.append(int(p))
+            except OSError:
+                pass
+    return out
+
+
+def used_slots() -> set[int]:
+    used = {m["k"] for m in all_meta()}
+    # also anything already routed in our subnet (another tool, a half-cleaned session)
+    r = sh("ip", "-4", "-o", "addr", "show", check=False)
+    for line in r.stdout.splitlines():
+        for w in line.split():
+            if "/" in w:
+                try:
+                    a = ipaddress.ip_address(w.split("/")[0])
+                except ValueError:
+                    continue
+                if a in SUBNET:
+                    used.add((int(a) - int(SUBNET.network_address)) // 4)
+    return used
+
+
+# ---------------------------------------------------------------- root side: network
+
+def ensure_nat() -> None:
+    """Idempotent: forward + masquerade for the session subnet. FORWARD policy is DROP on our
+    machines (docker), so we accept our subnet explicitly in our own chain at the top."""
+    net = str(SUBNET)
+    if sh("iptables", "-n", "-L", CHAIN, check=False, quiet=True).returncode != 0:
+        sh("iptables", "-N", CHAIN)
+        sh("iptables", "-A", CHAIN, "-s", net, "-d", net, "-j", "DROP")  # sessions do not see each other
+        sh("iptables", "-A", CHAIN, "-s", net, "-j", "ACCEPT")
+        sh("iptables", "-A", CHAIN, "-d", net, "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-j", "ACCEPT")
+    if sh("iptables", "-C", "FORWARD", "-j", CHAIN, check=False).returncode != 0:
+        sh("iptables", "-I", "FORWARD", "1", "-j", CHAIN)
+    rule = ["POSTROUTING", "-s", net, "!", "-d", net, "-j", "MASQUERADE"]
+    if sh("iptables", "-t", "nat", "-C", *rule, check=False).returncode != 0:
+        sh("iptables", "-t", "nat", "-A", *rule)
+    with open("/proc/sys/net/ipv4/ip_forward") as f:
+        if f.read().strip() != "1":
+            with open("/proc/sys/net/ipv4/ip_forward", "w") as w:
+                w.write("1")
+
+
+def net_up(sid: str, k: int) -> None:
+    ns, veth = names(sid)
+    host_ip, ns_ip = addrs(k)
+    if os.path.exists(f"/run/netns/{ns}"):
+        raise RuntimeError(f"netns {ns} already exists")
+    sh("ip", "netns", "add", ns)
+    try:
+        sh("ip", "-n", ns, "link", "set", "lo", "up")
+        sh("ip", "link", "add", veth, "type", "veth", "peer", "name", "eth0", "netns", ns)
+        sh("ip", "addr", "add", f"{host_ip}/30", "dev", veth)
+        sh("ip", "link", "set", veth, "up")
+        sh("ip", "-n", ns, "addr", "add", f"{ns_ip}/30", "dev", "eth0")
+        sh("ip", "-n", ns, "link", "set", "eth0", "up")
+        sh("ip", "-n", ns, "route", "add", "default", "via", host_ip)
+        ensure_nat()
+    except Exception:
+        net_down(sid)
+        raise
+
+
+def net_down(sid: str, ns: str | None = None, veth: str | None = None) -> None:
+    if not ns:
+        ns, veth = names(sid)
+    sh("ip", "link", "del", veth, check=False)
+    sh("ip", "netns", "del", ns, check=False)
+
+
+def start_helper(sid: str) -> int:
+    p = subprocess.Popen([sys.executable, "-I", HERE, "_helper", sid], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=open(os.path.join(sess_dir(sid), "helper.log"), "ab"),
+                         start_new_session=True)
+    return p.pid
+
+
+def host_resolvers() -> list[str]:
+    out = []
+    try:
+        for line in open("/etc/resolv.conf"):
+            w = line.split()
+            if len(w) >= 2 and w[0] == "nameserver" and ":" not in w[1]:
+                out.append(w[1])
+    except OSError:
+        pass
+    return out or ["127.0.0.53"]
+
+
+def helper_main(sid: str) -> None:
+    """Root, host netns. DNS forwarder bound inside the session netns; removes the netns and the
+    record once no process has lived in the netns for a while (session ended or moved away)."""
+    ns, _ = names(sid)
+    nspath = f"/run/netns/{ns}"
+    ino = netns_inode(nspath)
+    root_fd = os.open("/proc/self/ns/net", os.O_RDONLY)
+    fd = os.open(nspath, os.O_RDONLY)
+    os.setns(fd, os.CLONE_NEWNET)
+    us = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    us.bind(("127.0.0.53", 53))
+    ts = socket.socket()
+    ts.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    ts.bind(("127.0.0.53", 53))
+    ts.listen(16)
+    os.setns(root_fd, os.CLONE_NEWNET)
+    up = host_resolvers()
+
+    def udp_one(data: bytes, peer) -> None:
+        for r in up:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.settimeout(4)
+            try:
+                s.sendto(data, (r, 53))
+                us.sendto(s.recv(65535), peer)
+                return
+            except OSError:
+                continue
+            finally:
+                s.close()
+
+    def udp_loop() -> None:
+        while True:
+            data, peer = us.recvfrom(65535)
+            threading.Thread(target=udp_one, args=(data, peer), daemon=True).start()
+
+    def pump(a, b) -> None:
+        try:
+            while d := a.recv(65536):
+                b.sendall(d)
+        except OSError:
+            pass
+        for s in (a, b):
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    def tcp_loop() -> None:
+        while True:
+            c, _ = ts.accept()
+            try:
+                u = socket.create_connection((up[0], 53), timeout=5)
+                u.settimeout(None)
+            except OSError:
+                c.close()
+                continue
+            threading.Thread(target=pump, args=(c, u), daemon=True).start()
+            threading.Thread(target=pump, args=(u, c), daemon=True).start()
+
+    threading.Thread(target=udp_loop, daemon=True).start()
+    threading.Thread(target=tcp_loop, daemon=True).start()
+
+    # Reaper: the tree is gone (ended, or dumped and moved). A "moving" marker (pre_dump) holds
+    # the plumbing for up to MOVE_HOLD so a failed move can restore locally into it.
+    empty_since = None
+    started = time.time()
+    while True:
+        time.sleep(2)
+        if netns_inode(nspath) != ino:
+            return  # someone else tore it down
+        n = len(procs_in_netns(ino))
+        mk = os.path.join(sess_dir(sid), "moving")
+        holding = os.path.exists(mk) and time.time() - os.path.getmtime(mk) < MOVE_HOLD
+        if n or holding or time.time() - started < 20:
+            empty_since = None
+            continue
+        empty_since = empty_since or time.time()
+        if time.time() - empty_since > 10:
+            teardown(sid)
+            return
+
+
+MOVE_HOLD = 600
+
+
+def teardown(sid: str) -> None:
+    net_down(sid)
+    subprocess.run(["rm", "-rf", "--one-file-system", sess_dir(sid)])
+
+
+# ---------------------------------------------------------------- root side: start a session
+
+def priv_start(spec: dict) -> dict:
+    """Root. Create the plumbing and start the tree as spec['uid']. Returns the meta record."""
+    used = used_slots()
+    nslots = SUBNET.num_addresses // 4
+    for _ in range(200):
+        k = secrets.randbelow(nslots - 2) + 1
+        if k not in used:
+            break
+    else:
+        raise RuntimeError("no free session address")
+    sid = spec.get("id") or secrets.token_hex(3)
+    ns, veth = names(sid)
+    host_ip, ns_ip = addrs(k)
+    uid, gid = spec["uid"], spec["gid"]
+    d, rd = sess_dir(sid), run_dir(sid)
+    os.makedirs(os.path.join(rd, "tmp"), exist_ok=True)
+    os.chmod(d, 0o755)
+    for p in (rd, os.path.join(rd, "tmp")):
+        os.chown(p, uid, gid)
+        os.chmod(p, 0o700)
+    meta = {
+        "id": sid, "k": k, "netns": ns, "veth": veth, "host_ip": host_ip, "ns_ip": ns_ip,
+        "name": spec.get("name") or os.path.basename(spec["cmd"][0]), "cmd": spec["cmd"],
+        "gui": spec.get("gui", False), "display": 100 + k if spec.get("gui") else None,
+        "geometry": spec.get("geometry", "1280x800"), "dbus": spec.get("dbus", False),
+        "uid": uid, "gid": gid, "user": spec["user"], "home": spec["home"], "cwd": spec.get("cwd"),
+        "run_dir": rd, "vnc": f"{ns_ip}:{VNC_PORT}" if spec.get("gui") else None,
+        "started": time.time(), "host": socket.gethostname(), "env": spec.get("env", {}),
+        "pid": None, "helper_pid": None,
+    }
+    net_up(sid, k)
+    write_meta(meta)
+    meta["helper_pid"] = start_helper(sid)
+    blob = base64.b64encode(json.dumps(meta).encode()).decode()
+    # setsid -f: the supervisor's parent becomes init, so the dumped tree is exactly the session.
+    r = subprocess.run(
+        ["nsenter", f"--net=/run/netns/{ns}", "unshare", "--ipc", "setsid", "-f",
+         "setpriv", f"--reuid={uid}", f"--regid={gid}", "--init-groups",
+         "env", "-i", "PATH=/usr/local/bin:/usr/bin:/bin",
+         sys.executable, "-I", HERE, "_root", blob],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, cwd="/")
+    if r.returncode != 0:
+        teardown(sid)
+        raise RuntimeError(f"start failed: {r.stderr.decode().strip()}")
+    ctl = os.path.join(rd, "ctl")
+    for _ in range(200):
+        if os.path.exists(ctl):
+            break
+        time.sleep(0.05)
+    try:
+        st = ctl_call(ctl, {"op": "status"}, timeout=15)
+    except Exception as e:
+        teardown(sid)
+        raise RuntimeError(f"session supervisor did not come up: {e}")
+    if st.get("error"):
+        raise RuntimeError(st["error"])
+    meta["pid"] = st["pid"]
+    write_meta(meta)
+    return meta
+
+
+# ---------------------------------------------------------------- the supervisor (tree root)
+
+def child_env(meta: dict, extra: dict | None = None) -> dict:
+    rd = meta["run_dir"]
+    env = {
+        "PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": meta["home"], "USER": meta["user"],
+        "LOGNAME": meta["user"], "LANG": os.environ.get("LANG", "C.UTF-8"), "SHELL": "/bin/bash",
+        "XDG_RUNTIME_DIR": rd, "TMPDIR": os.path.join(rd, "tmp"),
+        "SEETHIS_SESSION": meta["id"],
+        # no host D-Bus: logind inhibitors and the session bus are sockets outside the tree
+        "DBUS_SYSTEM_BUS_ADDRESS": "unix:path=/nonexistent",
+        "DBUS_SESSION_BUS_ADDRESS": "disabled:",
+        "NO_AT_BRIDGE": "1",
+        **SOFT_GL_ENV,
+        **NO_AUDIO_ENV,
+    }
+    lvp = "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json"
+    env["VK_DRIVER_FILES"] = lvp if os.path.exists(lvp) else "/nonexistent.json"
+    if meta.get("display"):
+        env["DISPLAY"] = f":{meta['display']}"
+    env.update(meta.get("env") or {})
+    env.update(extra or {})
+    return env
+
+
+class Supervisor:
+    def __init__(self, meta: dict):
+        self.meta = meta
+        self.ring = bytearray()
+        self.procs: dict[int, str] = {}   # pid -> role
+        self.main_pid = None
+        self.exit_code = None
+        self.lock = threading.Lock()
+
+    def log(self, b: bytes) -> None:
+        with self.lock:
+            self.ring += b
+            if len(self.ring) > RING:
+                del self.ring[: len(self.ring) - RING]
+
+    def spawn(self, argv: list[str], role: str, env_extra: dict | None = None, cwd: str | None = None) -> int:
+        r, w = os.pipe()
+        pid = os.fork()
+        if pid == 0:
+            try:
+                os.setsid()
+                os.dup2(os.open("/dev/null", os.O_RDONLY), 0)
+                os.dup2(w, 1)
+                os.dup2(w, 2)
+                os.closerange(3, 65536)
+                try:
+                    os.chdir(cwd or self.meta.get("cwd") or self.meta["home"])
+                except OSError:
+                    os.chdir(self.meta["home"])
+                os.execvpe(argv[0], argv, child_env(self.meta, env_extra))
+            except BaseException as e:
+                os.write(2, f"seethis: exec {argv[0]}: {e}\n".encode())
+            os._exit(127)
+        os.close(w)
+        self.procs[pid] = role
+        threading.Thread(target=self._drain, args=(r, role, pid), daemon=True).start()
+        return pid
+
+    def _drain(self, fd: int, role: str, pid: int) -> None:
+        while True:
+            try:
+                b = os.read(fd, 65536)
+            except OSError:
+                break
+            if not b:
+                break
+            self.log(b)
+        os.close(fd)
+
+    def start_x(self) -> None:
+        m = self.meta
+        dpy = m["display"]
+        w, h = m["geometry"].split("x")
+        args = ["Xvnc", f":{dpy}", "-geometry", f"{w}x{h}", "-depth", "24",
+                "-SecurityTypes", "None", "-interface", m["ns_ip"], "-rfbport", str(VNC_PORT),
+                "-AlwaysShared", "-nolisten", "tcp", "-nolisten", "unix",
+                # no DRI3: Xvnc would hold /dev/dri/renderD128, which CRIU cannot dump
+                "-rendernode", "/nonexistent",
+                "-desktop", m["name"]]
+        self.spawn(args, "x")
+        name = f"@/tmp/.X11-unix/X{dpy}".encode()
+        for _ in range(200):
+            with open("/proc/net/unix", "rb") as f:
+                if name in f.read():
+                    return
+            time.sleep(0.05)
+        raise RuntimeError("Xvnc did not come up:\n" + bytes(self.ring[-2000:]).decode(errors="replace"))
+
+    def start_dbus(self) -> None:
+        addr = f"unix:abstract=/seethis/{self.meta['id']}/bus"
+        self.spawn(["dbus-daemon", "--session", "--nofork", "--nopidfile", f"--address={addr}"], "dbus")
+        self.meta.setdefault("env", {})["DBUS_SESSION_BUS_ADDRESS"] = addr
+        time.sleep(0.2)
+
+    def reap(self) -> None:
+        while True:
+            try:
+                pid, st = os.waitpid(-1, os.WNOHANG)
+            except ChildProcessError:
+                return
+            if pid == 0:
+                return
+            role = self.procs.pop(pid, "orphan")
+            if pid == self.main_pid:
+                self.exit_code = os.waitstatus_to_exitcode(st)
+                self.log(f"seethis: main process exited with {self.exit_code}\n".encode())
+            elif role != "orphan":
+                self.log(f"seethis: {role} {pid} exited with {os.waitstatus_to_exitcode(st)}\n".encode())
+
+    def handle(self, req: dict) -> dict:
+        op = req.get("op")
+        if op == "status":
+            return {"pid": os.getpid(), "main": self.main_pid, "procs": self.procs,
+                    "exit": self.exit_code, "id": self.meta["id"]}
+        if op == "log":
+            with self.lock:
+                return {"log": bytes(self.ring[-int(req.get("tail", RING)):]).decode(errors="replace")}
+        if op == "exec":
+            pid = self.spawn(req["argv"], req.get("role", "exec"), req.get("env"), req.get("cwd"))
+            return {"pid": pid}
+        if op == "stop":
+            threading.Thread(target=self.shutdown, daemon=True).start()
+            return {"ok": True}
+        return {"error": f"unknown op {op}"}
+
+    def shutdown(self) -> None:
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            pids = [p for p in tree_pids(os.getpid()) if p != os.getpid()]
+            if not pids:
+                break
+            for p in pids:
+                try:
+                    os.kill(p, sig)
+                except OSError:
+                    pass
+            for _ in range(30):
+                time.sleep(0.1)
+                if not [p for p in tree_pids(os.getpid()) if p != os.getpid()]:
+                    break
+        try:  # opened only now: no file may be open in the tree while it can be dumped
+            with open(os.path.join(self.meta["run_dir"], "last.log"), "wb") as f:
+                f.write(bytes(self.ring))
+        except OSError:
+            pass
+        os._exit(self.exit_code or 0)
+
+    def serve(self) -> None:
+        ctl = os.path.join(self.meta["run_dir"], "ctl")
+        try:
+            os.unlink(ctl)
+        except OSError:
+            pass
+        ls = socket.socket(socket.AF_UNIX)
+        ls.bind(ctl)
+        ls.listen(8)
+        err = None
+        try:
+            if self.meta.get("dbus"):
+                self.start_dbus()
+            if self.meta.get("gui"):
+                self.start_x()
+            self.main_pid = self.spawn(self.meta["cmd"], "main")
+        except Exception as e:  # report through the control socket, then exit
+            err = str(e)
+        ls.settimeout(0.5)
+        while True:
+            self.reap()
+            if self.exit_code is not None or (err and self.main_pid is None and self._served_error):
+                self.shutdown()
+            try:
+                c, _ = ls.accept()
+            except socket.timeout:
+                continue
+            # one request per connection, then close: a connected client at dump time would be
+            # an external unix peer, which CRIU refuses
+            try:
+                c.settimeout(5)
+                buf = b""
+                while not buf.endswith(b"\n"):
+                    b = c.recv(65536)
+                    if not b:
+                        break
+                    buf += b
+                req = json.loads(buf or b"{}")
+                if err:
+                    resp = {"error": err}
+                    self._served_error = True
+                else:
+                    resp = self.handle(req)
+                c.sendall(json.dumps(resp).encode() + b"\n")
+            except Exception as e:
+                try:
+                    c.sendall(json.dumps({"error": str(e)}).encode() + b"\n")
+                except OSError:
+                    pass
+            finally:
+                c.close()
+
+    _served_error = False
+
+
+def root_main(blob: str) -> None:
+    import ctypes
+    ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0)  # PR_SET_CHILD_SUBREAPER
+    meta = json.loads(base64.b64decode(blob))
+    os.chdir("/")
+    fd = os.open("/dev/null", os.O_RDWR)
+    for i in (0, 1, 2):
+        os.dup2(fd, i)
+    signal.signal(signal.SIGTERM, lambda *a: threading.Thread(target=sup.shutdown).start())
+    sup = Supervisor(meta)
+    sup.serve()
+
+
+# ---------------------------------------------------------------- client side
+
+def ctl_call(path: str, req: dict, timeout: float = 10) -> dict:
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(timeout)
+    try:
+        s.connect(path)
+        s.sendall(json.dumps(req).encode() + b"\n")
+        buf = b""
+        while not buf.endswith(b"\n"):
+            b = s.recv(1 << 20)
+            if not b:
+                break
+            buf += b
+        return json.loads(buf)
+    finally:
+        s.close()
+
+
+def priv_cmd(*args: str) -> list[str]:
+    """Re-run this file as root (sudo -n), with the session env knobs carried across."""
+    keep = [f"{k}={v}" for k, v in os.environ.items()
+            if k in ("SEETHIS_NS_PREFIX", "SEETHIS_SESSION_SUBNET", "SEETHIS_SESSION_DIR")]
+    pre = [] if os.geteuid() == 0 else ["sudo", "-n"]
+    return [*pre, "env", *keep, sys.executable, "-I", HERE, *args]
+
+
+def start(cmd: list[str], gui: bool = False, name: str | None = None, env: dict | None = None,
+          geometry: str = "1280x800", dbus: bool = False) -> dict:
+    """Start CMD in a new movable session. Returns the meta record (id, pid, ns_ip, vnc, ...).
+    Callable as any user with passwordless sudo; the tree runs as that user."""
+    import pwd
+    uid = int(os.environ.get("SUDO_UID", os.getuid())) if os.geteuid() == 0 else os.getuid()
+    pw = pwd.getpwuid(uid)
+    spec = {"cmd": cmd, "gui": gui, "name": name, "env": env or {}, "geometry": geometry, "dbus": dbus,
+            "uid": uid, "gid": pw.pw_gid, "user": pw.pw_name, "home": pw.pw_dir, "cwd": os.getcwd()}
+    r = subprocess.run(priv_cmd("_start", json.dumps(spec)), capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(r.stderr.strip() or f"start failed rc={r.returncode}")
+    return json.loads(r.stdout)
+
+
+def find(ref: str | None) -> dict:
+    """A live session by id, name or pid; the only one if ref is None."""
+    live = [m for m in all_meta() if alive(m.get("pid"))]
+    if ref is None:
+        if len(live) == 1:
+            return live[0]
+        raise LookupError("no session running" if not live else
+                          "several sessions: " + ", ".join(f"{m['id']} ({m['name']})" for m in live))
+    for m in live:
+        if ref in (m["id"], m["name"], str(m["pid"])):
+            return m
+    raise LookupError(f"no live session {ref!r}")
+
+
+def exec_in(ref: str | None, argv: list[str], env: dict | None = None, cwd: str | None = None) -> int:
+    """Start argv inside a running session (forked by its supervisor). Returns the new pid."""
+    m = find(ref)
+    r = ctl_call(os.path.join(m["run_dir"], "ctl"), {"op": "exec", "argv": argv, "env": env or {}, "cwd": cwd})
+    if "error" in r:
+        raise RuntimeError(r["error"])
+    return r["pid"]
+
+
+def stop(ref: str | None) -> None:
+    m = find(ref)
+    ctl_call(os.path.join(m["run_dir"], "ctl"), {"op": "stop"})
+
+
+def logs(ref: str | None, tail: int = RING) -> str:
+    m = find(ref)
+    return ctl_call(os.path.join(m["run_dir"], "ctl"), {"op": "log", "tail": tail}).get("log", "")
+
+
+# ---------------------------------------------------------------- beam provider
+
+def _target(m: dict):
+    from seethis.beam.target import Target
+    pids = tree_pids(m["pid"])
+    bad = gpu_fds(pids) if os.geteuid() == 0 else []
+    rss = 0
+    for p in pids:
+        try:
+            for line in open(f"/proc/{p}/status"):
+                if line.startswith("VmRSS:"):
+                    rss += int(line.split()[1])
+        except OSError:
+            pass
+    shown = " ".join(m["cmd"])[:60]
+    detail = f"{'GUI ' if m['gui'] else ''}session {m['id']}: {shown} ({len(pids)} procs, {rss // 1024} MB)"
+    meta = {k: m[k] for k in ("id", "k", "netns", "started", "cwd", "ns_ip", "host_ip", "name", "cmd", "gui", "display",
+                              "geometry", "dbus", "user", "home", "run_dir", "vnc", "env")}
+    meta["pids"] = pids
+    meta["netns_path"] = f"/run/netns/{m['netns']}"  # core runs criu dump inside it, so the netns itself is not dumped
+    meta["src_host"] = socket.gethostname()
+    return Target(
+        kind="session", id=f"session:{m['id']}", title=f"{m['name']} (seethis session)",
+        detail=detail, movable=not bad,
+        why_not=(f"a GPU device is open in the session ({', '.join(bad[:3])}); it cannot be frozen"
+                 if bad else ""),
+        root_pid=m["pid"],
+        # --file-locks/--ghost-limit: Chrome profile locks and its unlinked 4 MB metrics file
+        criu_dump_args=["--tcp-established", "--file-locks", "--ghost-limit", "64M"],
+        # --tcp-close: connections to the outside cannot continue from another public address;
+        # apps reconnect. (TCP over the session's own lo is closed too.)
+        criu_restore_args=["--tcp-close", "--file-locks"],
+        meta=meta)
+
+
+class SessionProvider:
+    kind = "session"
+    criu = True
+
+    def discover(self) -> list:
+        return [_target(m) for m in all_meta() if alive(m.get("pid"))]
+
+    def pre_dump(self, t) -> None:
+        # a viewer on A would only show "connection closed" once the session is gone
+        if t.meta.get("gui"):
+            from seethis import viewer
+            viewer.close_viewers(t.meta["ns_ip"])
+        # hold A's plumbing while the move is in flight (helper waits for this marker)
+        _priv_or_local("_mark", t.meta["id"], "set")
+
+    def prepare_restore(self, meta: dict) -> dict:
+        r = subprocess.run(priv_cmd("_prepare", json.dumps(meta)), capture_output=True, text=True)
+        if r.returncode != 0:
+            raise RuntimeError(f"session prepare_restore: {r.stderr.strip()}")
+        return {"netns": f"/run/netns/{meta['netns']}", "hide": ["/dev/dri"]}
+
+    def post_restore(self, meta: dict, pid: int) -> None:
+        r = subprocess.run(priv_cmd("_restored", json.dumps(meta), str(pid)), capture_output=True, text=True)
+        if r.returncode != 0:
+            raise RuntimeError(f"session post_restore: {r.stderr.strip()}")
+        if meta.get("gui") and os.environ.get("SEETHIS_NO_VIEWER") != "1":
+            try:
+                from seethis import viewer
+                viewer.open_on_desktop(meta)
+            except Exception as e:  # a missing viewer must not fail the move
+                print(f"seethis: could not open a viewer: {e}", file=sys.stderr)
+
+    def abort(self, t) -> None:
+        _priv_or_local("_mark", t.meta["id"], "clear")
+
+    def post_send(self, t) -> None:
+        """A, after B confirmed: drop A's netns and record now instead of waiting for the helper."""
+        _priv_or_local("_mark", t.meta["id"], "gone")
+
+    def failed_restore(self, meta: dict) -> None:
+        """B, if the restore failed: remove what prepare_restore made."""
+        subprocess.run(priv_cmd("_teardown", meta["id"]), capture_output=True)
+
+
+def _priv_or_local(*args: str) -> None:
+    subprocess.run(priv_cmd(*args), capture_output=True)
+
+
+def priv_prepare(meta: dict) -> None:
+    """Root, on B: same address, same netns name, DNS helper, run dir."""
+    sid, k = meta["id"], meta["k"]
+    ns, veth = meta["netns"], veth_for(meta["netns"])
+    old = read_meta(sid)
+    if old and alive(old.get("pid")):
+        raise RuntimeError(f"session {sid} is already running here")
+    # leftovers of this same session (e.g. it lived here before and moved away): remove them,
+    # but only if nothing runs in that netns any more
+    ino = netns_inode(f"/run/netns/{ns}")
+    if ino and procs_in_netns(ino):
+        raise RuntimeError(f"netns {ns} exists here and has processes in it")
+    net_down(sid, ns, veth)
+    subprocess.run(["rm", "-rf", "--one-file-system", sess_dir(sid)])
+    if k in used_slots():
+        raise RuntimeError(f"address {meta['ns_ip']} is in use here by another session")
+    rec = dict(meta)
+    rec.pop("pids", None)
+    rec.update(veth=veth, pid=None, helper_pid=None)
+    write_meta(rec)  # names() now resolve to A's names
+    try:
+        net_up(sid, k)
+    except Exception:
+        subprocess.run(["rm", "-rf", "--one-file-system", sess_dir(sid)])
+        raise
+    rd = meta["run_dir"]
+    os.makedirs(os.path.join(rd, "tmp"), exist_ok=True)
+    import pwd
+    pw = pwd.getpwnam(meta["user"])
+    for p in (rd, os.path.join(rd, "tmp")):
+        os.chown(p, pw.pw_uid, pw.pw_gid)
+        os.chmod(p, 0o700)
+    rec = dict(meta)
+    rec.pop("pids", None)
+    rec.update(uid=pw.pw_uid, gid=pw.pw_gid, pid=None, host=socket.gethostname(),
+               started=meta.get("started") or time.time(), veth=veth)
+    write_meta(rec)
+    _mark(sid, "set")  # the helper must not reap the empty netns before criu restores into it
+    rec["helper_pid"] = start_helper(sid)
+    write_meta(rec)
+
+
+def priv_restored(meta: dict, pid: int) -> None:
+    rec = read_meta(meta["id"]) or dict(meta)
+    rec["pid"] = pid
+    write_meta(rec)
+    _mark(meta["id"], "clear")
+
+
+def _mark(sid: str, how: str) -> None:
+    mk = os.path.join(sess_dir(sid), "moving")
+    if how == "set":
+        if os.path.isdir(sess_dir(sid)):
+            open(mk, "w").close()
+    elif how == "clear":
+        try:
+            os.unlink(mk)
+        except OSError:
+            pass
+    elif how == "gone":
+        m = read_meta(sid)
+        if m and m.get("helper_pid"):
+            try:
+                os.kill(m["helper_pid"], signal.SIGTERM)
+            except OSError:
+                pass
+        if m and alive(m.get("pid")):
+            return  # still running here: not ours to remove
+        teardown(sid)
+
+
+# ---------------------------------------------------------------- CLI
+
+def _fmt_age(t: float) -> str:
+    s = int(time.time() - t)
+    return f"{s // 3600}h{s % 3600 // 60:02d}m" if s >= 3600 else f"{s // 60}m{s % 60:02d}s"
+
+
+def cli(argv: list[str]) -> int:
+    import argparse
+    ap = argparse.ArgumentParser(prog="seethis")
+    sp = ap.add_subparsers(dest="verb", required=True)
+    r = sp.add_parser("run", help="start CMD inside a new movable session")
+    r.add_argument("--gui", action="store_true", help="give it its own X server (Xvnc)")
+    r.add_argument("--name")
+    r.add_argument("--geometry", default="1280x800")
+    r.add_argument("--dbus", action="store_true", help="private D-Bus session bus inside the session")
+    r.add_argument("--env", action="append", default=[], metavar="K=V")
+    r.add_argument("--view", action="store_true", help="open a viewer right away")
+    r.add_argument("--json", action="store_true")
+    r.add_argument("cmd", nargs=argparse.REMAINDER)
+    v = sp.add_parser("view", help="open a VNC viewer on a GUI session here")
+    v.add_argument("ref", nargs="?")
+    v.add_argument("--print", action="store_true", help="only print the VNC address")
+    v.add_argument("--shot", metavar="PNG", help="save a screenshot instead (over VNC)")
+    s = sp.add_parser("sessions", help="sessions on this machine")
+    s.add_argument("--json", action="store_true")
+    e = sp.add_parser("exec", help="start CMD inside a running session")
+    e.add_argument("ref")
+    e.add_argument("cmd", nargs=argparse.REMAINDER)
+    k = sp.add_parser("stop", help="stop a session (kills its processes)")
+    k.add_argument("ref", nargs="?")
+    lg = sp.add_parser("logs", help="output of a session's processes")
+    lg.add_argument("ref", nargs="?")
+    a = ap.parse_args(argv)
+    try:
+        if a.verb == "run":
+            cmd = a.cmd[1:] if a.cmd[:1] == ["--"] else a.cmd
+            if not cmd:
+                ap.error("run: missing CMD")
+            env = dict(x.split("=", 1) for x in a.env)
+            m = start(cmd, gui=a.gui, name=a.name, env=env, geometry=a.geometry, dbus=a.dbus)
+            if a.json:
+                print(json.dumps(m))
+            else:
+                print(f"session {m['id']} ({m['name']}) pid {m['pid']}, address {m['ns_ip']}"
+                      + (f", VNC {m['vnc']} (seethis view {m['id']})" if m["gui"] else ""))
+            if a.view and m["gui"]:
+                from seethis import viewer
+                viewer.view(m)
+            return 0
+        if a.verb == "view":
+            from seethis import viewer
+            m = find(a.ref)
+            if not m["gui"]:
+                print(f"seethis: session {m['id']} has no display", file=sys.stderr)
+                return 1
+            if a.print:
+                print(m["vnc"])
+                return 0
+            if a.shot:
+                w, h = viewer.screenshot_png(m["ns_ip"], VNC_PORT, a.shot)
+                print(f"{a.shot}: {w}x{h}")
+                return 0
+            return viewer.view(m)
+        if a.verb == "sessions":
+            ms = [m for m in all_meta() if alive(m.get("pid"))]
+            if a.json:
+                print(json.dumps(ms))
+                return 0
+            if not ms:
+                print("no sessions")
+            for m in ms:
+                print(f"{m['id']}  {m['name']:<16} pid {m['pid']:<8} {m['ns_ip']:<15} "
+                      f"{('VNC ' + m['vnc']) if m['gui'] else 'no display':<22} up {_fmt_age(m['started'])}  "
+                      + " ".join(m["cmd"])[:50])
+            return 0
+        if a.verb == "exec":
+            cmd = a.cmd[1:] if a.cmd[:1] == ["--"] else a.cmd
+            print(exec_in(a.ref, cmd))
+            return 0
+        if a.verb == "stop":
+            stop(a.ref)
+            return 0
+        if a.verb == "logs":
+            sys.stdout.write(logs(a.ref))
+            return 0
+    except (LookupError, RuntimeError, OSError) as ex:
+        print(f"seethis: {ex}", file=sys.stderr)
+        return 1
+    return 2
+
+
+def main() -> None:
+    args = sys.argv[1:]
+    if args and args[0].startswith("_"):
+        op, rest = args[0], args[1:]
+        if op == "_root":
+            root_main(rest[0])
+        elif op == "_helper":
+            helper_main(rest[0])
+        elif op == "_start":
+            print(json.dumps(priv_start(json.loads(rest[0]))))
+        elif op == "_prepare":
+            priv_prepare(json.loads(rest[0]))
+        elif op == "_restored":
+            priv_restored(json.loads(rest[0]), int(rest[1]))
+        elif op == "_mark":
+            _mark(rest[0], rest[1])
+        elif op == "_teardown":
+            teardown(rest[0])
+        else:
+            sys.exit(f"unknown internal op {op}")
+        return
+    src = os.path.dirname(os.path.dirname(HERE))
+    if src not in sys.path:
+        sys.path.insert(0, src)
+    sys.exit(cli(args))
+
+
+if __name__ == "__main__":
+    main()
