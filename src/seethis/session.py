@@ -447,8 +447,43 @@ def sweep_orphans(dry_run: bool) -> dict:
         teardown(sid)
     for ns in sorted(os.listdir("/run/netns")) if os.path.isdir("/run/netns") else []:
         if ns not in known and re.fullmatch(r"[a-z]+-[0-9a-f]{6}", ns):
-            out["unknown_netns"].append(ns)
+            if unrecorded_dead(ns):
+                out["removed"].append(ns)
+                if not dry_run:
+                    net_down("", ns, veth_for(ns))
+            else:
+                out["unknown_netns"].append(ns)
     return out
+
+
+UNRECORDED_HOLD = 3600
+
+
+def unrecorded_dead(ns: str) -> bool:
+    """A netns with no record here is still removed when it is certainly dead seethis plumbing: no
+    process in it, its host veth (veth_for) holds an address in SUBNET, and it is older than an hour.
+    A failed restore on B before the rollback fixes (laptop bs-2d8577, 03:39 2026-12-21) left one
+    that way. The hour keeps B's prepare of a move in flight (record written after the netns) and
+    a session of another SEETHIS_SESSION_DIR that is still starting out of reach; no process means
+    nothing runs there either way."""
+    p = f"/run/netns/{ns}"
+    try:
+        if time.time() - os.path.getmtime(p) < UNRECORDED_HOLD:
+            return False
+    except OSError:
+        return False
+    ino = netns_inode(p)
+    if not ino or procs_in_netns(ino):
+        return False
+    r = sh("ip", "-4", "-o", "addr", "show", "dev", veth_for(ns), check=False)
+    for w in r.stdout.split():
+        if "/" in w:
+            try:
+                if ipaddress.ip_address(w.split("/")[0]) in SUBNET:
+                    return True
+            except ValueError:
+                pass
+    return False
 
 
 def pulse_socket(user: str) -> str | None:
@@ -504,13 +539,17 @@ def teardown(sid: str) -> None:
 
 
 # The session's own mount namespace: /tmp is the run dir's tmp (private, and the same directory
-# TMPDIR names), GPU devices are masked. CRIU never dumps this namespace: the mover runs criu
+# TMPDIR names), GPU devices are masked. /dev/udmabuf too: llvmpipe (Mesa 26) opens it whenever the user
+# may (logind gives the seat user an ACL on a laptop with a local login) and keeps the fd, and CRIU cannot
+# dump a udmabuf fd ("Can't dump file N of that type [20660] (chr 10:258)", laptop round 2026-12-21). Behind
+# /dev/null its ioctl fails and llvmpipe falls back to plain memory. CRIU never dumps this namespace: the mover runs criu
 # inside it, and B's restore mount namespace gets the same mounts from mount_spec().
 MOUNT_SCRIPT = """set -e
 rd=$1; shift
 mount --bind "$rd/tmp" /tmp
 [ -d /dev/dri ] && mount -t tmpfs -o size=4k,mode=755 none /dev/dri
 for f in /dev/nvidia*; do [ -c "$f" ] && mount --bind /dev/null "$f"; done
+[ -c /dev/udmabuf ] && mount --bind /dev/null /dev/udmabuf
 set +e
 """
 
@@ -536,7 +575,7 @@ def mount_spec(meta: dict) -> dict:
     rd = meta["run_dir"]
     import stat as st_
     nv = sorted(f"/dev/{n}" for n in os.listdir("/dev")
-                if n.startswith("nvidia") and st_.S_ISCHR(os.stat(f"/dev/{n}").st_mode))
+                if (n.startswith("nvidia") or n == "udmabuf") and st_.S_ISCHR(os.stat(f"/dev/{n}").st_mode))
     return {"binds": [[os.path.join(rd, "tmp"), "/tmp"]] + [["/dev/null", f] for f in nv],
             "hide": ["/dev/dri"]}
 
