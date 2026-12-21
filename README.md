@@ -219,7 +219,7 @@ Every row both directions unless marked, each check by program. Logs: `/mnt/offl
 
 | what | freeze -> running, A->VM / VM->A | image raw / on the wire | checked | laptop |
 |---|---|---|---|---|
-| GUI session round trip (Tk app + network app, `send_roundtrip.py`) | 1.27 s / 0.98 s | 8.9 MB wire | app state, typed text, screenshot bytes, UDP sockets kept, TCP reconnected, stdout one JSON object, where the window went | pending: laptop asleep |
+| GUI session round trip (Tk app + network app, `send_roundtrip.py`) | 1.27 s / 0.98 s | 8.9 MB wire | app state, typed text, screenshot bytes, UDP sockets kept, TCP reconnected, stdout one JSON object, where the window went | PASS, 2 runs each way (10:18 and 10:36 UTC): from archserver 1.53-1.68 s / 1.44-2.35 s, from the laptop 1.35-2.72 s / 1.28-1.47 s, 8.9-9.4 MB wire |
 | session holding files open in its /tmp (`tmpfile_move.py`) | 1.01 s / 0.75 s | | same program, all 6 held files readable after each move, nothing in B's host /tmp | pending: laptop asleep |
 | pygame `aliens` | 5.09 s / 2.61 s | 106 / 12.0 MB, 120 / 14.2 MB | score, frames, input moves the player, clocks continue | pending: laptop asleep |
 | Chromium B.S.U. (OpenGL, software) | 5.11 s / 2.98 s | 83 / 10.4 MB, 102 / 12.6 MB | frame identical within noise, changes after play | pending: laptop asleep |
@@ -251,11 +251,12 @@ A Tk app with in-memory state plus a network app in the same session, sent A -> 
 |---|---|---|---|
 | laptop | 1.10 s / 1.43 s | 6.5 MB (40 MB raw) | 31/31 checks; first move pre-staged 38 of 115 files, 82.5 MB on the wire, 3.2 s, then cached. Earlier code: TCP inside the session was closed on a move then |
 | VM, 3 runs (2 from archserver, 1 from the VM) | 0.95-1.79 s / 0.75-0.85 s | 6.5 MB | all checks; TCP inside the session kept |
-| laptop, current code | _not measured yet_ | | |
+| laptop, current code (main ac4df86, 2026-12-21 10:18 and 10:36 UTC) | from archserver 1.53 s, 1.68 s / 2.35 s, 1.44 s; from the laptop 2.72 s, 1.35 s / 1.28 s, 1.47 s | 8.9-9.4 MB | all checks, both directions, 4/4 runs; nothing pre-staged (18 bytes: the libraries were cached from earlier moves) |
 
 Window following the session (`tests/session/view_follow.py`, VM -> archserver, archserver's use-computer virtual desktop standing in for a login): restore done -> viewer window mapped 0.54-0.98 s (3 runs); the app's own text read by OCR from a desktop screenshot; maximizing the window resized the session display 1024x700 -> 1920x1011; sending it away closed the window; `--no-view` opened none.
+On the laptop's real GNOME login (archserver -> laptop, 10:36 UTC): restore done -> window mapped 0.70 s, send start -> mapped 5.34 s, the window active with the session's title. Nothing drives the laptop's screen in that run, so the maximize step did not resize anything (1024x700 -> 1024x700) and no OCR was done there. The first laptop run failed to find the login at all: that GNOME runs gnome-shell under the systemd user manager, whose processes carry no `XDG_SESSION_ID`; fixed in `viewer.desktop_env`.
 
-Audio (`--audio`, local freeze/restore only): the same stream continues, sound back 2.5-4.2 s after the restore.
+Audio (`--audio`): the same stream continues. Local freeze/restore: sound back 2.5-4.2 s after the restore. Across a real move to the laptop and back (`tests/session/audio_move.py`, tone into a temporary null sink on each machine, 2 runs): freeze -> running 0.90-1.52 s / 1.24-1.43 s, sound back 2.22-2.27 s / 2.03 s after the send.
 
 ### Chrome (`docs/NOTES-chrome.md`)
 
@@ -340,7 +341,8 @@ Sessions:
 - A session's window manager (`seethis-wm`) is deliberately minimal: the main window fills the display, dialogs are centered, a fixed-size window (most games) stays at its size, centered. No window switching. Closing the viewer detaches; the app keeps running (`seethis view ID` reopens, `seethis stop ID` ends it).
 - Apps in a session get no portals, no accessibility bus and no D-Bus activation: a file chooser falls back to GTK's own, and screen readers do not see session apps.
 - The window that opens on B was tested on a use-computer virtual desktop, not on a real GNOME login; there it may open behind the focused window.
-- Audio is opt-in (`--audio`), comes back 2.5-4.2 s after a move, and has been measured on one machine only (`tests/session/audio_move.py`, silent, is ready for the laptop). Chrome plays to a null sink unless started with `seethis chrome --audio`, untested across a move.
+- Audio is opt-in (`--audio`) and comes back 2-4.2 s after a move (2.0-2.3 s archserver <-> laptop, 2 runs; only into a null sink, never a real speaker).
+- A GUI session started on a machine that has `/dev/udmabuf` (a laptop with a local login gives the user access to it) restores only on a machine that has that node too: it is masked with /dev/null in the session, and the restore binds over it again. Chrome plays to a null sink unless started with `seethis chrome --audio`, untested across a move.
 
 Machines and setup:
 
