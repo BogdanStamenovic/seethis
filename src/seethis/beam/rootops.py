@@ -68,6 +68,55 @@ def _mkdir_owned(d: str, uid: int, gid: int = -1) -> None:
         os.chown(m, uid, gid)
 
 
+def read_pstree(path: str) -> list[dict]:
+    """pid/ppid/pgid/sid of each pstree.img entry: 8 bytes of magic, then (u32 LE length, PstreeEntry
+    protobuf) records with fields 1 pid, 2 ppid, 3 pgid, 4 sid (varints), 5 threads (ignored)."""
+    b = open(path, "rb").read()
+    out, i = [], 8
+    while i < len(b):
+        if i + 4 > len(b):
+            raise ValueError("truncated pstree.img")
+        n = int.from_bytes(b[i:i + 4], "little")
+        i += 4
+        e, j, end = {"pid": 0, "ppid": 0, "pgid": 0, "sid": 0}, i, i + n
+        while j < end:
+            key, j = _varint(b, j)
+            f, wt = key >> 3, key & 7
+            if wt == 0:
+                v, j = _varint(b, j)
+                if f in (1, 2, 3, 4):
+                    e[("pid", "ppid", "pgid", "sid")[f - 1]] = v
+            elif wt == 2:
+                ln, j = _varint(b, j)
+                j += ln
+            else:
+                raise ValueError(f"unexpected wire type {wt} in pstree.img")
+        out.append(e)
+        i = end
+    return out
+
+
+def _varint(b: bytes, i: int) -> tuple[int, int]:
+    v = s = 0
+    while True:
+        c = b[i]
+        i += 1
+        v |= (c & 0x7f) << s
+        if c < 0x80:
+            return v, i
+        s += 7
+
+
+def _orphans(ents: list[dict]) -> bool:
+    """Would adopt_orphan_sessions change anything: a session or process group whose leader is not in
+    the image, other than the root's own (a shell job's lives outside the tree on purpose)."""
+    pids = {e["pid"] for e in ents}
+    root = next((e for e in ents if not e.get("ppid")), ents[0]) if ents else None
+    if not root:
+        return False
+    return bool(({e["sid"] for e in ents} - pids - {root["sid"]}) or ({e["pgid"] for e in ents} - pids - {root["pgid"]}))
+
+
 def adopt_orphan_sessions(img: str) -> int:
     """Give every session whose leader is not in the image a new leader from inside it. Returns how many.
 
@@ -86,6 +135,14 @@ def adopt_orphan_sessions(img: str) -> int:
     pst = os.path.join(img, "pstree.img")
     env = dict(os.environ, PATH=CRIU_PATH)
     if not (os.path.exists(pst) and shutil.which("crit", path=CRIU_PATH)):
+        return 0
+    # read with our own decoder: `crit decode` took 0.235 s on every restore, with the program frozen,
+    # and almost every image has nothing to fix. crit runs only when something must be rewritten.
+    try:
+        quick = read_pstree(pst)
+    except (OSError, ValueError):
+        quick = None
+    if quick is not None and not _orphans(quick):
         return 0
     r = subprocess.run(["crit", "decode", "-i", pst], capture_output=True, text=True, env=env)
     if r.returncode:
