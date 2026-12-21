@@ -154,3 +154,43 @@ Earlier VM run (7/7, before the pid ns change) had the same shape: 0.18-0.48 s.
       inspect shows no blockers;
     - terminal-job shape (the job is a subreaper with a setsid daemon, restored onto the holder's
       pty): ^C through the holder ended the job, and the daemon kept running.
+26. Pid sweep (manager-27, after the same bug class hit twice): every remembered pid is now
+    signalled through proc.signal_pids / proc.ours, which check the start time (pid reuse: `seethis
+    resolve` may run hours later) and, on B, that the pid is under the move's own pid ns init.
+    Sites: A's frozen copy (finish_on_a, a_apply kill/thaw), rollback (thaw, kill before a local
+    restore), B's copy (_signal stop/continue, kill_copy: the init only if it is still a ns init
+    with the recorded start). gc "in use", list/status output, tree.py, rootops's dump/restore use
+    host /proc or NSpid already: no change.
+    The sweep found the bigger bug: **rollback by thaw never released TCP**. CRIU 4.3 locks
+    connections with per-connection iptables DROP rules (its default; not an nftables table
+    CRIU-<pid>, the only thing unlock looked for). With --leave-stopped it also leaves every socket
+    in TCP_REPAIR mode. A thawed program therefore could not send or receive, and that was the "3
+    reconnects in 3 attempts" of item 13, which I wrongly read as a property of thaw. unlock now:
+    - deletes the DROP rules of the tree's own connections (iptables and ip6tables, in its netns);
+    - takes each of the tree's sockets out of repair mode through pidfd_getfd + TCP_REPAIR off,
+      which is what criu does on restore.
+    Measured locally (tests/beam/pidns_ids.py unlock): 0 echoes / 12 timeouts after a thaw before
+    the fix, 13 echoes / 0 timeouts after. 84 stale CRIU rules from tonight's test dumps were
+    deleted from archserver's iptables: only rules whose connection no longer existed in the host
+    netns; backup in /tmp/claude-1000/bc-iptables-backup-0554.txt.
+    tests/beam/pidns_ids.py (local, no VM): ttyjob, daemon (two hops), refuse, unlock: 4/4.
+27. Memory protection keys (root cause found by chrome-a0 with gdb + strace: restored Chrome renderers
+    died with SIGTRAP). CRIU restores each thread's PKRU register but not the per-mm pkey
+    allocation. Checked 2026-12-21: 4.3.1 and upstream master both lack pkey_alloc; there is no
+    issue or PR. So after a restore, pkey_mprotect(..., key) returns EINVAL, and V8 CHECKs it. This
+    hits anything with V8 (Chrome, Node, Electron, VS Code) on a CPU with PKU (this Ryzen 5600, most
+    recent laptops).
+    Fix in rootops:
+    - after the dump, with the tree still stopped, ptrace injects pkey_alloc until ENOSPC into
+      each process's main thread, then pkey_free of what it got. Whatever was never handed out is
+      the allocated set, recorded in img/pkeys.json;
+    - restore always leaves the tree stopped when keys are recorded, injects pkey_alloc until
+      exactly that set is owned (freeing extra keys), and only then resumes a live restore;
+    - if a key cannot be given back, B fails the restore and A thaws its original.
+    The injection saves and restores the registers exactly, runs the `syscall` instruction found
+    in the vdso, and leaves a stopped task stopped.
+    Measured with a V8-shaped test program (alloc 1 key, pkey_mprotect every 0.2-0.3 s): plain criu
+    dump+restore = EINVAL on every call; the fixed path = 0 EINVAL over two moves via the ssh shim.
+    tests/beam/pidns_ids.py pkeys: 1 key recorded, 1 restored, 0 EINVAL.
+    inspect warns when smaps shows a key in use. That is informational only: V8 allocates its key
+    without using it at first, and the dump finds that key anyway.

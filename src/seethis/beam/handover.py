@@ -96,40 +96,25 @@ def tree(root: int) -> list[int]:
     return out
 
 
-def _under(pid: int, init: int | None) -> bool:
-    """pid descends from the move's pid ns init (no init recorded: the old non-pid-ns restore, trust it)."""
-    if not init:
-        return True
-    p = pid
-    for _ in range(64):
-        if p == init:
-            return True
-        if p <= 1:
-            return False
-        p = proc.ppid(p)
-    return False
-
-
-def _signal(root: int, sig: int, init: int | None = None) -> None:
-    if not _under(root, init):
+def _signal(root: int, sig: int, init: int | None = None, start: int | None = None) -> None:
+    if not proc.ours(root, init, start):
         # never signal a stranger: a wrong pid once named an unrelated process on B (ttyjob, VM batch 2)
-        log(f"not signalling {root}: it is not under this move's pid ns init {init}")
+        log(f"not signalling {root}: not the restored copy (init {init}, start {start})")
         return
     pids = tree(root)
-    for p in (pids if sig != signal.SIGCONT else reversed(pids)):
-        try:
-            os.kill(p, sig)
-        except ProcessLookupError:
-            pass
+    proc.signal_pids(pids if sig != signal.SIGCONT else list(reversed(pids)), sig)
 
 
-def kill_copy(rec: dict) -> None:
-    """B's restored copy: its unit, its root, and the pid ns init (killing that ends the whole ns)."""
-    if rec.get("unit"):
-        subprocess.run(["sudo", "-n", "systemctl", "kill", "-s", "KILL", rec["unit"]], capture_output=True)
-    for p in (rec.get("pid"), rec.get("init")):
-        if p:
-            subprocess.run(["sudo", "-n", "kill", "-9", str(p)], capture_output=True)
+def kill_copy(rec: dict) -> bool:
+    """B's restored copy: its pid ns (via the init), its root, and its scope. True when nothing is left.
+    Only pids that are still the recorded processes are touched."""
+    from .mover import stop_unit
+    init, pid = rec.get("init"), rec.get("pid")
+    if init and not (proc.ns_pid(init) == 1 and proc.same(init, rec.get("init_start"))):
+        init = None
+    if pid and not proc.ours(pid, init, rec.get("start")):
+        pid = None
+    return stop_unit(rec.get("unit"), pid or init)
 
 
 def b_restored(mid: str, rec: dict) -> bool:
@@ -154,7 +139,7 @@ def b_link_lost(mid: str, why: str = "") -> str:
     with locked(mid):
         rec = read(mid)
         if rec and rec.get("state") == "awaiting":
-            _signal(rec["pid"], signal.SIGSTOP, rec.get("init"))
+            _signal(rec["pid"], signal.SIGSTOP, rec.get("init"), rec.get("start"))
             rec["state"] = "pending"
             write(mid, rec)
             log(f"{why or 'link to A lost before its decision'}: copy {rec['pid']} kept stopped; "
@@ -174,10 +159,13 @@ def b_resolve(mid: str, decision: str) -> dict:
         st = rec.get("state")
         if st in ("awaiting", "pending"):
             if decision == "commit":
-                _signal(rec["pid"], signal.SIGCONT, rec.get("init"))  # the copy is stopped while undecided
+                _signal(rec["pid"], signal.SIGCONT, rec.get("init"), rec.get("start"))  # the copy is stopped while undecided
                 rec["state"] = "committed"
             else:
-                kill_copy(rec)
+                if not kill_copy(rec):
+                    # still there: stay pending, A stays frozen and can ask again (seethis resolve)
+                    write(mid, rec)
+                    return {"state": "pending", "had_copy": True, "was": st, "error": "copy could not be removed"}
                 rec["state"] = "aborted"
             write(mid, rec)
             return {"state": rec["state"], "had_copy": True, "was": st}
@@ -220,24 +208,17 @@ def a_apply(rec: dict, b: dict) -> dict:
     """Act on B's answer for A's frozen copy. Returns {"owner": "B"|"A"|"unresolved", ...}."""
     from .mover import rootop_unlock
     pids = rec.get("pids", [])
+    unl = rec.get("unlock") or {"pids": [rec.get("root")]}
     if b.get("state") == "committed":
-        for p in reversed(pids):
-            try:
-                os.kill(p, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+        proc.signal_pids(list(reversed(pids)), signal.SIGKILL, rec.get("starts"))
         if rec.get("tcp"):
-            rootop_unlock(rec["root"])
+            rootop_unlock(unl)
         return {"owner": "B", "how": "B runs it; A's frozen copy killed"}
     if b.get("state") in ("aborted", "none") and rec.get("decision") == "abort":
         if rec.get("tcp"):
-            rootop_unlock(rec["root"])
-        for p in pids:
-            try:
-                os.kill(p, signal.SIGCONT)
-            except ProcessLookupError:
-                pass
-        alive = [p for p in pids if os.path.exists(f"/proc/{p}")]
+            rootop_unlock(unl)
+        proc.signal_pids(pids, signal.SIGCONT, rec.get("starts"))
+        alive = [p for p in pids if proc.same(p, (rec.get("starts") or {}).get(str(p)))]
         return {"owner": "A" if alive else "none", "how": "thaw" + (" + network unlock" if rec.get("tcp") else "")
                 + ("" if alive else " (but A's copy is gone)")}
     return {"owner": "unresolved", "b": b,

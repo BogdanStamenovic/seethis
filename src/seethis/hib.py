@@ -268,6 +268,22 @@ def park(args) -> dict:
     return rec
 
 
+ROOTOPS = pathlib.Path(__file__).resolve().parent / "beam" / "rootops.py"
+
+
+def rootops(verb: str, spec: dict) -> dict:
+    """beam/rootops.py as root (stdlib only, so the system python is enough)."""
+    import tempfile
+    with tempfile.NamedTemporaryFile("w", suffix=".json", prefix="seethis-hib-") as f:
+        json.dump(spec, f)
+        f.flush()
+        r = sudo(["/usr/bin/python3", "-I", str(ROOTOPS), verb, f.name], check=False)
+    try:
+        return json.loads(r.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return {"ok": False, "error": (r.stderr or r.stdout).strip()[-300:]}
+
+
 def hibernate(args) -> dict:
     pid, unit = target(args)
     if active_for(pid):
@@ -285,6 +301,10 @@ def hibernate(args) -> dict:
         # Restart= starts a fresh copy (spike D, 2026-12-20).
         unit_dropin(unit, "[Service]\nRestart=no\n")
     jsocks = journal_socks([x["pid"] for x in p["procs"]])
+    # CRIU does not restore the memory protection keys a process allocated (V8: Node, Electron, Chrome
+    # die at their next pkey_mprotect after a restore). Record them now, while the tree still runs:
+    # this dump kills it. resume gives them back before the tree continues.
+    pk = rootops("pkeys_record", {"img": str(img), "tree": [x["pid"] for x in p["procs"]]})
     t0 = time.monotonic()
     try:
         sudo(["criu", "dump", "-t", str(pid), "-D", str(img), *CRIU_OPTS,
@@ -296,7 +316,7 @@ def hibernate(args) -> dict:
     out_ms = ms_since(t0)
     size = int(sudo(["du", "-sb", str(img)]).stdout.split()[0])
     rec = {**p, "id": rid, "state": "hibernated", "image": str(img), "image_bytes": size,
-           "journal_socks": jsocks,
+           "journal_socks": jsocks, "pkeys": pk.get("processes_with_pkeys", 0),
            "at": time.time(), "out_ms": out_ms}
     save(rec)
     return rec
@@ -324,6 +344,8 @@ def resume(args) -> dict:
         img = rec["image"]
         unit = rec.get("unit")
         inherit = [f"--inherit-fd=fd[1]:socket:[{i}]" for i in rec.get("journal_socks", [])]
+        if rec.get("pkeys"):
+            inherit.append("--leave-stopped")  # (not an fd, but rides with these) keys first, then it runs
         if unit:
             # Restore as the unit's own ExecStart, so the process lands back in
             # the unit's cgroup and systemd tracks it again (spike D).
@@ -353,6 +375,16 @@ def resume(args) -> dict:
             # stands in for the journal sockets declared external at dump.
             wrap = ["systemd-cat", "-t", f"seethis-{rec['id']}"] if inherit else []
             sudo([*wrap, "criu", "restore", "-D", img, "-d", *CRIU_OPTS, *inherit, "-v4", "-o", "restore.log"])
+        if rec.get("pkeys"):
+            r = rootops("pkeys_after", {"img": img, "pid": rec["pid"], "resume": True})
+            if r.get("pkeys_missing") or r.get("pkeys_error") or not r.get("ok"):
+                # it would crash at its next pkey_mprotect: take it down again, keep the image
+                for x in reversed(rec["procs"]):
+                    sudo(["kill", "-9", str(x["pid"])], check=False)
+                raise Fail(f"restored {rec['id']} but could not give it its memory protection keys back "
+                           f"({r.get('pkeys_missing') or r.get('pkeys_error') or r.get('error')}); stopped it again, "
+                           f"image kept at {img}")
+            rec["pkeys_restored"] = r.get("pkeys_restored")
         if not args.keep:
             gone = sudo(["rm", "-rf", "--", img], check=False)
             if gone.returncode:

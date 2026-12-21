@@ -309,10 +309,22 @@ if __name__ == "__main__":
         del args[i:i + 2]
     names = args or list(SCEN)
     passed = total = 0
+    def locks() -> tuple[int, int]:
+        """CRIU network lock rules (iptables mark 0xc114) on A and B; a scenario must not add any."""
+        c = [sh("sudo -n iptables -w -S | grep -ci 0xc114", h).stdout.strip() for h in ("A", "B")]
+        return int(c[0] or 0), int(c[1] or 0)
+
     for _ in range(rounds):
         for n in names:
             total += 1
-            passed += bool(SCEN[n]())
+            l0 = locks()
+            ok = bool(SCEN[n]())
+            l1 = locks()
+            leak = {"scenario": f"{n}:locks", "added_A": l1[0] - l0[0], "added_B": l1[1] - l0[1],
+                    "ok": l1[0] <= l0[0] and l1[1] <= l0[1]}
+            RESULTS.append(leak)
+            print(json.dumps(leak), flush=True)
+            passed += ok and leak["ok"]
     for h in ("A", "B"):
         sh(f"rm -rf {WD}", h)
     print(json.dumps({"summary": f"{passed}/{total} passed", "results": RESULTS}))

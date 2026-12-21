@@ -289,6 +289,16 @@ def net_down(sid: str, ns: str | None = None, veth: str | None = None) -> None:
     sh("ip", "netns", "del", ns, check=False)
 
 
+def is_helper(pid: int, sid: str) -> bool:
+    """helper_pid is a stored number: if that helper already died, the pid may now be someone else's.
+    Signal it only while its cmdline is still this session's helper (start_helper's argv)."""
+    try:
+        argv = open(f"/proc/{pid}/cmdline", "rb").read().split(b"\0")
+    except OSError:
+        return False
+    return b"_helper" in argv and sid.encode() in argv and argv[argv.index(b"_helper") + 1:][:1] == [sid.encode()]
+
+
 def start_helper(sid: str) -> int:
     p = subprocess.Popen([sys.executable, "-I", HERE, "_helper", sid], stdin=subprocess.DEVNULL,
                          stdout=subprocess.DEVNULL, stderr=open(os.path.join(sess_dir(sid), "helper.log"), "ab"),
@@ -732,6 +742,8 @@ load-module module-switch-on-connect
     def handle(self, req: dict) -> dict:
         op = req.get("op")
         if op == "status":
+            # pids as the supervisor sees them: after a restore they are pid-namespace pids, not this
+            # machine's. Only start() reads this, before any restore; anything else goes through host_pid().
             return {"pid": os.getpid(), "main": self.main_pid, "procs": self.procs,
                     "exit": self.exit_code, "id": self.meta["id"]}
         if op == "log":
@@ -926,7 +938,33 @@ def exec_in(ref: str | None, argv: list[str], env: dict | None = None, cwd: str 
     r = ctl_call(os.path.join(m["run_dir"], "ctl"), {"op": "exec", "argv": argv, "env": env or {}, "cwd": cwd})
     if "error" in r:
         raise RuntimeError(r["error"])
-    return r["pid"]
+    return host_pid(m, r["pid"])
+
+
+def host_pid(m: dict, pid: int) -> int:
+    """The supervisor reports pids as it sees them. After a restore the session lives in its own pid
+    namespace, so that is e.g. 17, and /proc/17 here is an unrelated process: a caller waiting for it to
+    exit waits forever (gctl waited out its 10 s timeout on every helper). Map it to this machine's pid
+    via NSpid, among processes in the session's pid namespace. Unchanged when there is no such namespace."""
+    try:
+        ns = os.readlink(f"/proc/{m['pid']}/ns/pid")
+        if ns == os.readlink("/proc/self/ns/pid"):
+            return pid
+    except OSError:
+        return pid
+    for _ in range(50):  # the child may not have exec'd yet; it appears within milliseconds
+        for d in os.listdir("/proc"):
+            if not d.isdigit():
+                continue
+            try:
+                with open(f"/proc/{d}/status") as f:
+                    nspid = next((l.split()[1:] for l in f if l.startswith("NSpid:")), None)
+                if nspid and len(nspid) > 1 and int(nspid[-1]) == pid and os.readlink(f"/proc/{d}/ns/pid") == ns:
+                    return int(d)
+            except (OSError, ValueError):
+                continue
+        time.sleep(0.01)
+    raise RuntimeError(f"pid {pid} of session {m['id']} not found in its pid namespace")
 
 
 def stop(ref: str | None) -> None:
@@ -1173,7 +1211,7 @@ def _mark(sid: str, how: str) -> None:
             pass
     elif how == "gone":
         m = read_meta(sid)
-        if m and m.get("helper_pid"):
+        if m and m.get("helper_pid") and is_helper(m["helper_pid"], sid):
             try:
                 os.kill(m["helper_pid"], signal.SIGTERM)
             except OSError:

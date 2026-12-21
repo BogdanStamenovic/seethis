@@ -28,6 +28,8 @@ CASES = {
     "none": "B",                              # control: an ordinary move
     "transfer": "A",                          # link dropped mid-image: B cannot have it
     "restore": "A",                           # B reports a failed restore
+    "restore-after-criu": "A",                # criu restored it, then B's checks failed: B must remove
+                                              # its copy (scope too) before saying so (batch 4 left it running)
     "a-drop-after-image": "A",                # image sent, A drops before B's answer: ask B, abort
     "b-drop-after-restore": "A",              # B restored, drops before replying: B stops it, A aborts
     "a-drop-after-restored": "A",             # A got "restored", drops before deciding: abort
@@ -52,6 +54,12 @@ def copies(host: str | None) -> dict:
     return {"running": sum(s in ("R", "S", "D") for s in out), "stopped": sum(s in ("T", "t") for s in out)}
 
 
+def locks(host: str | None) -> int:
+    """CRIU network lock rules (iptables, mark 0xc114) on host: a move must remove every one it adds."""
+    r = sh("sudo -n iptables -w -S | grep -ci 0xc114", host)
+    return int(r.stdout.strip() or 0)
+
+
 def last_n(host: str | None) -> int:
     r = sh(f"tail -1 {WD}/out.txt 2>/dev/null", host).stdout.split()
     return int(r[0]) if r else 0
@@ -65,6 +73,7 @@ def cleanup() -> None:
 
 def run(case: str, expect: str) -> dict:
     cleanup()
+    locks0 = (locks(None), locks(B))
     sh(f"mkdir -p {WD}", B)
     sh(f"mkdir -p {WD} && cp {HERE}/counter.py {WD}/ && cd {WD} && "
        f"setsid -f /usr/bin/python3 {WD}/counter.py {WD}/out.txt </dev/null >/dev/null 2>&1")
@@ -112,7 +121,10 @@ def run(case: str, expect: str) -> dict:
     out["exactly_one"] = total_running == 1 and a["stopped"] + b["stopped"] == 0
     out["owner_ok"] = (a if expect == "A" else b)["running"] == 1
     out["counting"] = n2 > n1 > 0
-    out["ok"] = bool(out["exactly_one"] and out["owner_ok"] and out["counting"]
+    l1 = (locks(None), locks(B))
+    out["lock_rules_added"] = [l1[0] - locks0[0], l1[1] - locks0[1]]  # A, B; another agent's dump can race
+    out["no_leaked_locks"] = l1[0] <= locks0[0] and l1[1] <= locks0[1]
+    out["ok"] = bool(out["exactly_one"] and out["owner_ok"] and out["counting"] and out["no_leaked_locks"]
                      and out.get("frozen_ok", True) and out.get("resolve_owner_ok", True))
     return out
 

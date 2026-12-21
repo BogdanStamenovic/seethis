@@ -106,3 +106,18 @@ laptop does that. pids are offset (see 14). Data goes over the ssh tunnel when d
    SDL ticks +2.1 over wall 4.2), so CRIU 4.3.1 does keep monotonic time, as core-98 measured. The aliens
    fps check was noise: 13-40 fps before a move even in rollbacks that never left archserver; it now fails
    only on a speed-up above the 40 fps cap. aliens VM -> archserver still failed "input": unexplained yet.
+25. Batch 2 rerun (05:03-05:46, main af1a535; jobs 2-7). session-9d 3/3 PASS. My suite (job 7) hit the 40 min
+   cap inside the Chrome cases, so no RESULTS.md; every non-Chrome row finished:
+   - PASS: cli-tree, term, bsu, nethack in a2v, v2a and the A -> VM -> A round trip; all six rollback rows.
+   - aliens FAILS input after every cross-machine hop (player_x 275 -> 275; fps 40, no speed-up). Rollbacks on
+     the same machine move the player fine. session-9d owns it (game_move.py leads batch 3).
+   - Clocks: every restore lands in a new time ns, monotonic and SDL ticks continue (e.g. a2v aliens: mono
+     +8.6 s, ticks +10.0 s over wall 9.8 s). The 40 -> 245 fps race of 04:5x did not reproduce.
+   Rig prelude added to `vm.sh batch` (manager-27): working tree copied to the guest, guest .venv, protocol
+   check, RIG failures reported apart. Chrome cases leave my suite line; chrome-a0 runs them.
+26. Batch 3 (05:47-06:05, rig prelude, beam-games 4c432a6): 0 RIG failures. session-9d 3/3 + game_move PASS,
+   core-98 PASS, chrome-a0 3/4 (carry VM -> archserver harness error), my suite 21/24 (RESULTS.md). The 3 FAILs
+   are the aliens input rows. Cause found by session-9d: `seethis exec` printed the helper's pid from the
+   session's pid ns, so gctl waited 10 s on an unrelated host /proc/N before each read and the player was
+   reset meanwhile (fixed in 0ad8bad). gctl now waits only while the pid is its own helper and fails loudly
+   on timeout, so this kind of harness stall cannot hide as a game bug again.

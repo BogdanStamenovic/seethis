@@ -163,7 +163,12 @@ def restore(spec: dict) -> dict:
         os.close(fd)
     pidfile = img + "/restored.pid"
     adopted = adopt_orphan_sessions(img)
-    cmd = ["criu", "restore", "-d", "-D", img, "-o", log, "--pidfile", pidfile, *_no_plugins(), *spec.get("args", [])]
+    args = list(spec.get("args", []))
+    pk = pkeys_wanted(img)
+    pk_resume = pk and "--leave-stopped" not in args
+    if pk_resume:
+        args.append("--leave-stopped")  # nothing may run before its protection keys are back
+    cmd = ["criu", "restore", "-d", "-D", img, "-o", log, "--pidfile", pidfile, *_no_plugins(), *args]
     # systemd-run only where systemd is init (its own documented check); a VM/container without it restores plainly
     if spec.get("unit") and shutil.which("systemd-run") and os.path.isdir("/run/systemd/system"):
         cmd = ["systemd-run", "--scope", "--quiet", "--collect", "-u", spec["unit"], *cmd]
@@ -185,6 +190,8 @@ def restore(spec: dict) -> dict:
     # in a pid ns the pidfile holds the ns pid, which names another process on the host: never use it
     pid = host_pid if spec.get("pidns", True) else int(open(pidfile).read().strip())
     out = {"ok": True, "pid": pid, "criu_s": round(time.time() - t0, 3), "binds": nb, "overlays": no, "sessions_adopted": adopted}
+    if pk and pid:
+        out.update(pkeys_after_restore(img, pid, pk_resume))
     if host_pid:
         out["pidns"] = True
         out["ns_pid"] = int(open(pidfile).read().strip())
@@ -385,6 +392,231 @@ def _no_plugins() -> list[str]:
     return ["-L", NO_PLUGINS]
 
 
+# ---------------------------------------------------------------- memory protection keys
+# CRIU 4.3.1 (and upstream master, checked 2026-12-21) restores each thread's PKRU register but not the
+# per-mm pkey allocation: after a restore the kernel considers every key except 0 free, so
+# pkey_mprotect(..., key) returns EINVAL. V8 (Chrome, Node, Electron, VS Code) allocates a key at start
+# and CHECKs that call, so its processes die with SIGTRAP soon after a restore (found by chrome-a0).
+# We read the allocated set on A from the dumped, still stopped tree (allocate every free key, note
+# them, free them again: whatever was never handed out is allocated) and allocate exactly that set on
+# B before the tree runs. Both by injecting the syscalls with ptrace into the process's main thread.
+
+_PT_GETREGS, _PT_SETREGS, _PT_SINGLESTEP, _PT_DETACH, _PT_SEIZE, _PT_INTERRUPT = 12, 13, 9, 17, 0x4206, 0x4207
+_NR_PKEY_ALLOC, _NR_PKEY_FREE = 330, 331
+_NKEYS = 16
+
+
+def _libc():
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.ptrace.restype = ctypes.c_long
+    libc.ptrace.argtypes = [ctypes.c_long, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
+    return libc
+
+
+def _syscall_insn(pid: int) -> int:
+    """Address of a `syscall` instruction (0f 05) in an executable mapping, vdso first."""
+    maps = open(f"/proc/{pid}/maps").read().splitlines()
+    maps.sort(key=lambda l: "[vdso]" not in l)
+    with open(f"/proc/{pid}/mem", "rb", buffering=0) as mem:
+        for line in maps:
+            f = line.split()
+            if len(f) < 2 or "x" not in f[1]:
+                continue
+            lo, hi = (int(x, 16) for x in f[0].split("-"))
+            try:
+                mem.seek(lo)
+                buf = mem.read(min(hi - lo, 8 << 20))
+            except OSError:
+                continue
+            i = buf.find(b"\x0f\x05")
+            if i >= 0:
+                return lo + i
+    raise OSError(f"no syscall instruction found in {pid}")
+
+
+def inject(pid: int, calls: list[tuple]) -> list[int]:
+    """Run raw syscalls (nr, a1, a2, a3) in pid's main thread; returns their results (negative = -errno).
+    The task is seized and interrupted, its registers saved and put back exactly, then it is detached:
+    a stopped task stays stopped."""
+    import ctypes
+    libc = _libc()
+    regs_t = ctypes.c_ulonglong * 27  # struct user_regs_struct, x86_64
+    RAX, RDX, RSI, RDI, ORIG_RAX, RIP = 10, 12, 13, 14, 15, 16
+    if libc.ptrace(_PT_SEIZE, pid, None, None) != 0:
+        raise OSError(ctypes.get_errno(), f"ptrace seize {pid}")
+    out = []
+    try:
+        libc.ptrace(_PT_INTERRUPT, pid, None, None)
+        os.waitpid(pid, 0x40000000)  # __WALL
+        saved = regs_t()
+        if libc.ptrace(_PT_GETREGS, pid, None, ctypes.byref(saved)) != 0:
+            raise OSError(ctypes.get_errno(), f"getregs {pid}")
+        at = _syscall_insn(pid)
+        for nr, *args in calls:
+            r = regs_t(*saved)
+            r[RIP], r[RAX], r[ORIG_RAX] = at, nr, (1 << 64) - 1
+            for i, v in zip((RDI, RSI, RDX), args):
+                r[i] = v & ((1 << 64) - 1)
+            libc.ptrace(_PT_SETREGS, pid, None, ctypes.byref(r))
+            # On a task that was group-stopped (criu --leave-stopped, SIGSTOP) the first SINGLESTEP only
+            # reports the pending stop and runs nothing: rax still holds the syscall number. That once
+            # lost one pkey_alloc per probe, so key 15 looked "held" in every frozen process and every
+            # move failed (batch 4). Step until rip is past the instruction.
+            for _ in range(4):
+                libc.ptrace(_PT_SINGLESTEP, pid, None, None)
+                os.waitpid(pid, 0x40000000)
+                libc.ptrace(_PT_GETREGS, pid, None, ctypes.byref(r))
+                if r[RIP] == at + 2:
+                    break
+            else:
+                raise OSError(f"injected syscall {nr} did not run in {pid}")
+            v = r[RAX]
+            out.append(v - (1 << 64) if v >= 1 << 63 else v)
+        libc.ptrace(_PT_SETREGS, pid, None, ctypes.byref(saved))
+    finally:
+        libc.ptrace(_PT_DETACH, pid, None, None)
+    return out
+
+
+def pkeys_held(pid: int) -> list[int]:
+    """Keys allocated in pid's mm (key 0 excluded). [] if none, or the CPU/kernel has no PKU."""
+    got = inject(pid, [(_NR_PKEY_ALLOC, 0, 0, 0)] * (_NKEYS - 1))
+    free = [k for k in got if k > 0]
+    if free:
+        inject(pid, [(_NR_PKEY_FREE, k, 0, 0) for k in free])
+    if got and got[0] < 0 and got[0] != -28:  # not ENOSPC: no PKU here
+        return []
+    return [k for k in range(1, _NKEYS) if k not in free]
+
+
+def pkeys_used(pid: int) -> set[int]:
+    """Keys some mapping of pid carries right now (smaps ProtectionKey)."""
+    import re
+    try:
+        txt = open(f"/proc/{pid}/smaps").read()
+    except OSError:
+        return set()
+    return {int(x) for x in re.findall(r"^ProtectionKey:\s+(\d+)", txt, re.M)} - {0}
+
+
+def pkeys_take(pid: int, want: list[int]) -> list[int]:
+    """Make every key in want allocated in pid's mm; returns the ones still missing. Keys the restored
+    mm already holds count as given back: the kernel allocates x86's execute-only key by itself when a
+    mapping is PROT_EXEC without PROT_READ, and pkey_alloc can never hand that one out."""
+    already = set(pkeys_held(pid))
+    want = [k for k in want if k not in already]
+    if not want:
+        return []
+    got = inject(pid, [(_NR_PKEY_ALLOC, 0, 0, 0)] * (_NKEYS - 1))
+    extra = [k for k in got if k > 0 and k not in want]
+    if extra:
+        inject(pid, [(_NR_PKEY_FREE, k, 0, 0) for k in extra])
+    have = {k for k in got if k > 0}
+    return [k for k in want if k not in have]
+
+
+def pkeys_record(img: str, host_pids: list[int]) -> dict:
+    """On A after the dump (tree still stopped): {image pid: [keys]} into img/pkeys.json."""
+    rec, used, err = {}, {}, []
+    for p in host_pids:
+        try:
+            st = open(f"/proc/{p}/status").read()
+            nsp = next(l.split()[-1] for l in st.splitlines() if l.startswith("NSpid:"))
+            tg = next(l.split()[1] for l in st.splitlines() if l.startswith("Tgid:"))
+            if int(tg) != p:
+                continue
+            keys = pkeys_held(p)
+            if keys:
+                rec[nsp] = keys
+                u = sorted(pkeys_used(p))
+                if u:
+                    used[nsp] = u
+        except (OSError, StopIteration) as e:
+            err.append(f"{p}: {e}")
+    with open(os.path.join(img, "pkeys.json"), "w") as f:
+        json.dump({"pkeys": rec, "used": used, "errors": err}, f)
+    return {"processes_with_pkeys": len(rec), "errors": err}
+
+
+def pkeys_restore(img: str, host_of: dict) -> dict:
+    """On B after the restore, tree stopped: give each process its keys back. host_of: image pid -> host
+    pid. A missing pkeys.json (older A) is not an error. A key that cannot be given back fails the
+    restore only if a mapping carried it on A ("used"): otherwise it was allocated and never used, and
+    the program may never need it, so it is reported (pkeys_unrestored) instead."""
+    try:
+        d = json.load(open(os.path.join(img, "pkeys.json")))
+        rec, used = d["pkeys"], d.get("used")
+    except (OSError, ValueError, KeyError):
+        return {"pkeys": "no record"}
+    missing, unrestored = {}, {}
+    for ip, keys in rec.items():
+        hp = host_of.get(int(ip))
+        m = pkeys_take(hp, keys) if hp else keys
+        if not m:
+            continue
+        fatal = [k for k in m if used is None or k in used.get(ip, [])]
+        if fatal:
+            missing[ip] = fatal
+        if set(m) - set(fatal):
+            unrestored[ip] = sorted(set(m) - set(fatal))
+    out = {"pkeys_restored": len(rec) - len(missing), "pkeys_missing": missing}
+    if unrestored:
+        out["pkeys_unrestored"] = unrestored
+    return out
+
+
+def pkeys_wanted(img: str) -> bool:
+    try:
+        return bool(json.load(open(os.path.join(img, "pkeys.json")))["pkeys"])
+    except (OSError, ValueError, KeyError):
+        return False
+
+
+def pkeys_after_restore(img: str, root_host: int, resume: bool) -> dict:
+    """Restored tree is stopped: give back its keys, then SIGCONT it if the caller wanted it running."""
+    init, p = None, root_host
+    for _ in range(64):
+        st = open(f"/proc/{p}/status").read() if os.path.exists(f"/proc/{p}/status") else ""
+        nsp = next((l.split()[1:] for l in st.splitlines() if l.startswith("NSpid:")), [])
+        if nsp and nsp[-1] == "1" and len(nsp) > 1:
+            init = p
+            break
+        pp = next((int(l.split()[1]) for l in st.splitlines() if l.startswith("PPid:")), 0)
+        if pp <= 1:
+            break
+        p = pp
+    host_of = host_pids_under(init, root_host)
+    try:
+        r = pkeys_restore(img, host_of)
+    except OSError as e:
+        r = {"pkeys_error": str(e)}
+    if resume:
+        for hp in host_of.values():
+            try:
+                os.kill(hp, signal.SIGCONT)
+            except ProcessLookupError:
+                pass
+    return r
+
+
+def host_pids_under(init: int | None, root_host: int) -> dict:
+    """image (ns) pid -> host pid for the restored tree."""
+    out, todo = {}, [init or root_host]
+    while todo:
+        p = todo.pop()
+        try:
+            st = open(f"/proc/{p}/status").read()
+            kids = open(f"/proc/{p}/task/{p}/children").read().split()
+        except OSError:
+            continue
+        nsp = next((l.split()[1:] for l in st.splitlines() if l.startswith("NSpid:")), [])
+        if nsp and p != init:
+            out[int(nsp[-1])] = p
+        todo += [int(k) for k in kids]
+    return out
+
+
 def dump(spec: dict) -> dict:
     img, log = spec["img"], spec["img"] + "/dump.log"
     os.makedirs(img, exist_ok=True)
@@ -413,7 +645,15 @@ def dump(spec: dict) -> dict:
     os.chown(img, uid, -1)
     if r.returncode:
         return {"ok": False, "error": f"criu dump failed ({r.returncode}):\n{log_errors(log)}", "dump_s": round(t1 - t0, 3)}
-    return {"ok": True, "dump_s": round(t1 - t0, 3)}
+    out = {"ok": True, "dump_s": round(t1 - t0, 3)}
+    if spec.get("tree"):
+        # the tree is still stopped (--leave-stopped): read which protection keys each process holds
+        try:
+            out.update(pkeys_record(img, [int(p) for p in spec["tree"]]))
+        except OSError as e:
+            out["pkeys_error"] = str(e)
+        os.chown(os.path.join(img, "pkeys.json"), uid, -1) if os.path.exists(os.path.join(img, "pkeys.json")) else None
+    return out
 
 
 def local_restore(spec: dict) -> dict:
@@ -421,7 +661,12 @@ def local_restore(spec: dict) -> dict:
     img, log = spec["img"], spec["img"] + "/rollback.log"
     pidfile = img + "/rollback.pid"
     adopt_orphan_sessions(img)
-    cmd = ["criu", "restore", "-d", "-D", img, "-o", log, "--pidfile", pidfile, *_no_plugins(), *spec.get("args", [])]
+    args = list(spec.get("args", []))
+    pk = pkeys_wanted(img)
+    pk_resume = pk and "--leave-stopped" not in args
+    if pk_resume:
+        args.append("--leave-stopped")
+    cmd = ["criu", "restore", "-d", "-D", img, "-o", log, "--pidfile", pidfile, *_no_plugins(), *args]
     if spec.get("netns"):
         cmd = ["nsenter", f"--net={spec['netns']}", *cmd]
     env = dict(os.environ, PATH=CRIU_PATH)
@@ -434,23 +679,202 @@ def local_restore(spec: dict) -> dict:
                                              env, pidfile)
         if rc:
             return {"ok": False, "error": f"local criu restore failed: {err} {log_errors(log)}"}
-        return {"ok": True, "pid": host, "pidns": True}
-    r = subprocess.run(cmd, capture_output=True, text=True, env=env)
-    if r.returncode:
-        return {"ok": False, "error": f"local criu restore failed: {log_errors(log)}"}
-    return {"ok": True, "pid": int(open(pidfile).read().strip())}
+        out = {"ok": True, "pid": host, "pidns": True}
+    else:
+        r = subprocess.run(cmd, capture_output=True, text=True, env=env)
+        if r.returncode:
+            return {"ok": False, "error": f"local criu restore failed: {log_errors(log)}"}
+        out = {"ok": True, "pid": int(open(pidfile).read().strip())}
+    if pk and out["pid"]:
+        out.update(pkeys_after_restore(img, out["pid"], pk_resume))
+    return out
+
+
+def _hostport(a: str) -> tuple:
+    import ipaddress
+    h, _, port = a.rpartition(":")
+    return ipaddress.ip_address(h.strip("[]")), int(port)
+
+
+def repair_off(pids: list[int], want: set) -> list[str]:
+    """Take the tree's locked TCP sockets out of repair mode.
+
+    criu dump puts every established socket in TCP_REPAIR mode to read its queues and, with
+    --leave-stopped, leaves it there (only a restore switches it off). A socket in repair mode sends
+    nothing, so after a thaw the program's connections time out even with the DROP rules gone (measured:
+    0 echoes, 12 timeouts in 2.5 s). We reach into the stopped process with pidfd_getfd (root), check the
+    socket is one of the tree's connections, and set TCP_REPAIR off as criu itself does on restore."""
+    import ctypes
+    import ipaddress
+    import socket
+    libc = ctypes.CDLL(None, use_errno=True)
+    SYS_pidfd_getfd, TCP_REPAIR, TCP_REPAIR_OFF = 438, 19, 0
+    done = []
+    for pid in pids:
+        try:
+            pfd = os.pidfd_open(pid)
+        except OSError:
+            continue
+        try:
+            for fd in os.listdir(f"/proc/{pid}/fd"):
+                try:
+                    if not os.readlink(f"/proc/{pid}/fd/{fd}").startswith("socket:"):
+                        continue
+                except OSError:
+                    continue
+                n = libc.syscall(SYS_pidfd_getfd, pfd, int(fd), 0)
+                if n < 0:
+                    continue
+                try:
+                    sk = socket.socket(fileno=n)
+                except OSError:
+                    os.close(n)
+                    continue
+                try:
+                    if sk.type != socket.SOCK_STREAM or sk.family not in (socket.AF_INET, socket.AF_INET6):
+                        continue
+                    lo, re_ = sk.getsockname(), sk.getpeername()
+                    key = (ipaddress.ip_address(lo[0]), lo[1], ipaddress.ip_address(re_[0]), re_[1])
+                    if key in want:
+                        sk.setsockopt(socket.IPPROTO_TCP, TCP_REPAIR, TCP_REPAIR_OFF)
+                        done.append(f"repair off: pid {pid} fd {fd} {lo[0]}:{lo[1]} -> {re_[0]}:{re_[1]}")
+                except OSError:
+                    pass
+                finally:
+                    sk.detach()
+                    os.close(n)
+        finally:
+            os.close(pfd)
+    return done
+
+
+def criu_rules(pre: list[str], env: dict) -> list[tuple]:
+    """CRIU's iptables lock rules: (tool, rule args, key) with key = (local ip, port, remote ip, port) of
+    the socket the rule locks (OUTPUT: -s side is the socket's; INPUT: the -d side is)."""
+    import ipaddress
+    out = []
+    for tool in ("iptables", "ip6tables"):
+        r = subprocess.run(pre + [tool, "-w", "-S"], capture_output=True, text=True, env=env)
+        for line in r.stdout.splitlines():
+            if "0xc114" not in line.lower() or not line.startswith("-A "):
+                continue
+            f = line.split()
+            try:
+                g = {k: f[f.index(k) + 1] for k in ("-s", "-d", "--sport", "--dport")}
+                src = (ipaddress.ip_network(g["-s"]).network_address, int(g["--sport"]))
+                dst = (ipaddress.ip_network(g["-d"]).network_address, int(g["--dport"]))
+            except (ValueError, KeyError):
+                continue
+            key = src + dst if f[1] == "OUTPUT" else dst + src
+            out.append((tool, f[1:], key))
+    return out
+
+
+def _isk_addr(v: list):
+    """An inet socket address from crit: a string with --pretty, else 1 (v4) or 4 (v6) u32 in network
+    byte order as read little-endian (16777343 is 127.0.0.1)."""
+    import ipaddress
+    import struct
+    if isinstance(v[0], str):
+        return ipaddress.ip_address(v[0])
+    return ipaddress.ip_address(struct.pack(f"<{len(v)}I", *v))
+
+
+def sweep(spec: dict) -> dict:
+    """Delete CRIU lock rules whose socket no longer exists here (and no hibernate image holds it).
+
+    Every dump of a tree with TCP adds two DROP rules per connection; only a restore on the same machine
+    removes them. A move's A side (before 2026-12-21), a crashed move, or any manual criu run leaves them
+    behind, and each one silently drops a future connection that happens to reuse that address/port
+    pair. A frozen tree's sockets still exist, so a move in progress keeps its rules. spec: netns
+    (optional), keep [[local, remote], ...] (hibernated images), dry_run."""
+    import ipaddress
+    pre = ["nsenter", f"--net={spec['netns']}"] if spec.get("netns") else []
+    env = dict(os.environ, PATH=CRIU_PATH)
+    live = set()
+    r = subprocess.run(pre + ["ss", "-tanH"], capture_output=True, text=True, env=env)
+    for line in r.stdout.splitlines():
+        f = line.split()
+        if len(f) >= 5:
+            try:
+                (lh, lp), (rh, rp) = _hostport(f[3]), _hostport(f[4])
+                live.add((lh, lp, rh, rp))
+            except ValueError:
+                pass
+    keep = set()
+    for img in spec.get("keep_images", []):
+        fi = os.path.join(img, "files.img")
+        if not os.path.exists(fi):
+            continue
+        r = subprocess.run(["crit", "decode", "-i", fi], capture_output=True, text=True, env=env)
+        try:
+            for e in json.loads(r.stdout)["entries"]:
+                k = e.get("isk") or {}
+                if k.get("proto") in ("TCP", 6) and k.get("src_addr") and k.get("dst_addr"):
+                    keep.add((_isk_addr(k["src_addr"]), k["src_port"], _isk_addr(k["dst_addr"]), k["dst_port"]))
+        except (ValueError, KeyError, IndexError):
+            # an image we cannot read: keep every rule rather than break a hibernated program
+            return {"ok": False, "error": f"cannot read {fi}; nothing removed"}
+    for loc, rem in spec.get("keep", []):
+        try:
+            keep.add(_hostport(loc) + _hostport(rem))
+        except ValueError:
+            pass
+    stale = [(t, a, k) for t, a, k in criu_rules(pre, env) if k not in live and k not in keep]
+    n = 0
+    if not spec.get("dry_run"):
+        for tool, args, _ in stale:
+            n += subprocess.run(pre + [tool, "-w", "-D", *args], capture_output=True, env=env).returncode == 0
+    total = len(criu_rules(pre, env))
+    return {"ok": True, "stale": len(stale), "removed": n, "left": total}
 
 
 def unlock(spec: dict) -> dict:
-    """Drop the nftables tables CRIU leaves behind to keep a dumped tree's TCP
-    connections silent. Only tables named CRIU-<pid> for our root pid."""
-    name = f"CRIU-{spec['pid']}"
-    r = subprocess.run(["nft", "list", "tables"], capture_output=True, text=True)
+    """Undo CRIU's network lock for a tree that is thawed (or killed) instead of restored.
+
+    criu dump --tcp-established locks each connection. CRIU 4.3's default method is iptables: two DROP
+    rules per connection (INPUT and OUTPUT, matching its 4-tuple, everything not marked 0xC114), in the
+    tree's net namespace. They stay after --leave-stopped, and only a criu restore removes them. So after
+    a thaw the program's connections hang until they time out. The nftables method (--network-lock
+    nftables) uses one table CRIU-<root pid as criu saw it> instead. Until 2026-12-21 this only knew the
+    nftables form and removed nothing; 88 stale rules had piled up on archserver.
+    spec: conns [[local, remote], ...] (the tree's established TCP), netns (optional), pids (root pid as
+    host and as ns pid, for the nftables form).
+    """
+    pre = ["nsenter", f"--net={spec['netns']}"] if spec.get("netns") else []
+    env = dict(os.environ, PATH=CRIU_PATH)
+    want = set()
+    for loc, rem in spec.get("conns", []):
+        try:
+            (lh, lp), (rh, rp) = _hostport(loc), _hostport(rem)
+        except ValueError:
+            continue
+        want |= {(lh, lp, rh, rp), (rh, rp, lh, lp)}
     gone = []
+    for tool in ("iptables", "ip6tables"):
+        r = subprocess.run(pre + [tool, "-w", "-S"], capture_output=True, text=True, env=env)
+        for line in r.stdout.splitlines():
+            if "0xc114" not in line.lower() or not line.startswith("-A "):
+                continue
+            f = line.split()
+            try:
+                g = {k: f[f.index(k) + 1] for k in ("-s", "-d", "--sport", "--dport")}
+                import ipaddress
+                key = (ipaddress.ip_network(g["-s"]).network_address, int(g["--sport"]),
+                       ipaddress.ip_network(g["-d"]).network_address, int(g["--dport"]))
+            except (ValueError, KeyError):
+                continue
+            if key in want:
+                d = subprocess.run(pre + [tool, "-w", "-D", *f[1:]], capture_output=True, text=True, env=env)
+                if d.returncode == 0:
+                    gone.append(line)
+    gone += repair_off(spec.get("tree", []), want)
+    names = {f"CRIU-{p}" for p in spec.get("pids", []) if p} | ({f"CRIU-{spec['pid']}"} if spec.get("pid") else set())
+    r = subprocess.run(pre + ["nft", "list", "tables"], capture_output=True, text=True, env=env)
     for line in r.stdout.splitlines():
         f = line.split()
-        if len(f) == 3 and f[2] == name:
-            subprocess.run(["nft", "delete", "table", f[1], f[2]])
+        if len(f) == 3 and f[2] in names:
+            subprocess.run(pre + ["nft", "delete", "table", f[1], f[2]], env=env)
             gone.append(line)
     return {"ok": True, "removed": gone}
 
@@ -459,7 +883,11 @@ if __name__ == "__main__":
     verb, path = sys.argv[1], sys.argv[2]
     spec = json.load(open(path))
     try:
-        out = {"restore": restore, "dump": dump, "local_restore": local_restore, "unlock": unlock}[verb](spec)
+        out = {"restore": restore, "dump": dump, "local_restore": local_restore, "unlock": unlock, "sweep": sweep,
+               # hib.py (hibernate/resume, no pid ns): the same key handling as a move
+               "pkeys_record": lambda sp: pkeys_record(sp["img"], [int(x) for x in sp["tree"]]),
+               "pkeys_after": lambda sp: dict(pkeys_after_restore(sp["img"], int(sp["pid"]), bool(sp.get("resume"))),
+                                              ok=True)}[verb](spec)
     except SystemExit as e:
         out = {"ok": False, "error": str(e)}
     except Exception as e:

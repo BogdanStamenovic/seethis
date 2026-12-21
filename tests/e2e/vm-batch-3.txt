@@ -1,0 +1,10 @@
+# Batch 3. Run with: tests/e2e/vm.sh batch tests/e2e/vm-batch-3.txt
+# vm.sh runs a rig prelude before every job: the job's working tree is copied to seethis-vm:~/seethis-dev/<branch>
+# with its own .venv, the seethis protocol must match on both sides, and E2E_B / E2E_B_DIR / E2E_VM_REPO point at
+# the guest copy. Prelude failures are reported as RIG, apart from real failures. Every checkout: main bcf3fa6+.
+/home/bodas/data/seethis-wt/session :: python3 tests/session/game_move.py seethis-vm archserver
+/home/bodas/data/seethis-wt/core :: { .venv/bin/python tests/beam/e2e.py ttyjob clock counter tunnel; E2E_TCP_ROLLBACK=restore .venv/bin/python tests/beam/e2e.py tcp-rollback; } > /tmp/claude-1000/bc-batch3.txt 2>&1
+/home/bodas/data/seethis-wt/session :: python3 tests/session/view_follow.py seethis-vm archserver agent
+/home/bodas/data/seethis-wt/session :: python3 tests/session/send_roundtrip.py seethis-vm /home/bodas/data/seethis-wt/session archserver
+/home/bodas/data/seethis-wt/chrome :: python3 tests/e2e/run.py --cases chrome-session-local,chrome-carry --dirs a2v,v2a --no-write
+/home/bodas/data/seethis-wt/games :: python3 tests/e2e/run.py --cases cli-tree,term,game-aliens,game-bsu,game-nethack,rollback-restore-cli-tree,rollback-restore-game-aliens,rollback-transfer-game-aliens --dirs a2v,v2a,a2v2a
