@@ -62,10 +62,16 @@ def start(site):
     # -nolisten unix as session.py: only the abstract socket, so no /tmp/.X11-unix is needed (batch 10/13: in
     # the guest this Xvnc never came up and Chrome said "Missing X server or $DISPLAY")
     xlog = os.path.join(root, "xvnc.log")
+    # batch 16: in the guest this Xvnc segfaulted at start (signal 11) while a session's Xvnc ran fine: start it
+    # exactly as session.py's start_x does, with the session's software-GL environment (Mesa llvmpipe)
+    from seethis import session as _s
+    xenv = dict(env, USER=os.environ.get("USER", "bodas"), LOGNAME=os.environ.get("USER", "bodas"),
+                LANG=os.environ.get("LANG", "C.UTF-8"), **_s.SOFT_GL_ENV)
     x = subprocess.Popen(["Xvnc", f":{disp}", "-geometry", "1280x800", "-depth", "24", "-SecurityTypes", "None",
-                          "-rfbport", "-1", "-rfbunixpath", os.path.join(root, "vnc"), "-nolisten", "tcp",
-                          "-nolisten", "unix", "-rendernode", "/nonexistent"],
-                         stdout=open(xlog, "w"), stderr=subprocess.STDOUT, env=env, start_new_session=True)
+                          "-rfbport", "-1", "-rfbunixpath", os.path.join(root, "vnc"), "-rfbunixmode", "0600",
+                          "-AlwaysShared", "-nolisten", "tcp", "-nolisten", "unix", "-rendernode", "/nonexistent",
+                          "-desktop", "bch-carry"],
+                         stdout=open(xlog, "w"), stderr=subprocess.STDOUT, env=xenv, cwd=env["HOME"], start_new_session=True)
     st["procs"].append(x.pid)
     save(st)
     for _ in range(100):  # up when it accepts on its abstract socket
@@ -79,9 +85,12 @@ def start(site):
     time.sleep(1)  # still there a second later? (one that dies after binding passed the wait in batch 15)
     x.poll()
     if x.returncode is not None or f"@/tmp/.X11-unix/X{disp}" not in open("/proc/net/unix").read():
-        tail = open(xlog, errors="replace").read().strip().splitlines()[-4:]
+        lines = open(xlog, errors="replace").read().strip().splitlines()
+        # Xvnc's backtrace lines ("(EE) 3: /usr/lib/...so (fn+0x..)") name the crashing module: keep those
+        bt = [l.replace("(EE) ", "") for l in lines if l.startswith("(EE)") and len(l.strip()) > 5][:8]
+        tail = bt or lines[-4:]
         raise AssertionError(f"Xvnc :{disp} did not come up ({'exited ' + str(x.returncode) if x.returncode is not None else 'no socket in 10 s'}): "
-                             + " / ".join(l[:200] for l in tail))
+                             + " / ".join(l[:110] for l in tail))
     prof = os.path.join(root, "profile")
     ch = subprocess.Popen([chrome.chrome_binary(), f"--user-data-dir={prof}", "--password-store=gnome-libsecret",
                            "--no-first-run", "--no-default-browser-check", f"--remote-debugging-port={PORT_A}",
