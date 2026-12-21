@@ -70,6 +70,27 @@ See the table at the end (filled from `tests/beam/e2e.py` runs).
     into a throwaway namespace is not cheap (CRIU restores the original pids and can target a new pid ns
     only if the dump came from one), so it was not built.
 14. A self-made pkill -f pattern matched my own shell's command line and killed it. Anchor on ^/usr/bin/...
+15. PID collisions (games-a7: seethis-vm -> archserver refused on pids 638-1068, taken by daemons on a
+    5-day-old box). Tried by hand first: a counter restored inside `unshare -p -f --mount-proc` while its
+    original still held the pid ran on. session-9d measured the same for sessions and a second hop from
+    inside. manager-27: always, not only on collision, so the path runs on every move. Now every restore
+    (B, and A's local rollback restore) goes into a fresh pid ns whose init is a fork of rootops that
+    reaps; the next dump is `nsenter --mount --pid [--net]` + `criu dump -t NS_PID`.
+    Dead end on the way: chained nsenters (`nsenter --mount=X nsenter --pid=/proc/HOST/ns/pid`) fail,
+    because inside the tree's mount ns /proc is the pid ns's own and has no HOST pid. One nsenter opens
+    all ns files first. Also the ttyjob socket name used the host pid, which changes each hop; it now
+    uses the pid the program sees itself as.
+16. Subreaper shape (manager-27, from chrome-a0's crashpad finding): tests/beam/subreaper.py, a
+    PR_SET_CHILD_SUBREAPER root with a double-forked grandchild. A->B, B->A, then a forced local-restore
+    rollback, then A->B->A of that restored tree: grandchild's ppid stayed the root every time, no
+    duplicate ticks. (Its out file is reopened each tick, so it is not carried; the gap in A's copy is
+    the ticks written on B.) The crashpad ppid=593 case predates the pid ns restore; in the pid ns an
+    orphan cannot reparent outside the tree's ns init.
+17. VM caveat (games-a7): seethis-vm served stale files from the host checkouts ~03:55-04:12. Since
+    then I rsync my worktree into the guest (~/seethis-dev/beam-core) and point SEETHIS_REMOTE there.
+18. Retry carry_in bug (chrome-a0): attempts share the move id, so attempt 2 met attempt 1's
+    .seethis-bak-ID. An existing backup now means B's original is safe; the copy at the path is ours.
+19. Harness race: 1 full run in 3 failed with two counters matching; pkill -9 is async. Now waits.
 
 ## Measured (tests/beam/e2e.py)
 
@@ -77,15 +98,18 @@ Laptop (LAN, direct TCP), before it went offline: counter A->B 0.30-0.72 s freez
 0.34-0.63 s; term 0.31-0.39 s / 0.69 s; ssh-tunnel counter 0.29 s; image 0.7 MB (counter), 1.25 MB
 (term) on the wire; first-move pre-stage 5 libs, 2.5 MB wire, 0.5 s; later moves 0 (store hit).
 
-seethis-vm (QEMU on archserver, data through ssh because the guest's TCP port is not reachable), 7/7:
+seethis-vm (QEMU on archserver, data through ssh because the guest's TCP port is not reachable),
+restores in a fresh pid ns, 2026-12-21 ~04:25, B code rsynced: 6/6 (+ tcp-rollback restore opt-in pass):
 
 | scenario | A->B freeze->running | B->A | checks |
 |---|---|---|---|
-| ttyjob (shell job in a tmux pane) | 0.39 s | 0.48 s | input typed on B and back on A both reached it; lines contiguous; one token; B's holder gone |
-| counter | 0.18 s | 0.25 s | 54 lines contiguous, sum ok, one token, hosts A,B,A |
-| term (half-typed line) | 0.35 s | 0.41 s | line finished on B and on A with env/cwd |
+| ttyjob (shell job in a tmux pane) | 0.33 s | 0.22 s | input typed on B and back on A both reached it; lines contiguous; one token; B's holder gone |
+| counter | 0.21 s | 0.29 s | lines contiguous, sum ok, one token, hosts A,B,A |
+| term (half-typed line) | 0.19 s | 0.22 s | line finished on B and on A with env/cwd |
 | rollback (fault on B) | - | - | thaw, same pid, running, no gap, nothing left on B |
-| tcp-rollback | - | - | kill + local restore x3, same pid, 0 reconnects, echo ok |
-| tunnel | 0.19 s | 0.22 s | as counter |
+| tcp-rollback, default thaw | - | - | thaw + nft unlock, program kept, 3 reconnects in 3 attempts |
+| tcp-rollback, opt-in restore | - | - | kill + local restore in a pid ns, same pid as the program sees it, 0 reconnects |
+| tunnel | 0.20 s | 0.26 s | as counter |
 
-Dump 0.02-0.09 s, restore 0.02-0.07 s throughout; the rest is transfer and ssh.
+Dump 0.02-0.05 s, restore 0.02-0.06 s; image 0.7 MB (tree) / 1.26 MB (term) on the wire.
+Earlier VM run (7/7, before the pid ns change) had the same shape: 0.18-0.48 s.
