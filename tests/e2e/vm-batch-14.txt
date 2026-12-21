@@ -1,0 +1,14 @@
+# Batch 14 (main 686d719+): NOT RUN on 2026-12-21 (no VM memory before the 08:02Z poweroff). The FULL suite
+# against the VM, every case in a2v, v2a and a2v2a, split over jobs (each has a 40 min timeout), then
+#   python3 tests/e2e/run.py --merge /mnt/offload/bg-e2e-logs/b14/*.json     -> RESULTS.md
+# Clear /mnt/offload/bg-e2e-logs/b14 first. Plus the other workers' suites. vm.sh up re-adds the VM loopback key to ~/.ssh/authorized_keys; remove it after.
+/home/bodas/data/seethis-wt/games :: python3 tests/e2e/run.py --cases cli-tree,term,game-nethack --dirs a2v,v2a,a2v2a --no-write --rows-out /mnt/offload/bg-e2e-logs/b14/1-cli.json
+/home/bodas/data/seethis-wt/games :: python3 tests/e2e/run.py --cases game-aliens,game-bsu --dirs a2v,v2a,a2v2a --no-write --rows-out /mnt/offload/bg-e2e-logs/b14/2-games.json
+/home/bodas/data/seethis-wt/games :: python3 tests/e2e/run.py --cases rollback-restore-cli-tree,rollback-restore-game-aliens,rollback-transfer-game-aliens,rollback-restore-game-aliens-by-restore --dirs a2v,v2a --no-write --rows-out /mnt/offload/bg-e2e-logs/b14/3-rollback.json
+/home/bodas/data/seethis-wt/games :: python3 tests/e2e/run.py --cases chrome-session,chrome-session-local,chrome-carry --dirs a2v,v2a,a2v2a --no-write --rows-out /mnt/offload/bg-e2e-logs/b14/4-chrome.json
+/home/bodas/data/seethis-wt/session :: python3 tests/session/send_roundtrip.py seethis-vm /home/bodas/seethis-dev/beam-session archserver
+/home/bodas/data/seethis-wt/session :: ssh seethis-vm 'cd /home/bodas/seethis-dev/beam-session && python3 tests/session/send_roundtrip.py archserver /home/bodas/data/seethis-wt/session seethis-vm'
+/home/bodas/data/seethis-wt/session :: python3 tests/session/tmpfile_move.py seethis-vm /home/bodas/seethis-dev/beam-session archserver
+/home/bodas/data/seethis-wt/session :: tests/session/first_five.sh seethis-vm /home/bodas/seethis-dev/beam-session > /tmp/claude-1000/bs-first-five.txt 2>&1; rc=$?; tail -5 /tmp/claude-1000/bs-first-five.txt; exit $rc
+/home/bodas/data/seethis-wt/core :: .venv/bin/python tests/beam/handover.py > /tmp/claude-1000/bc-batch14.txt 2>&1; rc=$?; tail -2 /tmp/claude-1000/bc-batch14.txt; exit $rc
+/home/bodas/data/seethis-wt/core :: E2E_B=seethis-vm .venv/bin/python tests/beam/picker_pty.py

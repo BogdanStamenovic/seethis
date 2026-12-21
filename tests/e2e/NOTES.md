@@ -132,3 +132,19 @@ laptop does that. pids are offset (see 14). Data goes over the ssh tunnel when d
    SIGKILL (so its exit trap could not power the VM off under batch 7) within ~1 min; it left one session
    (a4c41b, running, not frozen) on archserver, stopped. Batch 7's core job kept running. vm.sh batch will
    refuse to start while another batch holds the VM.
+29. Batch 9 (06:42): all PASS, but a Chrome session stopped on B stayed half-alive (helper, netns, run dir;
+   gc: stale_pid). My first guess (stale meta pid after the pid-ns restore) was wrong: session-9d showed the
+   record was right and `seethis stop` returned before the teardown finished. Fixed in 6d5c19a (stop waits).
+   The suite now fails a session row if gc on either side still lists the session after its stop.
+30. Batches 10-13 (06:49-07:12): see RESULTS.md's update block. Rig limit worth knowing: a2v cannot show a
+   missing-file bug (the guest sees all of archserver's files); only v2a and the laptop can. That is how the
+   model.tflite restore failure (batch 10) surfaced, and why the late-files check runs v2a only.
+   chrome-carry v2a fails because the guest has no X server for the test's Chrome A (batch 13 kept the
+   guest's chromeA.log by copying it out in a second job before the VM went down).
+31. Batch 14 (full suite on current main, split into jobs merged with `run.py --merge`) is written, not run:
+   the operator held the memory until ~07:45Z and the box powers off at 08:02Z. The VM loopback key was
+   removed from ~/.ssh/authorized_keys at 06:2xZ (3 -> 2 lines); the next `vm.sh up` puts it back by itself (host_key), with a fresh backup.
+   Laptop round not done: `ssh arch` never answered tonight.
+   Slip: a check `pgrep -f "qemu-system-x86_64 -name seethis-vm"` matched my own shell and reported the VM
+   up; use `pgrep -x qemu-system-x86` (comm is cut at 15 chars).
+
