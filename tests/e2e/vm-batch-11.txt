@@ -1,0 +1,3 @@
+# Batch 11 (main 85bc637: session 6d5c19a, stop waits until the session is gone). Reruns the stop-leftover rows.
+/home/bodas/data/seethis-wt/games :: python3 tests/e2e/run.py --cases chrome-session-local,game-aliens,game-bsu --dirs a2v,v2a --no-write
+# core-98: session rollback with SEETHIS_ROLLBACK=restore cross-machine (line pending)
