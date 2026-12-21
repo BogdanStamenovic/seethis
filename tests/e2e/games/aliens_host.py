@@ -17,7 +17,7 @@ import pygame
 import pygame.examples.aliens as aliens
 
 TOKEN = secrets.token_hex(8)
-STATE = os.environ.get("GAME_STATE", "/tmp/aliens-state.json")
+STATE = os.environ.get("GAME_STATE") or os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "game-state.json")
 info = {"rounds": 0, "frames": 0, "started": time.time()}
 
 _update = pygame.display.update
@@ -58,10 +58,15 @@ def dump(signum, frame):
         "shots": len(loc["shots"]) if "shots" in loc else None,
         "bombs": len(loc["bombs"]) if "bombs" in loc else None,
     }
-    tmp = STATE + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(st, f)
-    os.replace(tmp, STATE)
+    # never let the probe kill the game (e.g. the directory is missing right after a move)
+    try:
+        os.makedirs(os.path.dirname(STATE), exist_ok=True)
+        tmp = STATE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(st, f)
+        os.replace(tmp, STATE)
+    except OSError as e:
+        print("state probe:", e, file=sys.stderr)
 
 
 signal.signal(signal.SIGUSR1, dump)

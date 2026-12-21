@@ -6,6 +6,7 @@ connect, act, disconnect (a client still connected at dump time would be an exte
   gx.py keys DISPLAY SPEC...                     SPEC: name | name:down | name:up | sleep:SECONDS | type:TEXT
   gx.py diff A.png B.png                         prints fraction of differing pixels and mean abs diff
   gx.py hash DISPLAY                             sha256 of the current frame (raw pixels)
+  gx.py thumb DISPLAY                            JSON: sha256 + 160x100 grayscale thumbnail (hex), for diffs elsewhere
 """
 import hashlib
 import sys
@@ -103,6 +104,12 @@ def main(argv):
             to_png(*grab(d), argv[2])
         elif cmd == "hash":
             print(hashlib.sha256(grab(d)[2]).hexdigest())
+        elif cmd == "thumb":
+            import json
+            from PIL import Image
+            w, h, raw = grab(d)
+            im = Image.frombytes("RGB", (w, h), raw, "raw", "BGRX").convert("L").resize((160, 100), Image.BILINEAR)
+            print(json.dumps({"sha256": hashlib.sha256(raw).hexdigest(), "w": w, "h": h, "thumb": im.tobytes().hex()}))
         elif cmd == "keys":
             keys(d, argv[2:])
         else:

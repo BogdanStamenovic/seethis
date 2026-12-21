@@ -29,4 +29,6 @@ PY
 chmod +x $G/root/usr/lib/nethack/nethack.bg
 [ -x $G/venv/bin/python ] || uv venv -q -p /usr/bin/python3.14 $G/venv
 uv pip install -q -p $G/venv/bin/python pygame-ce==2.5.8 python-xlib==0.33 pillow
+# helpers that run inside the moved tree live beside the games (same path on both machines)
+mkdir -p $G/bin; cp -f "$(dirname "$0")"/{aliens_host.py,gx.py,nethack.sh} $G/bin/
 echo "games in $G"
