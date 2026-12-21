@@ -11,8 +11,8 @@ Each row is a fresh instance moved once with the real `seethis send HOST --pick 
 - session-9d first_five.sh (the README walkthrough: doctor, run, sessions, list, send to the VM, send back,
   stop): PASS in batch 16, back move freeze -> running 0.949 s. Output /mnt/offload/bg-e2e-logs/first-five-0800.txt.
 - core handover 20/20.
-- OPEN: chrome-carry v2a FAIL: the carry TEST's own Xvnc segfaults in the guest (signal 11), while session.py's
-  Xvnc works there. A test-rig problem, not seethis; chrome-a0 has it.
+- chrome-carry v2a: FAILED in batch 16 because the carry TEST's own Xvnc segfaulted in the guest (a test-rig
+  problem, not seethis); PASS in batch 17 (07:02Z) with chrome-a0 c53d433, which starts it like session.py's.
 
 **Open observation, batch 15 (07:51, main 60d3fec):** aliens moved VM -> archserver showed fps 40 -> 23 and
 16 -> 13 in the 1.5 s right after arrival, while archserver -> VM held 40 (cap). Not the new post-commit late
