@@ -432,6 +432,16 @@ def run_one(case, dname):
                     case.stop(h, ctx)
                 except Exception:
                     pass
+            if str(ctx.get("pick", "")).startswith("session:"):
+                # stopping must leave nothing either: batch 9's stop on B left helper/netns/dir behind because
+                # meta.json named the pre-restore pid; gc lists such a session as stale_pid
+                sid = ctx["pick"].split(":", 1)[1]
+                time.sleep(2)
+                for h in (src, dst):
+                    g = h.sh(f"{h.repo}/bin/seethis gc --dry-run --json", check=False, timeout=120)
+                    if sid in g.stdout:
+                        row["ok"] = False
+                        row["detail"] += f"; FAILED: after stop, gc on {h.name} still lists {sid}"
     return row
 
 
