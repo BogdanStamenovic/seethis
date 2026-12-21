@@ -62,7 +62,7 @@ class ChromeCarry:
 
     def start(self, h):
         h.sh(f"python3 {h.repo}/tests/e2e/chrome_carry_ctl.py clean", check=False)
-        out = h.sh(f"cd {h.repo} && .venv/bin/python tests/e2e/chrome_carry_ctl.py start {SITE}", timeout=180).stdout
+        out = h.sh(f"cd {h.repo} && python3 tests/e2e/chrome_carry_ctl.py start {SITE}", timeout=180).stdout
         ctx = json.loads(out.strip().splitlines()[-1])
         return ctx
 
@@ -71,7 +71,7 @@ class ChromeCarry:
 
     def after(self, h, ctx, pre):
         import time
-        snap = lambda: json.loads(h.sh(f"cd {h.repo} && .venv/bin/python tests/e2e/chrome_carry_ctl.py snap", timeout=240).stdout)
+        snap = lambda: json.loads(h.sh(f"cd {h.repo} && python3 tests/e2e/chrome_carry_ctl.py snap", timeout=240).stdout)
         b = snap(); time.sleep(2); c = snap()
         sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
         import chrome_carry_check
@@ -85,7 +85,7 @@ class ChromeCarry:
         return v["pass"], " | ".join(parts)
 
     def stop(self, h, ctx):
-        h.sh(f"cd {h.repo} && .venv/bin/python tests/e2e/chrome_carry_ctl.py clean", check=False)
+        h.sh(f"cd {h.repo} && python3 tests/e2e/chrome_carry_ctl.py clean", check=False)
 
 
 CASES.append(ChromeCarry())
