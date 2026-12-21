@@ -199,8 +199,13 @@ def send_criu(link: Link, t: Target, prov, dry_run: bool = False, host: str = ""
         if ack.get("state") != "committed":
             raise LinkError(f"B did not confirm the commit: {ack}")
         st["freeze_to_running_s"] = round(time.time() - st.pop("freeze_t0"), 3)
-        phase, frozen = "b-owns", False
+        phase, frozen, retired = "b-owns", False, False
+        if ack.get("after_commit"):
+            st["after_commit"] = ack["after_commit"]  # e.g. view_hint from the provider's post_commit on B
+        if fault("a-raise-after-commit"):
+            raise RuntimeError("SEETHIS_FAULT=a-raise-after-commit: failing after B confirmed (test)")
         finish_on_a(t, prov, rec, wd)
+        retired = True
         try:
             if fault("a-drop-before-done"):
                 link.close()
@@ -210,6 +215,19 @@ def send_criu(link: Link, t: Target, prov, dry_run: bool = False, host: str = ""
             log(f"B runs it; only the closing 'done' did not arrive ({e}), harmless")
         return st
     except BaseException as e:
+        if phase == "b-owns":
+            # B confirmed the commit: the program runs there and A's copy is retired. Whatever fails now
+            # (post_send, unlock, the closing "done") is a warning; an abort or a "failed" here would be a
+            # lie, and the abort hook could even harm B's copy.
+            log(f"after the commit: {type(e).__name__}: {e} (the move succeeded; this is only a warning)")
+            st.setdefault("warnings", []).append(f"after commit: {type(e).__name__}: {e}")
+            if not retired:
+                # A's frozen copy must still go, or a stopped second copy stays behind here
+                try:
+                    finish_on_a(t, prov, rec, wd)
+                except Exception as fe:
+                    st["warnings"].append(f"retiring A's copy: {type(fe).__name__}: {fe}")
+            return st
         if frozen and phase in ("ambiguous", "restored", "decided") or (frozen and getattr(link, "end_attempted", False)):
             # B may hold a copy, running or (once it sees the dead link) stopped. Never guess: ask it.
             decision = "commit" if phase == "decided" else "abort"
@@ -433,6 +451,7 @@ def serve(link: Link) -> int:
     prov = None
     meta: dict = {}
     awaiting = None  # move id whose restored copy waits here (stopped) for A's decision
+    committed = False
     watchdog = None
     try:
         while True:
@@ -515,6 +534,7 @@ def serve(link: Link) -> int:
                     watchdog.cancel()
                 b = b_commit(plan["id"], "commit", prov)
                 awaiting = None
+                committed = True
                 if fault("b-drop-before-committed"):
                     raise LinkError("SEETHIS_FAULT=b-drop-before-committed: committed, dropping the link before replying (test)")
                 link.send_json(b)
@@ -536,6 +556,8 @@ def serve(link: Link) -> int:
             else:
                 raise LinkError(f"unknown op {op!r}")
     except LinkError as e:
+        if committed:
+            return 0  # A finished and closed before (or instead of) "done": the move is complete
         log(f"receive: {e}")
         return 1
     except Exception as e:
@@ -574,11 +596,16 @@ def b_commit(mid: str, decision: str, prov=None) -> dict:
         if prov is None and rec.get("target"):
             prov = providers.get(rec["target"].get("kind"))
         hook = getattr(prov, "post_commit", None)
-        if hook:
+        if hook or fault("b-raise-in-post-commit"):
             try:
-                hook(meta, rec["pid"])
+                if fault("b-raise-in-post-commit"):
+                    raise RuntimeError("SEETHIS_FAULT=b-raise-in-post-commit (test)")
+                ret = hook(meta, rec["pid"])
+                if isinstance(ret, dict) and ret:
+                    b["after_commit"] = ret  # goes back to A in the commit reply (view_hint, app checks)
             except Exception as e:
                 log(f"post_commit hook failed (the program runs): {e}")
+                b["after_commit"] = {"warning": f"post_commit failed: {e}"}
     return b
 
 

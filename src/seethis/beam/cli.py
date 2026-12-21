@@ -154,6 +154,13 @@ def cmd_send(a) -> int:
     if not a.json:
         log(f"moving {t.id} ({t.title[:60]}) to {a.host}")
     out: dict = {"target": t.id, "host": a.host}
+    real_stdout = None
+    if a.json:
+        # --json: stdout carries exactly one JSON object. Hooks and the programs they start (on A, and
+        # B's output relayed by ssh) may print; send all of that to stderr until the result is ready.
+        sys.stdout.flush()
+        real_stdout = os.dup(1)
+        os.dup2(2, 1)
     try:
         rargs = "receive --stdio"
         if os.environ.get("SEETHIS_BEAM_PORTS"):
@@ -190,7 +197,10 @@ def cmd_send(a) -> int:
         out["ok"] = False
         out["error"] = str(e)
     if a.json:
-        print(json.dumps(out, indent=1))
+        sys.stdout.flush()
+        os.dup2(real_stdout, 1)
+        os.close(real_stdout)
+        print(json.dumps(out, indent=1), flush=True)
     elif out["ok"]:
         if a.dry_run:
             dr = out.get("dry_run", {})
@@ -210,6 +220,11 @@ def cmd_send(a) -> int:
                   f"{out.get('prestage_wire', 0) / 1e6:.1f} MB)")
             if t.meta.get("hint"):
                 print(f"  {t.meta['hint']} (on {a.host})")
+            ac = out.get("after_commit") or {}
+            if ac.get("view_hint"):
+                print(f"  {ac['view_hint']}")
+            for w in out.get("warnings", []) + ([ac["warning"]] if ac.get("warning") else []):
+                print(f"  warning: {w}")
     else:
         log(f"move failed: {out['error']}")
         if "UNRESOLVED" in out["error"]:
