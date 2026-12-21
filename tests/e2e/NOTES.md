@@ -98,3 +98,11 @@ laptop does that. pids are offset (see 14). Data goes over the ssh tunnel when d
    core-98 measured that CRIU 4.3.1 already restores a root-timens tree into a new time ns with offsets. Both
    probes now record monotonic, SDL ticks (aliens) and /proc/self/ns/time, so the next run says whether the
    session restore got a timens, and whether the speed-up is a clock problem at all.
+24. Batch 1 (04:44, main 27d74d6) ran only job 1: the job's ssh read the rest of the job list from stdin. And
+   every restore INTO the VM failed: mmap ENODEV, because my `--cache never` shim makes virtiofs direct-I/O
+   (no file mmap). Shim now `--cache auto`; jobs get stdin from /dev/null. What it did measure (VM -> archserver,
+   all restores there fine): cli-tree, term, bsu, nethack PASS; trees restored into a NEW time ns
+   (time:[4026531834] -> [4026535157]) with continuous clocks (mono +6.0 s / wall 6.6 s; aliens mono +3.5,
+   SDL ticks +2.1 over wall 4.2), so CRIU 4.3.1 does keep monotonic time, as core-98 measured. The aliens
+   fps check was noise: 13-40 fps before a move even in rollbacks that never left archserver; it now fails
+   only on a speed-up above the 40 fps cap. aliens VM -> archserver still failed "input": unexplained yet.

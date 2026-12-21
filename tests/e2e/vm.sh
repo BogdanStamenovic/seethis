@@ -101,12 +101,15 @@ mem_gate() {
 
 virtiofsd_shim() {
   # vng runs virtiofsd with --cache always: the guest then served stale sources, and the daemon kept deleted
-  # host files open (10-14 GB on /mnt/offload). vng finds virtiofsd on PATH, so a shim forces --cache never.
+  # host files open (10-14 GB on /mnt/offload). vng finds virtiofsd on PATH, so a shim changes the mode.
+  # NOT --cache never: that is FUSE direct I/O, and mmap of files then fails with ENODEV, so every CRIU
+  # restore in the guest failed ("Can't restore ... mapping with 0xffffffffffffffed", batch 2026-12-21 04:44).
+  # auto revalidates after a timeout; the VM now lives one batch only, which releases held files.
   mkdir -p $HOME/.cache/seethis-vm/bin
   cat > $HOME/.cache/seethis-vm/bin/virtiofsd <<'SH'
 #!/bin/sh
-# seethis-vm: force --cache never (see tests/e2e/vm.sh)
-n=0; for a in "$@"; do n=$((n+1)); if [ "$a" = always ] && [ "$prev" = --cache ]; then a=never; fi; set -- "$@" "$a"; prev=$a; done
+# seethis-vm: force --cache auto (see tests/e2e/vm.sh)
+n=0; for a in "$@"; do n=$((n+1)); if [ "$a" = always ] && [ "$prev" = --cache ]; then a=auto; fi; set -- "$@" "$a"; prev=$a; done
 shift $n; exec /usr/bin/virtiofsd "$@"
 SH
   chmod +x $HOME/.cache/seethis-vm/bin/virtiofsd
@@ -138,7 +141,8 @@ batch)
   n=0; grep -v '^\s*#' "$F" | grep '::' | while IFS= read -r line; do
     n=$((n+1)); dir=${line%%::*}; cmd=${line#*::}; dir=$(echo $dir)
     "$0" sync; echo "[batch $n] $(date +%H:%M:%S) in $dir: $cmd"
-    ( builtin cd -- "$dir" && timeout 2400 bash -c "$cmd" ) > $L/job-$n.log 2>&1
+    # stdin from /dev/null: an ssh in a job otherwise eats the rest of the job list (only job 1 ran, 04:44)
+    ( builtin cd -- "$dir" && timeout 2400 bash -c "$cmd" ) < /dev/null > $L/job-$n.log 2>&1
     echo "[batch $n] exit $? at $(date +%H:%M:%S); log $L/job-$n.log"
   done ;;
 sync)
